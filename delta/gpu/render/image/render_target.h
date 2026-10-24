@@ -224,6 +224,7 @@ void EndRegion();
 void SetGuestViewport(const render::DrawInfo& d);
 
 bool WriteRtToGuest(u64 base, u32 tile_mode);
+bool ResolveRt(u64 src_base, u64 dst_base, u32 dst_info);
 void WriteRtSlicesToGuest(u64 base, u64 bytes, u32 w, u32 h);
 // Titles copy or read a depth surface's memory directly (DRIVECLUB copies it
 // with a compute memcpy and samples the copy), so write each depth target

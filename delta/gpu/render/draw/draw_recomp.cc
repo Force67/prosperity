@@ -741,6 +741,8 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
     return vtx_decline(nv > 200000u ? "nv-cap" : "no-vertex-data", nv);
   {
     const u32 cb_mode = (d.color_control >> 4) & 7u;
+    if (cb_mode == 3 && d.mrt_count >= 2 && d.mrt_base[1])
+      ResolveRt(d.mrt_base[0], d.mrt_base[1], d.mrt_info[1]);
     if (cb_mode >= 2 && cb_mode <= 6) {
       WhyDrop(d, "cb-metadata-pass");
       g_frame.draws++;

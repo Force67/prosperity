@@ -1586,6 +1586,40 @@ bool CanClearMemoryFill64(u64 base, u64 bytes) {
   return found;
 }
 
+// CB_RESOLVE averages CB0's samples into CB1. Targets are single sampled
+// here, so the resolve is a copy.
+bool ResolveRt(u64 src_base, u64 dst_base, u32 dst_info) {
+  auto src_it = g_rts.find(src_base);
+  if (src_it == g_rts.end() || !src_it->second.texture ||
+      !src_it->second.ever_rendered || src_it->second.depth > 1)
+    return false;
+  const u32 w = src_it->second.w, h = src_it->second.h;
+  const rhi::Format fmt = src_it->second.fmt;
+  if (ColorTargetFormat(dst_info) != fmt)
+    return false;
+  EndRegion();
+  RTarget* dst = GetRT(dst_base, w, h, fmt, 1);
+  src_it = g_rts.find(src_base);
+  if (!dst || dst == &src_it->second || src_it == g_rts.end())
+    return false;
+  RTarget& src = src_it->second;
+  rhi::CommandList* list = g_frame.list;
+  const rhi::TextureState src_state = src.layout;
+  TransitionImage(list, src.texture, src.layout, rhi::TextureState::kCopySrc);
+  TransitionImage(list, dst->texture, dst->layout, rhi::TextureState::kCopyDst);
+  rhi::TextureRegion region;
+  region.width = w;
+  region.height = h;
+  list->CopyTexture(dst->texture, region, src.texture, region);
+  TransitionImage(list, src.texture, src.layout, src_state);
+  dst->clear_pending = false;
+  dst->ever_rendered = true;
+  dst->dirty_for_read = true;
+  dst->last_frame = g_frame.num;
+  dst->render_serial = ++g_targets.render_serial;
+  return true;
+}
+
 void NoteMemoryFill64(Renderer& renderer, u64 base, u64 bytes, u64 value) {
   if (!renderer.available() || !g_frame.recording)
     return;

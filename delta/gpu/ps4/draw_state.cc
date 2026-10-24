@@ -293,7 +293,10 @@ u32 ResolveRenderTargets(const Regs& regs,
   d.rt_surf_h = pitch ? static_cast<u32>(slice / pitch) : 0u;
 
   u32 mrt_uint_mask = 0;
-  const u32 target_mask = regs[mmCB_TARGET_MASK];
+  u32 target_mask = regs[mmCB_TARGET_MASK];
+  // A resolve writes CB1 whatever the target mask says.
+  if (((regs[mmCB_COLOR_CONTROL] >> 4) & 7u) == 3)
+    target_mask |= 0xF0;
   for (int rt = 0; rt < 8; rt++) {
     const u64 base = regs.CbColorBase(rt);
     const u32 info = regs[mmCB_COLOR0_INFO + rt * kCbColorStride];
