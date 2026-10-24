@@ -1462,6 +1462,15 @@ TImage DecodeTImage(const u32* p) {
   t.tiling_idx = (p[3] >> 20) & 0x1F;
   t.pow2_pad = ((p[3] >> 25) & 1) != 0;
   t.type = p[3] >> 28;
+  // An MSAA image's level fields hold log2 of its sample and fragment counts.
+  // Render targets are single sampled here, so it reads as the plain 2D image
+  // (array) it aliases.
+  if (t.type == 14 || t.type == 15) {
+    t.type = t.type == 14 ? 9 : 13;
+    t.base_mip = 0;
+    t.mip_levels = 1;
+    t.view_mips = 1;
+  }
   t.pitch = ((p[4] >> 13) & 0x3FFF) + 1;
   if (t.pitch < t.width)
     t.pitch = t.width;
