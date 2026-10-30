@@ -655,6 +655,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   native.push_descriptor = want_ext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
   caps_.host_import = want_ext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
   caps_.memory_export = want_ext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+  memory_budget_ = want_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
   VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
   if (want_ext(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME)) {
@@ -1055,12 +1056,30 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
       case rhi::MemoryKind::kUpload:
         type = FindMemoryType(mr.memoryTypeBits, kHost);
         break;
-      case rhi::MemoryKind::kUploadDevice:
+      case rhi::MemoryKind::kUploadDevice: {
+        // Host-visible VRAM is capped at a sixteenth of its heap in total, so
+        // the rings never push a title's own resources out of VRAM; past the
+        // cap they live in system RAM.
         type = FindMemoryType(mr.memoryTypeBits,
                               kHost | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (type != UINT32_MAX) {
+          const u64 budget =
+              memory_properties
+                  .memoryHeaps[memory_properties.memoryTypes[type].heapIndex]
+                  .size /
+              16;
+          if (rebar_used_.fetch_add(mr.size) + mr.size > budget ||
+              !VramFits(mr.size)) {
+            rebar_used_.fetch_sub(mr.size);
+            type = UINT32_MAX;
+          } else {
+            buffer->rebar_bytes = mr.size;
+          }
+        }
         if (type == UINT32_MAX)
           type = FindMemoryType(mr.memoryTypeBits, kHost);
         break;
+      }
       case rhi::MemoryKind::kReadback: {
         int best = -1;
         for (u32 i = 0; i < memory_properties.memoryTypeCount; i++) {
@@ -1083,9 +1102,16 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
       type = FindMemoryType(mr.memoryTypeBits, 0);
   }
   ai.memoryTypeIndex = type;
-  const VkResult allocated =
+  VkResult allocated =
       type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT
                          : vkAllocateMemory(dev, &ai, nullptr, &buffer->memory);
+  if (allocated != VK_SUCCESS && buffer->rebar_bytes) {
+    rebar_used_.fetch_sub(buffer->rebar_bytes);
+    buffer->rebar_bytes = 0;
+    ai.memoryTypeIndex = FindMemoryType(mr.memoryTypeBits, kHost);
+    if (ai.memoryTypeIndex != UINT32_MAX && ai.memoryTypeIndex != type)
+      allocated = vkAllocateMemory(dev, &ai, nullptr, &buffer->memory);
+  }
   if (allocated == VK_SUCCESS && desc.host_pointer) {
     static u64 total = 0, count = 0;
     total += desc.size;
@@ -1106,7 +1132,15 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
     if (buffer->memory)
       vkFreeMemory(dev, buffer->memory, nullptr);
     vkDestroyBuffer(dev, buffer->buffer, nullptr);
+    rebar_used_.fetch_sub(buffer->rebar_bytes);
     return nullptr;
+  }
+  if (desc.memory == rhi::MemoryKind::kUploadDevice && !buffer->rebar_bytes) {
+    static int n = 0;
+    if (n++ < 8)
+      BASE_LOGI("gpuvk", "{} ({} MiB) placed in system memory: VRAM upload "
+                "budget spent", desc.name ? desc.name : "upload buffer",
+                desc.size >> 20);
   }
   if (desc.host_pointer) {
     buffer->SetMapped(static_cast<u8*>(desc.host_pointer));
@@ -1750,6 +1784,7 @@ void VulkanDevice::Destroy(rhi::Object* object) {
       memory_debug::ChangeImported(-static_cast<i64>(b->desc().size));
       host_memory::ForgetPinned(b->desc().host_pointer, b->desc().size);
     }
+    rebar_used_.fetch_sub(b->rebar_bytes);
     vkDestroyBuffer(dev, b->buffer, nullptr);
     vkFreeMemory(dev, b->memory, nullptr);
     for (VkDeviceMemory block : b->blocks)
@@ -1835,10 +1870,18 @@ bool VulkanDevice::CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
     return false;
   constexpr u64 kBlock = 64ull << 20;
   base::Vector<VkSparseMemoryBind> binds;
+  bool complete = true;
   for (u64 at = offset & ~(page - 1); at < offset + bytes; at += page) {
     if (b->committed.count(at))
       continue;
     if (b->blocks.empty() || b->block_used + page > kBlock) {
+      if (!VramFits(kBlock)) {
+        static int n = 0;
+        if (n++ < 4)
+          BASE_LOGI("gpuvk", "sparse commit refused: VRAM budget nearly spent");
+        complete = false;
+        break;
+      }
       VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
       VkMemoryAllocateFlagsInfo flags{
           VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
@@ -1849,8 +1892,10 @@ bool VulkanDevice::CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
       ai.allocationSize = kBlock;
       ai.memoryTypeIndex = b->memory_type;
       VkDeviceMemory block;
-      if (vkAllocateMemory(native.device, &ai, nullptr, &block) != VK_SUCCESS)
-        return false;
+      if (vkAllocateMemory(native.device, &ai, nullptr, &block) != VK_SUCCESS) {
+        complete = false;
+        break;
+      }
       b->blocks.push_back(block);
       b->debug_memory.AddBacking(kBlock);
       b->block_used = 0;
@@ -1866,7 +1911,7 @@ bool VulkanDevice::CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
     binds.push_back(bind);
   }
   if (binds.empty())
-    return true;
+    return complete;
   DELTA_ZONE("vk.commit_sparse");
   VkSparseBufferMemoryBindInfo buffer_binds{
       b->buffer, static_cast<u32>(binds.size()), binds.data()};
@@ -1889,7 +1934,7 @@ bool VulkanDevice::CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
   if (vkQueueBindSparse(native.queue, 1, &info, VK_NULL_HANDLE) != VK_SUCCESS)
     return false;
   sparse_value_ = signal;
-  return true;
+  return complete;
 }
 
 void VulkanDevice::SetName(rhi::Object* object, const char* name) {
@@ -1948,18 +1993,30 @@ bool VulkanDevice::SupportsBlit(rhi::Format src, rhi::Format dst) const {
 }
 
 void VulkanDevice::QueryMemoryBudget(u64* used, u64* budget) const {
+  *used = *budget = 0;
+  if (!memory_budget_)
+    return;
   VkPhysicalDeviceMemoryBudgetPropertiesEXT b{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
   VkPhysicalDeviceMemoryProperties2 props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &b};
   vkGetPhysicalDeviceMemoryProperties2(native.phys, &props);
-  *used = *budget = 0;
   for (u32 i = 0; i < props.memoryProperties.memoryHeapCount; i++)
     if (props.memoryProperties.memoryHeaps[i].flags &
         VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
       *used += b.heapUsage[i];
       *budget += b.heapBudget[i];
     }
+}
+
+// The budget counts every process on the GPU. Running VRAM dry starves the
+// driver's own allocations and can wedge the GPU for the whole machine, so
+// optional VRAM keeps a margin below it.
+bool VulkanDevice::VramFits(u64 bytes) const {
+  constexpr u64 kHeadroom = 768ull << 20;
+  u64 used = 0, budget = 0;
+  QueryMemoryBudget(&used, &budget);
+  return !budget || used + bytes + kHeadroom <= budget;
 }
 
 u64 VulkanDevice::Submit(rhi::CommandList* const* lists, u32 count) {

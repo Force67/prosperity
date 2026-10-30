@@ -55,6 +55,7 @@ class VulkanBuffer final : public rhi::Buffer {
   base::Vector<VkDeviceMemory> blocks;
   u64 block_used = 0;
   u32 memory_type = 0;
+  u64 rebar_bytes = 0;
   [[no_unique_address]] memory_debug::Record debug_memory;
   void SetMapped(u8* p) { mapped_ = p; }
   void SetAddress(u64 a) { address_ = a; }
@@ -291,6 +292,7 @@ class VulkanDevice final : public rhi::Device {
                  u64 after) override;
   bool SupportsBlit(rhi::Format src, rhi::Format dst) const override;
   void QueryMemoryBudget(u64* used, u64* budget) const override;
+  bool VramFits(u64 bytes) const;
   u64 Submit(rhi::CommandList* const* lists, u32 count) override;
   bool IsComplete(u64 submission) override;
   bool Wait(u64 submission, u64 timeout_ns) override;
@@ -356,6 +358,8 @@ class VulkanDevice final : public rhi::Device {
   VkCommandBuffer side_cmd_ = VK_NULL_HANDLE;
   VkFence side_fence_ = VK_NULL_HANDLE;
   base::Atomic<bool> side_busy_{false};
+  base::Atomic<u64> rebar_used_{0};
+  bool memory_budget_ = false;
   u64 submitted_ = 0;
   ImageAllocator images_;
   base::Mutex set_pool_mutex_;
