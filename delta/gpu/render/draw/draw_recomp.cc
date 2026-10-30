@@ -1999,7 +1999,7 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
         (kCbInfo == 1 || d.vs_addr == (u64)kCbInfo)) {
       static int shown = 0;
       if (shown++ < 40) {
-        const float* f = reinterpret_cast<const float*>(cb_dst);
+        const float* f = reinterpret_cast<const float*>(cb.base);
         base::String line;
         base::FormatTo(line, "vs={:#x} bind={} base={:#x} n={} @0: ",
                        (unsigned long)d.vs_addr, i, (unsigned long)cb.base, n);

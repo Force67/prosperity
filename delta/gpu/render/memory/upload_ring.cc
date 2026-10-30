@@ -49,11 +49,17 @@ u64 VbRingBytes() {
 
 namespace {
 
-rhi::Buffer* HostBuffer(u64 bytes, u32 usage, const char* name, u8** map) {
+// Shaders read the rings straight from the mapping, so they want resizable-BAR
+// VRAM; the CPU only ever writes them, front to back.
+rhi::Buffer* HostBuffer(u64 bytes,
+                        u32 usage,
+                        const char* name,
+                        u8** map,
+                        rhi::MemoryKind memory = rhi::MemoryKind::kUploadDevice) {
   rhi::BufferDesc desc;
   desc.size = bytes;
   desc.usage = usage;
-  desc.memory = rhi::MemoryKind::kUpload;
+  desc.memory = memory;
   desc.name = name;
   rhi::Buffer* buffer = Device().CreateBuffer(desc);
   *map = buffer ? buffer->mapped() : nullptr;
@@ -363,7 +369,8 @@ bool AllocateTextureUpload(u32 slot,
   }
   TextureUploadBlock block;
   block.buffer =
-      HostBuffer(capacity, rhi::kBufferCopySrc, "texture upload", &block.map);
+      HostBuffer(capacity, rhi::kBufferCopySrc, "texture upload", &block.map,
+                 rhi::MemoryKind::kUpload);
   if (!block.buffer)
     return false;
   block.capacity = capacity;

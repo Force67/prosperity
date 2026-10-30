@@ -102,7 +102,7 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
   rhi::BufferDesc desc;
   desc.size = kBlockBytes;
   desc.usage = rhi::kBufferVertex;
-  desc.memory = rhi::MemoryKind::kUpload;
+  desc.memory = rhi::MemoryKind::kUploadDevice;
   desc.name = "guest buffer cache";
   Block block;
   block.buffer = Device().CreateBuffer(desc);
