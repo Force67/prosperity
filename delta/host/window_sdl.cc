@@ -528,10 +528,19 @@ bool CreateFrameResources(FrameSlot& slot, u32 w, u32 h, VkFormat fmt) {
   vkGetBufferMemoryRequirements(g_window.device, slot.staging, &br);
   VkMemoryAllocateInfo ba{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   ba.allocationSize = br.size;
-  ba.memoryTypeIndex = FindMemoryType(br.memoryTypeBits,
-                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  VK_CHECK(vkAllocateMemory(g_window.device, &ba, nullptr, &slot.staging_mem));
+  // The CPU writes each frame front to back and never reads it, so with
+  // resizable BAR it goes straight to VRAM and the copy stays on the GPU.
+  constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  ba.memoryTypeIndex = FindMemoryType(
+      br.memoryTypeBits, kHost | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (ba.memoryTypeIndex == UINT32_MAX ||
+      vkAllocateMemory(g_window.device, &ba, nullptr, &slot.staging_mem) !=
+          VK_SUCCESS) {
+    ba.memoryTypeIndex = FindMemoryType(br.memoryTypeBits, kHost);
+    VK_CHECK(
+        vkAllocateMemory(g_window.device, &ba, nullptr, &slot.staging_mem));
+  }
   VK_CHECK(
       vkBindBufferMemory(g_window.device, slot.staging, slot.staging_mem, 0));
   VK_CHECK(vkMapMemory(g_window.device, slot.staging_mem, 0, size, 0,
