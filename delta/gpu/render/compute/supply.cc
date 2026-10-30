@@ -718,17 +718,24 @@ bool GatherDrawBuffer(u64 base,
     u64 bytes = 0, padded_bytes = 0, revision = 0, stamp = 0;
     int last_frame = 0;
   };
+  // Every gather is a full copy of the guest range, so a scene that rewrites a
+  // big buffer between draws needs one copy per draw; cap each frame's pool
+  // so it declines instead of filling VRAM.
+  constexpr u64 kPoolCap = 512ull << 20;
   static base::Vector<Gathered> slots[2];
+  static u64 slot_bytes[2];
   static base::HashMap<u64, size_t> latest;
   static int frame = -1;
   static size_t used = 0;
   static const guest::SessionReset reset_gathered([] {
     guest::ResetResource(slots);
     guest::ResetResource(latest);
+    slot_bytes[0] = slot_bytes[1] = 0;
     frame = -1;
     used = 0;
   });
   auto& pool = slots[g_frame.slot_idx];
+  u64& pool_bytes = slot_bytes[g_frame.slot_idx];
   if (frame != g_frame.num) {
     frame = g_frame.num;
     latest.clear();
@@ -738,6 +745,8 @@ bool GatherDrawBuffer(u64 base,
         ++i;
         continue;
       }
+      if (pool[i].buffer)
+        pool_bytes -= pool[i].buffer->desc().size;
       Device().Destroy(pool[i].buffer);
       pool.erase(pool.begin() + i);
     }
@@ -758,13 +767,21 @@ bool GatherDrawBuffer(u64 base,
       }
     }
   }
+  const u64 size = (padded_bytes + 65535) & ~u64(65535);
+  const rhi::Buffer* reused = used < pool.size() ? pool[used].buffer : nullptr;
+  const bool grow = !reused || reused->desc().size < padded_bytes;
+  const u64 freed = grow && reused ? reused->desc().size : 0;
+  if (grow && pool_bytes - freed + size > kPoolCap) {
+    g_cs_stats.buf_bridge_declined++;
+    return false;
+  }
   if (used == pool.size())
     pool.emplace_back();
   auto& gathered = pool[used++];
   gathered.last_frame = g_frame.num;
   if (!gathered.buffer || gathered.buffer->desc().size < padded_bytes) {
     rhi::BufferDesc desc;
-    desc.size = (padded_bytes + 65535) & ~u64(65535);
+    desc.size = size;
     desc.usage = rhi::kBufferVertex | rhi::kBufferIndex | rhi::kBufferUniform |
                  rhi::kBufferStorage | rhi::kBufferCopyDst |
                  rhi::kBufferCopySrc;
@@ -772,9 +789,12 @@ bool GatherDrawBuffer(u64 base,
     auto* replacement = Device().CreateBuffer(desc);
     if (!replacement)
       return false;
-    if (gathered.buffer)
+    if (gathered.buffer) {
+      pool_bytes -= gathered.buffer->desc().size;
       Device().Destroy(gathered.buffer);
+    }
     gathered.buffer = replacement;
+    pool_bytes += size;
   }
   if (padded_bytes > bytes) {
     EndRegion();
