@@ -196,6 +196,19 @@ i32 DceDevicePs5::Ioctl(u32 command, void* args) {
     }
   }
   switch (r.op) {
+    case 0x13: {
+      // Current output mode, behind sceVideoOutGetOutputStatus: {u32 width,
+      // u32 height, .., f32 refresh at +0x10, u64 flags, u8 colorimetry}. The
+      // library buckets the width into the resolution class, so a 4K display
+      // is reported here as 3840 pixels, not as the class.
+      if (r.size != 0x30)
+        return -static_cast<i32>(SysError::eINVAL);
+      std::memset(p, 0, r.size);
+      reinterpret_cast<u32*>(p)[0] = 3840;
+      reinterpret_cast<u32*>(p)[1] = 2160;
+      reinterpret_cast<f32*>(p)[4] = 59.94f;
+      break;
+    }
     case 9:
       if (r.size != 8 || r.result_size != 8)
         return -static_cast<i32>(SysError::eINVAL);
