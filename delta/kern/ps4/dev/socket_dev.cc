@@ -12,8 +12,15 @@
 #include <cerrno>
 #include <cstring>
 #include "base/arch.h"
+#include "base/containers/vector.h"
+#include "base/logging.h"
+#include "base/strings/format.h"
+#include "base/threading/lock_guard.h"
+#include "base/threading/mutex.h"
 #include "guest/session.h"
+#include "options/options.h"
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -24,6 +31,12 @@
 
 namespace kern {
 namespace {
+
+DELTA_OPTION(bool,
+             kNetworkAccess,
+             "DELTA_NETWORK_ACCESS",
+             false,
+             "let titles send network traffic beyond this machine");
 
 // FreeBSD address families, as the guest sees them.
 constexpr u8 kBsdAfInet = 2;
@@ -105,6 +118,48 @@ int FromErrno() {
   return -errno;
 }
 
+bool IsLoopback(const sockaddr_storage& sa) {
+  if (sa.ss_family == AF_INET)
+    return (ntohl(reinterpret_cast<const sockaddr_in&>(sa).sin_addr.s_addr) >>
+            24) == 127;
+  if (sa.ss_family == AF_INET6) {
+    const auto& a = reinterpret_cast<const sockaddr_in6&>(sa).sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(&a))
+      return a.s6_addr[12] == 127;
+    return IN6_IS_ADDR_LOOPBACK(&a);
+  }
+  return false;
+}
+
+// Logs each refused destination once, so the user can see what a title tried
+// to reach without the log filling up with its retries.
+void NoteBlocked(const sockaddr_storage& sa) {
+  static base::Mutex mutex;
+  static base::Vector<base::String> seen;
+  char host[INET6_ADDRSTRLEN] = "?";
+  u16 port = 0;
+  if (sa.ss_family == AF_INET) {
+    const auto& in = reinterpret_cast<const sockaddr_in&>(sa);
+    inet_ntop(AF_INET, &in.sin_addr, host, sizeof(host));
+    port = ntohs(in.sin_port);
+  } else {
+    const auto& in6 = reinterpret_cast<const sockaddr_in6&>(sa);
+    inet_ntop(AF_INET6, &in6.sin6_addr, host, sizeof(host));
+    port = ntohs(in6.sin6_port);
+  }
+  base::String dest;
+  base::FormatTo(dest, "{}:{}", host, port);
+  base::LockGuard lock(mutex);
+  for (const auto& s : seen)
+    if (s == dest)
+      return;
+  seen.push_back(dest);
+  BASE_LOGW("net",
+            "blocked a send to {} (network access is off; "
+            "+DELTA_NETWORK_ACCESS=1 allows it)",
+            dest.c_str());
+}
+
 }  // namespace
 
 SocketDevice::SocketDevice(ObjectTable& objects, int host_fd, int guest_family)
@@ -142,6 +197,10 @@ i64 SocketDevice::Sendto(const void* buf,
                          u32 addr_len) {
   sockaddr_storage sa;
   socklen_t n = ToHost(guest_addr, addr_len, sa);
+  if (n && !kNetworkAccess && !IsLoopback(sa)) {
+    NoteBlocked(sa);
+    return -SysError::eNETUNREACH;
+  }
   ssize_t r =
       n ? ::sendto(fd_, buf, len, flags, reinterpret_cast<sockaddr*>(&sa), n)
         : ::send(fd_, buf, len, flags);

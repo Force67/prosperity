@@ -154,6 +154,12 @@ ModulePtr Process::LoadModule(base::StringRef name) {
        name == base::StringRef("libSceGnmDriverForNeoMode"));
   if (is_ps4_gnm_driver)
     name = base::StringRef("libSceGnmDriver");
+  // Some PS5 sysmodules carry a "-module" SONAME (libSceFont-module.prx is
+  // libSceFont.sprx) and a title can name that in DT_NEEDED. Use the file name
+  // so a later load by file name finds this copy.
+  constexpr mem_size kModuleSuffix = 7;
+  if (plat_ == Platform::kPs5 && name.ends_with("-module"))
+    name = name.substr(0, name.length() - kModuleSuffix);
 
   auto mod = GetModule(name);
   if (mod)
