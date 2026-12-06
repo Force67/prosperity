@@ -48,6 +48,7 @@
 #include "kern/ps4/dev/usbctl_dev.h"
 #include "kern/ps4/dev/vtrm_dev.h"
 #include "kern/ps4/dev/zero_dev.h"
+#include "kern/ps5/dev/amm_dev.h"
 #include "kern/ps5/dev/dce_dev.h"
 #include "kern/ps5/dev/dma_dev.h"  // PS5 /dev/dmem (shared-memfd mapping)
 #include "kern/ps5/dev/gc_dev.h"   // PS5 AGC /dev/gc device
@@ -179,6 +180,8 @@ static Device* MakeDevice(const char* device_name) {
               : static_cast<Device*>(new DceDevice(proc->GetObjTable()));
   if (xname == "dipsw")
     dev = new DipswDevice(proc->GetObjTable());
+  if (xname == "a53mm" && proc->GetPlatform() == Process::Platform::kPs5)
+    dev = new AmmDevice(proc->GetObjTable());
   // /dev/rng seeds libSceSsl's module start; without it NpManager never
   // initializes and every NP query answers "not initialized".
   if (xname == "random" || xname == "urandom" || xname == "rng")

@@ -35,6 +35,15 @@ class DmaDevice : public Device {
 // if the backing could not be created. See ps5-boot-progress memory.
 int DmemBackingFd();
 
+// First-fit physical reservation in [lo, hi), as sceKernelAllocateDirectMemory;
+// 0 or a negative errno.
+int AllocateDirectMemory(u64 lo,
+                         u64 hi,
+                         u64 len,
+                         u64 align,
+                         u32 mem_type,
+                         u64* out);
+
 // Memory type (SCE_KERNEL_WB_ONION / WC_GARLIC / ...) of the direct-memory
 // reservation covering a physical offset, or -1 when none does.
 int DmemTypeForOffset(u64 off);

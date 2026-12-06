@@ -26,6 +26,7 @@
 #include "kern/memory_budget.h"
 #include "kern/process.h"
 #include "kern/ps4/hardware_mode.h"
+#include "kern/ps5/dev/amm_dev.h"
 
 #include <ctime>
 #include "base/algorithm.h"
@@ -443,7 +444,20 @@ int PS4ABI sys_sysctl(int* name,
     return 0;
   }
 
-  // Benign zero-filled PS5 config oids ({0x1337,9}): kern.amm.param,
+  // kern.amm.param (synthetic {0x1337,13}): the AMM window, as /dev/a53mm
+  // reports it.
+  else if (name[0] == 0x1337 && name[1] == 13 && namelen == 2) {
+    if (oldp && oldlenp) {
+      u64 param[7] = {0x38};
+      FillAmmParam(param);
+      const size_t n = base::Min<size_t>(*oldlenp, sizeof(param));
+      std::memcpy(oldp, param, n);
+      *oldlenp = n;
+    }
+    return 0;
+  }
+
+  // Benign zero-filled PS5 config oids ({0x1337,9}):
   // kern.app.memconf, machdep.auto_update_version, kern.gjevmtrb. Zero =
   // default/no-override/off; a missing answer is not survivable (libSceAgc
   // aborts when the gjevmtrb query errors).
@@ -492,7 +506,12 @@ int PS4ABI sys_sysctl(int* name,
       static_cast<u32*>(oldp)[1] = 11;
       *oldlenp = 8;
       return 0;
-    } else if (name == "kern.amm.param" || name == "kern.app.memconf" ||
+    } else if (name == "kern.amm.param") {
+      static_cast<u32*>(oldp)[0] = 0x1337;
+      static_cast<u32*>(oldp)[1] = 13;
+      *oldlenp = 8;
+      return 0;
+    } else if (name == "kern.app.memconf" ||
                name == "machdep.auto_update_version" ||
                name == "kern.gjevmtrb" || name == "kern.nfxtmeqp" ||
                name == "kern.vegccsjk") {

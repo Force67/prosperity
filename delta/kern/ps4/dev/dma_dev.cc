@@ -259,6 +259,15 @@ void DmemLargestHole(u64 lo,
 }
 }  // namespace
 
+int AllocateDirectMemory(u64 lo,
+                         u64 hi,
+                         u64 len,
+                         u64 align,
+                         u32 mem_type,
+                         u64* out) {
+  return DmemAllocate(lo, hi, len, align, mem_type, out);
+}
+
 // Memory type of the reservation owning `off`, or -1; sceKernelVirtualQuery
 // must report the type the allocation was made with, not one inferred from
 // protection.

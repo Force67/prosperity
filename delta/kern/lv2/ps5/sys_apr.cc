@@ -26,6 +26,7 @@
 #include "io/file.h"
 
 #include "kern/lv2/error_table.h"
+#include "kern/lv2/ps5/ampr.h"
 #include "kern/lv2/ps5/handlers.h"
 #include "kern/lv2/sys_event.h"
 #include "kern/lv2/sys_mem.h"
@@ -45,6 +46,8 @@ constexpr u32 kPathMax = 1024;
 constexpr u64 kBufferMax = 64ull << 20;
 constexpr u32 kPendingMax = 0x1000;  // completions not yet waited for
 constexpr u32 kPriorities = 7;       // 1..6
+// APR priorities 1..6, then the three AMM priorities.
+constexpr u32 kQueues = kPriorities + 3;
 constexpr i16 kEvfiltAmpr = -25;
 
 // SceAprResultBuffer error codes.
@@ -88,6 +91,7 @@ struct AprFile {
 };
 
 struct Request {
+  AmprExecute exec;
   const u32* cmd;
   u32 ndw;
   u32 id;  // 0: nobody waits for it
@@ -107,8 +111,8 @@ base::HashMap<base::String, u32> g_file_ids;
 
 base::Mutex g_m;
 base::ConditionVariable g_cv;
-base::SimpleDeque<Request> g_queues[kPriorities];
-bool g_workers[kPriorities];
+base::SimpleDeque<Request> g_queues[kQueues];
+bool g_workers[kQueues];
 base::HashMap<u32, Completion> g_completions;
 u32 g_next_id = 1;
 u32 g_counters[256];
@@ -294,6 +298,133 @@ int Read(GatherScatter& gs, u32 file, u64 dst, u64 len, u64 off) {
   return 0;
 }
 
+// The commands APR and AMM buffers share: waits, writes, events, nops.
+int CommonCommand(const u32* c, u32 n) {
+  const u32 hdr = c[0];
+  switch (static_cast<u8>(hdr)) {
+    case kWaitOnAddress: {
+      const u64 addr = c[1] | u64(hdr >> 16) << 32;
+      const u64 ref = (n >= 3 ? c[2] : 0) | (n >= 4 ? u64(c[3]) << 32 : 0);
+      const u32 cmp = (hdr >> 13) & 7;
+      if (addr & 7)
+        return kErrWaitAddress;
+      const auto* p = reinterpret_cast<const volatile u64*>(addr);
+      if (!host_memory::IsMemoryRangeMapped(const_cast<u64*>(p), 8))
+        return kErrFaultWaitAddress;
+      WaitUntil([&] { return Compare(*p, ref, cmp, 64); }, "waitOnAddress",
+                addr);
+      break;
+    }
+    case kWaitOnCounter: {
+      const u32 idx = hdr >> 24;
+      const u32 cmp = (hdr >> 13) & 7;
+      u64 ref = (hdr >> 16) & 0xff;
+      u32 access = 1, mask_op = 0;
+      u64 mask = ~0ull;
+      if (n >= 2) {
+        access = ((c[1] >> 24) & 7) ^ 1;
+        mask_op = (c[1] >> 28) & 3;
+        if (n == 2 && mask_op) {
+          ref |= u64(c[1] & 0xff) << 8;
+          mask = (c[1] >> 8) & 0xffff;
+        } else {
+          ref |= u64(c[1] & 0xffffff) << 8;
+        }
+        if (n == 3) {
+          if (mask_op)
+            mask = c[2];
+          else
+            ref |= u64(c[2]) << 32;
+        }
+        if (n >= 5) {
+          ref |= u64(c[2]) << 32;
+          mask = c[3] | u64(c[4]) << 32;
+        }
+      }
+      if (access == 0 && (idx & 1))
+        return kErrFormat;
+      const u32 bits = AccessBits(access);
+      WaitUntil(
+          [&] {
+            u64 v = ReadCounter(idx, access);
+            if (mask_op)
+              v &= mask;
+            return Compare(v, ref, cmp, bits);
+          },
+          "waitOnCounter", idx);
+      break;
+    }
+    case kWriteAddress:
+    case kWriteAddress | kImmediate: {
+      const u64 addr = (c[1] & ~7u) | u64(hdr >> 16) << 32;
+      u64 value = (hdr >> 12) & 3;
+      if (n >= 3)
+        value |= u64(c[2]) << 2;
+      if (n >= 4)
+        value |= u64(c[3]) << 34;
+      auto* p = reinterpret_cast<u64*>(addr);
+      if (!host_memory::IsMemoryRangeMapped(p, 8))
+        return kErrFaultWrite;
+      switch (c[1] & 7) {
+        case 0:
+          break;
+        case 1:
+          value = TimeCounter();
+          break;
+        case 2:
+        case 3: {
+          base::LockGuard<base::Mutex> lk(g_m);
+          value = ReadCounter(static_cast<u32>(value), (c[1] & 7) == 3 ? 0 : 1);
+          break;
+        }
+        default:
+          return kErrWriteSource;
+      }
+      host_memory::BeforeHostWrite(p, 8);
+      __atomic_store_n(p, value, __ATOMIC_RELEASE);
+      break;
+    }
+    case kWriteCounter:
+    case kWriteCounter | kImmediate: {
+      const u32 idx = hdr >> 24;
+      u64 value = (hdr >> 12) & 0xfff;
+      u32 access = 1, wop = 0;
+      if (n >= 2) {
+        value |= u64(c[1] & 0xfffff) << 12;
+        access = ((c[1] >> 20) & 7) ^ 1;
+        wop = (c[1] >> 24) & 7;
+      }
+      if (n >= 3)
+        value |= u64(c[2]) << 32;
+      if (access == 0 && (idx & 1))
+        return kErrFormat;
+      base::LockGuard<base::Mutex> lk(g_m);
+      WriteCounter(idx, access, value, wop);
+      g_cv.NotifyAll();
+      break;
+    }
+    case kWriteEventQueue:
+    case kWriteEventQueue | kImmediate: {
+      if (n != 5)
+        return kErrFormat;
+      const u64 eq = c[1] | u64(hdr >> 16) << 32;
+      auto* proc = Process::GetActive();
+      auto obj = proc ? proc->GetObjTable().Get(static_cast<u32>(eq))
+                      : ObjectRef<Object>();
+      if (!obj || obj->type() != Object::Type::kEqueue)
+        return kErrEventQueue;
+      static_cast<Equeue*>(obj.get())->Trigger(
+          c[2], kEvfiltAmpr, static_cast<i64>(c[3] | u64(c[4]) << 32));
+      break;
+    }
+    case kNop:
+      break;
+    default:
+      return kErrOpcode;
+  }
+  return 0;
+}
+
 // Runs one command buffer; on failure `*err_dw` is the failing command.
 int Execute(const u32* cmd, u32 ndw, u32* err_dw) {
   GatherScatter gs;
@@ -308,124 +439,6 @@ int Execute(const u32* cmd, u32 ndw, u32* err_dw) {
     pos += n;
     const u8 op = static_cast<u8>(hdr);
     switch (op) {
-      case kWaitOnAddress: {
-        const u64 addr = c[1] | u64(hdr >> 16) << 32;
-        const u64 ref = (n >= 3 ? c[2] : 0) | (n >= 4 ? u64(c[3]) << 32 : 0);
-        const u32 cmp = (hdr >> 13) & 7;
-        if (addr & 7)
-          return kErrWaitAddress;
-        const auto* p = reinterpret_cast<const volatile u64*>(addr);
-        if (!host_memory::IsMemoryRangeMapped(const_cast<u64*>(p), 8))
-          return kErrFaultWaitAddress;
-        WaitUntil([&] { return Compare(*p, ref, cmp, 64); }, "waitOnAddress",
-                  addr);
-        break;
-      }
-      case kWaitOnCounter: {
-        const u32 idx = hdr >> 24;
-        const u32 cmp = (hdr >> 13) & 7;
-        u64 ref = (hdr >> 16) & 0xff;
-        u32 access = 1, mask_op = 0;
-        u64 mask = ~0ull;
-        if (n >= 2) {
-          access = ((c[1] >> 24) & 7) ^ 1;
-          mask_op = (c[1] >> 28) & 3;
-          if (n == 2 && mask_op) {
-            ref |= u64(c[1] & 0xff) << 8;
-            mask = (c[1] >> 8) & 0xffff;
-          } else {
-            ref |= u64(c[1] & 0xffffff) << 8;
-          }
-          if (n == 3) {
-            if (mask_op)
-              mask = c[2];
-            else
-              ref |= u64(c[2]) << 32;
-          }
-          if (n >= 5) {
-            ref |= u64(c[2]) << 32;
-            mask = c[3] | u64(c[4]) << 32;
-          }
-        }
-        if (access == 0 && (idx & 1))
-          return kErrFormat;
-        const u32 bits = AccessBits(access);
-        WaitUntil(
-            [&] {
-              u64 v = ReadCounter(idx, access);
-              if (mask_op)
-                v &= mask;
-              return Compare(v, ref, cmp, bits);
-            },
-            "waitOnCounter", idx);
-        break;
-      }
-      case kWriteAddress:
-      case kWriteAddress | kImmediate: {
-        const u64 addr = (c[1] & ~7u) | u64(hdr >> 16) << 32;
-        u64 value = (hdr >> 12) & 3;
-        if (n >= 3)
-          value |= u64(c[2]) << 2;
-        if (n >= 4)
-          value |= u64(c[3]) << 34;
-        auto* p = reinterpret_cast<u64*>(addr);
-        if (!host_memory::IsMemoryRangeMapped(p, 8))
-          return kErrFaultWrite;
-        switch (c[1] & 7) {
-          case 0:
-            break;
-          case 1:
-            value = TimeCounter();
-            break;
-          case 2:
-          case 3: {
-            base::LockGuard<base::Mutex> lk(g_m);
-            value =
-                ReadCounter(static_cast<u32>(value), (c[1] & 7) == 3 ? 0 : 1);
-            break;
-          }
-          default:
-            return kErrWriteSource;
-        }
-        host_memory::BeforeHostWrite(p, 8);
-        __atomic_store_n(p, value, __ATOMIC_RELEASE);
-        break;
-      }
-      case kWriteCounter:
-      case kWriteCounter | kImmediate: {
-        const u32 idx = hdr >> 24;
-        u64 value = (hdr >> 12) & 0xfff;
-        u32 access = 1, wop = 0;
-        if (n >= 2) {
-          value |= u64(c[1] & 0xfffff) << 12;
-          access = ((c[1] >> 20) & 7) ^ 1;
-          wop = (c[1] >> 24) & 7;
-        }
-        if (n >= 3)
-          value |= u64(c[2]) << 32;
-        if (access == 0 && (idx & 1))
-          return kErrFormat;
-        base::LockGuard<base::Mutex> lk(g_m);
-        WriteCounter(idx, access, value, wop);
-        g_cv.NotifyAll();
-        break;
-      }
-      case kWriteEventQueue:
-      case kWriteEventQueue | kImmediate: {
-        if (n != 5)
-          return kErrFormat;
-        const u64 eq = c[1] | u64(hdr >> 16) << 32;
-        auto* proc = Process::GetActive();
-        auto obj = proc ? proc->GetObjTable().Get(static_cast<u32>(eq))
-                        : ObjectRef<Object>();
-        if (!obj || obj->type() != Object::Type::kEqueue)
-          return kErrEventQueue;
-        static_cast<Equeue*>(obj.get())->Trigger(
-            c[2], kEvfiltAmpr, static_cast<i64>(c[3] | u64(c[4]) << 32));
-        break;
-      }
-      case kNop:
-        break;
       case kReadFile: {
         if (n < 5)
           return kErrFormat;
@@ -497,7 +510,9 @@ int Execute(const u32* cmd, u32 ndw, u32* err_dw) {
         mapping = false;
         break;
       default:
-        return kErrOpcode;
+        if (const int err = CommonCommand(c, n))
+          return err;
+        break;
     }
   }
   return mapping ? kErrMapState : 0;
@@ -515,14 +530,14 @@ void Worker(u32 prio) {
     lk.unlock();
     u32 err_dw = 0;
     const int result = host_memory::IsMemoryRangeMapped(req.cmd, req.ndw * 4u)
-                           ? Execute(req.cmd, req.ndw, &err_dw)
+                           ? req.exec(req.cmd, req.ndw, &err_dw)
                            : kErrCmdAddress;
     if (result)
-      BASE_LOGW("apr", "command buffer {:p} failed {:#x} at +{:#x}",
-                static_cast<const void*>(req.cmd), static_cast<u32>(result),
-                err_dw * 4);
+      BASE_LOGW("apr", "queue {} command buffer {:p} failed {:#x} at +{:#x}",
+                prio, static_cast<const void*>(req.cmd),
+                static_cast<u32>(result), err_dw * 4);
     else if (kAprTrace)
-      BASE_LOGI("apr", "prio {} id {} ran {} dwords", prio, req.id, req.ndw);
+      BASE_LOGI("apr", "queue {} id {} ran {} dwords", prio, req.id, req.ndw);
     lk.lock();
     if (req.id) {
       auto it = g_completions.find(req.id);
@@ -660,6 +675,56 @@ void PS4ABI Ps5AprResolveContext(u32 /*sid*/, GuestFrame* f, u8* /*xsave*/) {
   }
 }
 
+int AmprCommonCommand(const u32* cmd, u32 ndw) {
+  return CommonCommand(cmd, ndw);
+}
+
+int AmprEnqueue(AmprExecute exec,
+                const u32* cmd,
+                u32 ndw,
+                u32 queue,
+                bool track,
+                u32* result,
+                u32* id) {
+  base::UniqueLock<base::Mutex> lk(g_m);
+  u32 req_id = 0;
+  if (track) {
+    while (g_completions.size() >= kPendingMax) {
+      if (SignalInterrupts())
+        return -SysError::eINTR;
+      g_cv.WaitFor(lk, base::Milliseconds(1));
+    }
+    req_id = g_next_id++;
+    if (!g_next_id)
+      g_next_id = 1;
+    Completion c;
+    c.result_ptr = result;
+    g_completions[req_id] = c;
+  }
+  g_queues[queue].push_back({exec, cmd, ndw, req_id});
+  if (kAprTrace && host_memory::IsMemoryRangeMapped(cmd, ndw * 4)) {
+    base::String ops;
+    for (u32 pos = 0; pos < ndw && pos < 256;) {
+      base::FormatTo(ops, " {:02x}", cmd[pos] & 0xff);
+      pos += ((cmd[pos] >> 8) & 0xf) + 1;
+    }
+    BASE_LOGI("apr", "submit queue {} id {} ndw {}:{}", queue, req_id, ndw,
+              ops.c_str());
+  }
+  if (!g_workers[queue]) {
+    g_workers[queue] = true;
+    guest::SpawnThread("ampr", [queue] { Worker(queue); });
+  }
+  g_cv.NotifyAll();
+  lk.unlock();
+  if (track) {
+    if (!ValidGuest(id, 4))
+      return -SysError::eFAULT;
+    *id = req_id;
+  }
+  return 0;
+}
+
 // flag 0: fire and forget; 1: also hand the result to the wait; 2: id only.
 int PS4ABI Ps5AprSubmit(const u32* cmd,
                         u64 ndw,
@@ -674,43 +739,8 @@ int PS4ABI Ps5AprSubmit(const u32* cmd,
     return -SysError::eINVAL;
   if (ndw * 4 > kBufferMax)
     return -SysError::eINVAL;
-  base::UniqueLock<base::Mutex> lk(g_m);
-  u32 req_id = 0;
-  if (flag) {
-    while (g_completions.size() >= kPendingMax) {
-      if (SignalInterrupts())
-        return -SysError::eINTR;
-      g_cv.WaitFor(lk, base::Milliseconds(1));
-    }
-    req_id = g_next_id++;
-    if (!g_next_id)
-      g_next_id = 1;
-    Completion c;
-    c.result_ptr = flag == 1 ? result : nullptr;
-    g_completions[req_id] = c;
-  }
-  g_queues[prio].push_back({cmd, static_cast<u32>(ndw), req_id});
-  if (kAprTrace && host_memory::IsMemoryRangeMapped(cmd, ndw * 4)) {
-    base::String ops;
-    for (u32 pos = 0; pos < ndw && pos < 256;) {
-      base::FormatTo(ops, " {:02x}", cmd[pos] & 0xff);
-      pos += ((cmd[pos] >> 8) & 0xf) + 1;
-    }
-    BASE_LOGI("apr", "submit prio {} flag {} id {} ndw {}:{}", prio, flag,
-              req_id, ndw, ops.c_str());
-  }
-  if (!g_workers[prio]) {
-    g_workers[prio] = true;
-    guest::SpawnThread("apr", [prio] { Worker(prio); });
-  }
-  g_cv.NotifyAll();
-  lk.unlock();
-  if (flag) {
-    if (!ValidGuest(id, 4))
-      return -SysError::eFAULT;
-    *id = req_id;
-  }
-  return 0;
+  return AmprEnqueue(Execute, cmd, static_cast<u32>(ndw), prio, flag != 0,
+                     flag == 1 ? result : nullptr, id);
 }
 
 int PS4ABI Ps5AprStat(const u32* ids, u64 num, void* st) {
@@ -730,14 +760,7 @@ int PS4ABI Ps5AprStat(const u32* ids, u64 num, void* st) {
   return 0;
 }
 
-int PS4ABI Ps5AprWait(const u32* ids, u64 num) {
-  if (const int err = CategoryGate())
-    return err;
-  if (num != 1)
-    return -SysError::eINVAL;
-  if (!ValidGuest(ids, 4))
-    return -SysError::eFAULT;
-  const u32 id = *ids;
+int AmprWait(u32 id) {
   const u32 self = *CurrentGuestTidPtr();
   base::UniqueLock<base::Mutex> lk(g_m);
   auto it = g_completions.find(id);
@@ -770,6 +793,16 @@ int PS4ABI Ps5AprWait(const u32* ids, u64 num) {
       c.result_ptr[1] = c.error_offset;
   }
   return 0;
+}
+
+int PS4ABI Ps5AprWait(const u32* ids, u64 num) {
+  if (const int err = CategoryGate())
+    return err;
+  if (num != 1)
+    return -SysError::eINVAL;
+  if (!ValidGuest(ids, 4))
+    return -SysError::eFAULT;
+  return AmprWait(*ids);
 }
 
 }  // namespace kern
