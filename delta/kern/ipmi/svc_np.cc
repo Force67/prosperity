@@ -70,8 +70,15 @@ struct NpWeb : Service {
   const char* Name() const override { return "SceNpService"; }
 };
 
+// Game intents (activity launches, session joins) arrive through this server;
+// with no system shell none ever does, so it only has to accept the client.
+struct NpGameIntent : Service {
+  const char* Name() const override { return "SceNpGameIntent"; }
+};
+
 NpManager g_np_manager;
 NpWeb g_np_web;
+NpGameIntent g_np_game_intent;
 
 }  // namespace
 
@@ -80,6 +87,9 @@ Service& NpManagerService() {
 }
 Service& NpWebService() {
   return g_np_web;
+}
+Service& NpGameIntentService() {
+  return g_np_game_intent;
 }
 
 }  // namespace kern::ipmi

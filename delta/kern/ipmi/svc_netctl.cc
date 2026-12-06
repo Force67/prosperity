@@ -2,11 +2,13 @@
 #include <cstring>
 
 #include "kern/ipmi/services.h"
+#include "kern/ps4/dev/socket_dev.h"
 
 namespace kern::ipmi {
 namespace {
 constexpr i32 kInvalidCode = static_cast<i32>(0x80412102u);
 constexpr i32 kInvalidArgument = static_cast<i32>(0x80412107u);
+constexpr u32 kDisconnected = 0;
 constexpr u32 kIpObtained = 3;
 
 // The mounted guest has one wired interface. These are its virtual LAN
@@ -30,8 +32,8 @@ bool InterfaceInfo(u32 selector, std::array<u8, 256>& info) {
     case 3:
       word(1500);
       break;
-    case 4:  // Link up.
-      word(1);
+    case 4:  // Link state.
+      word(kNetworkAccess ? 1 : 0);
       break;
     case 5:   // BSSID.
     case 6:   // SSID.
@@ -78,7 +80,7 @@ struct NetCtl : Service {
         if (!inv.CanReply(0, sizeof(u32)))
           inv.SetResult(kInvalidArgument);
         else
-          inv.ReplyU32(0, kIpObtained);
+          inv.ReplyU32(0, kNetworkAccess ? kIpObtained : kDisconnected);
         break;
       case 0x20005: {
         u64 size = 0;

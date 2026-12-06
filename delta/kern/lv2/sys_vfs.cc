@@ -22,6 +22,7 @@
 #include "kern/lv2/sys_time.h"
 #include "kern/lv2/sys_vfs.h"
 #include "kern/probe/probe_arm.h"
+#include "kern/probe/read_watch.h"
 #include "kern/process.h"
 #include "kern/ps4/dev/ajm_dev.h"
 #include "kern/ps4/dev/authmgr_dev.h"
@@ -48,6 +49,7 @@
 #include "kern/ps4/dev/usbctl_dev.h"
 #include "kern/ps4/dev/vtrm_dev.h"
 #include "kern/ps4/dev/zero_dev.h"
+#include "kern/ps5/dev/acm_dev.h"
 #include "kern/ps5/dev/amm_dev.h"
 #include "kern/ps5/dev/dce_dev.h"
 #include "kern/ps5/dev/dma_dev.h"  // PS5 /dev/dmem (shared-memfd mapping)
@@ -57,6 +59,7 @@
 
 #include <sys/select.h>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <ctime>
 #include "base/algorithm.h"
@@ -182,6 +185,8 @@ static Device* MakeDevice(const char* device_name) {
     dev = new DipswDevice(proc->GetObjTable());
   if (xname == "a53mm" && proc->GetPlatform() == Process::Platform::kPs5)
     dev = new AmmDevice(proc->GetObjTable());
+  if (xname == "acm" && proc->GetPlatform() == Process::Platform::kPs5)
+    dev = new AcmDevice(proc->GetObjTable());
   // /dev/rng seeds libSceSsl's module start; without it NpManager never
   // initializes and every NP query answers "not initialized".
   if (xname == "random" || xname == "urandom" || xname == "rng")
@@ -411,7 +416,23 @@ i64 PS4ABI sys_read(u32 fd, void* buf, size_t nbytes) {
   // The host kernel may write the buffer (a file read): open any page a
   // cache protected, or the call fails with EFAULT.
   host_memory::BeforeHostWrite(buf, nbytes);
+  const i64 at = probe::ReadWatching() ? d->Lseek(0, 1 /*SEEK_CUR*/) : 0;
+  errno = 0;
   i64 r = d->Read(buf, nbytes);
+  // A page the write tracker protected again after BeforeHostWrite opened it
+  // fails the host read with EFAULT partway: finish it rather than hand the
+  // title a buffer with a hole in it.
+  while (r >= 0 && static_cast<size_t>(r) < nbytes && errno == EFAULT) {
+    auto* rest = static_cast<u8*>(buf) + r;
+    host_memory::BeforeHostWrite(rest, nbytes - r);
+    errno = 0;
+    const i64 more = d->Read(rest, nbytes - r);
+    if (more <= 0)
+      break;
+    r += more;
+  }
+  if (probe::ReadWatching())
+    probe::NoteFileRead("read", d->GetName().c_str(), at, buf, nbytes, r);
   ThrottleIo(r);
   FdReadStat(fd, r);
   // DELTA_READ_TRACE: log large reads (asset/texture loads) + their target
@@ -818,6 +839,38 @@ void MarkQarFd(u32 fd, bool v) {
 
 void ThrottleIo(i64 bytes);
 
+// A positioned read must not move a cursor other threads share: titles stream
+// one archive from several threads at once, and a seek-read-seek sequence let
+// one read land at another's offset.
+static i64 ReadAtOnce(Device& d, void* buf, size_t n, i64 off) {
+  const i64 r = d.ReadAt(buf, n, off);
+  if (r != -1)
+    return r;
+  const i64 saved = d.Lseek(0, kSeekCur);
+  d.Lseek(off, kSeekSet);
+  const i64 got = d.Read(buf, n);
+  if (saved >= 0)
+    d.Lseek(saved, kSeekSet);
+  return got;
+}
+
+// Same EFAULT race as sys_read: finish a positioned read the write tracker
+// cut short.
+static i64 ReadAtOffset(Device& d, void* buf, size_t n, i64 off) {
+  errno = 0;
+  i64 r = ReadAtOnce(d, buf, n, off);
+  while (r >= 0 && static_cast<size_t>(r) < n && errno == EFAULT) {
+    auto* rest = static_cast<u8*>(buf) + r;
+    host_memory::BeforeHostWrite(rest, n - r);
+    errno = 0;
+    const i64 more = ReadAtOnce(d, rest, n - r, off + r);
+    if (more <= 0)
+      break;
+    r += more;
+  }
+  return r;
+}
+
 i64 PS4ABI sys_pread(u32 fd, void* buf, size_t nbytes, i64 offset) {
   auto d = FdToDevice(fd);
   if (!d) {
@@ -829,14 +882,12 @@ i64 PS4ABI sys_pread(u32 fd, void* buf, size_t nbytes, i64 offset) {
   struct timespec t0;
   if (kQarBuf)
     clock_gettime(CLOCK_MONOTONIC, &t0);
-  i64 saved = d->Lseek(0, kSeekCur);
-  d->Lseek(offset, kSeekSet);
   // The host kernel may write the buffer (a file read): open any page a
   // cache protected, or the call fails with EFAULT.
   host_memory::BeforeHostWrite(buf, nbytes);
-  i64 r = d->Read(buf, nbytes);
-  if (saved >= 0)
-    d->Lseek(saved, kSeekSet);
+  i64 r = ReadAtOffset(*d, buf, nbytes, offset);
+  if (probe::ReadWatching())
+    probe::NoteFileRead("pread", d->GetName().c_str(), offset, buf, nbytes, r);
   long read_us = 0;
   if (kQarBuf) {
     struct timespec t1;
@@ -989,23 +1040,16 @@ i64 PS4ABI sys_preadv(u32 fd, const void* iov, int iovcnt, i64 offset) {
   auto d = FdToDevice(fd);
   if (!d)
     return -SysError::eBADF;
-  const i64 saved = d->Lseek(0, kSeekCur);
   i64 total = 0;
   for (int i = 0; i < iovcnt; ++i) {
-    d->Lseek(offset + total, kSeekSet);
     host_memory::BeforeHostWrite(segs[i].iov_base, segs[i].iov_len);
-    i64 r = d->Read(segs[i].iov_base, segs[i].iov_len);
-    if (r < 0) {
-      if (saved >= 0)
-        d->Lseek(saved, kSeekSet);
+    i64 r = ReadAtOffset(*d, segs[i].iov_base, segs[i].iov_len, offset + total);
+    if (r < 0)
       return total ? total : r;
-    }
     total += r;
     if (static_cast<size_t>(r) < segs[i].iov_len)
       break;  // short read: end of file
   }
-  if (saved >= 0)
-    d->Lseek(saved, kSeekSet);
   return total;
 }
 

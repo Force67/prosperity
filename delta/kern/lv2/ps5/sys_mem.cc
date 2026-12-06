@@ -87,4 +87,13 @@ int PS4ABI Ps5Mname(u8* addr, size_t len, const char* name, void* /*unused*/) {
   return NameMemoryRange(addr, len, name, 0x800000000000ull);
 }
 
+// Physically contiguous shared memory. Contiguity is invisible to us, so a
+// plain shm object serves; libSceAudioOut2 has no fallback when it is refused.
+int PS4ABI Ps5PhyshmOpen(const char* path, u32 flags, u16 mode) {
+  return sys_shm_open(path, flags, mode);
+}
+int PS4ABI Ps5PhyshmUnlink(const char* path) {
+  return sys_shm_unlink(path);
+}
+
 }  // namespace kern

@@ -121,9 +121,14 @@ class Run:
                 self.fps.append((t, float(m.group(1))))
                 self.io.append((t, self.read_bytes()))
             self.last_fps_t = time.time()
-        if "[assert]" in line:
+        if "[assert]" in line and "skipped guest" in line:
             m = re.search(r"@ (\S+)", line)
-            self.asserts[m.group(1) if m else line[:80]] += 1
+            site = m.group(1) if m else line[:80]
+            h = re.search(r"hits=(\d+)", line)
+            if h:
+                self.asserts[site] = max(self.asserts[site], int(h.group(1)))
+            else:
+                self.asserts[site] += 1
         if "entered sig=" in line:
             self.crashed = True
         if self.crashed and "crashHandler" in line and "maps" not in line:
@@ -344,14 +349,14 @@ def film(dir_, out):
     frames = sorted(f for f in os.listdir(dir_) if f.startswith("every_"))
     if not frames:
         return None
-    cols = 4
+    n = len(frames)
+    cols = 4 if n <= 16 else 6
+    w, h = (480, 270) if n <= 16 else (320, 180)
     inputs, filt = [], []
-    for i, f in enumerate(frames[:16]):
+    for i, f in enumerate(frames):
         inputs += ["-i", os.path.join(dir_, f)]
-        filt.append(f"[{i}]scale=480:-1[s{i}]")
-    n = min(len(frames), 16)
-    rows = (n + cols - 1) // cols
-    layout = "|".join(f"{(i % cols) * 480}_{(i // cols) * 270}" for i in range(n))
+        filt.append(f"[{i}]scale={w}:-1[s{i}]")
+    layout = "|".join(f"{(i % cols) * w}_{(i // cols) * h}" for i in range(n))
     chain = "".join(f"[s{i}]" for i in range(n))
     fc = ";".join(filt) + f";{chain}xstack=inputs={n}:layout={layout}:fill=black" \
         if n > 1 else f"{filt[0]};[s0]null"
@@ -750,6 +755,8 @@ def main():
     p.add_argument("--pad", default="", help="DELTA_PAD_SCRIPT, seconds:button")
     p.add_argument("--film", type=int, default=0,
                    help="snapshot every N frames into a filmstrip")
+    p.add_argument("--film-max", type=int, default=16,
+                   help="most filmstrip frames to keep (up to 48)")
     p.add_argument("--capture", default="",
                    help="GPU frame capture into OUT/cap, then exit and "
                         "summarize: t=SECS, busy=DRAWS, f=FRAME, or t=SECS,busy=DRAWS")
@@ -793,7 +800,8 @@ def main():
         opts.append(f"DELTA_PAD_SCRIPT={a.pad}")
     if a.film:
         os.makedirs(film_dir)
-        opts += [f"DELTA_GPU_SNAPEVERY={a.film}", "DELTA_GPU_SNAPEVERY_MAX=16",
+        opts += [f"DELTA_GPU_SNAPEVERY={a.film}",
+                 f"DELTA_GPU_SNAPEVERY_MAX={min(a.film_max, 48)}",
                  f"DELTA_GPU_DUMP_DIR={film_dir}"]
     cap_dir = os.path.join(a.out, "cap")
     if a.capture:

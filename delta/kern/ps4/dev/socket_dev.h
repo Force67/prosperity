@@ -14,8 +14,17 @@
 
 #include "base/arch.h"
 #include "kern/ps4/dev/device.h"
+#include "options/options.h"
 
 namespace kern {
+
+// Off by default: a title reaches beyond this machine only with the user's
+// consent. Without it the guest sees an unplugged network.
+DELTA_OPTION_INLINE(bool,
+                    kNetworkAccess,
+                    "DELTA_NETWORK_ACCESS",
+                    false,
+                    "let titles send network traffic beyond this machine");
 
 class SocketDevice : public Device {
  public:

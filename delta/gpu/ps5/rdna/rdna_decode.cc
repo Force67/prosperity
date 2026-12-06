@@ -114,6 +114,11 @@ Enc Classify(u32 w, u32& opcode) {
       return Enc::kMtbuf;
     case 0x3C:
       opcode = ((w >> 18) & 0x7F) | ((w & 1) << 7);
+      // The Prospero "_a" sample and gather variants (0xa0..0xdf) take the
+      // operands of their plain forms 0x20..0x5f; the adjust rides in sampler
+      // dword 3 bits the sampler setup ignores.
+      if (opcode >= 0xA0 && opcode <= 0xDF)
+        opcode &= 0x7F;
       return Enc::kMimg;
     case 0x3D:
       opcode = (w >> 18) & 0xFF;

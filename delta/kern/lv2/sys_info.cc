@@ -194,17 +194,18 @@ int PS4ABI sys_sysctl(int* name,
     return 0;
   }
 
-  // PS5 kern.proc.68: 8-byte per-process info libkernel caches for a getter
-  // sceSaveDataInitialize3 calls; non-zero block = "already cached". Left
-  // ENOENT the getter returns 0x80020001 forever and save-data init spins at
-  // 100% CPU. libkernel defaults the value to 0 when the getter fails, so 0 is
-  // safe.
+  // PS5 kern.proc.68: 8-byte per-process info libkernel caches; the second
+  // dword is the title's SDK version. Left ENOENT the getter returns 0x80020001
+  // forever and save-data init spins at 100% CPU. libSceAudioOut gates
+  // sceAudioOut2GetSpeakerInfo modes on it, so 0 refused the newer ones.
   else if (name[0] == 1 && name[1] == 14 && name[2] == 68 && namelen >= 3 &&
            Process::GetActive()->GetPlatform() == Process::Platform::kPs5) {
     if (oldp && oldlenp) {
       std::memset(oldp, 0, *oldlenp);
-      if (*oldlenp >= 2 * sizeof(u32))
+      if (*oldlenp >= 2 * sizeof(u32)) {
         static_cast<u32*>(oldp)[0] = 1;
+        static_cast<u32*>(oldp)[1] = Process::GetActive()->GetSdkVersion();
+      }
     }
     return 0;
   }
@@ -457,8 +458,22 @@ int PS4ABI sys_sysctl(int* name,
     return 0;
   }
 
+  // kern.app.memconf (synthetic {0x1337,14}): the app memory configuration.
+  // libkernel refuses sceKernelMapDirectMemory2 and two other direct-memory
+  // calls with EOPNOTSUPP below 2, and a title asserting past that failure
+  // runs on with the pages it asked for unmapped.
+  else if (name[0] == 0x1337 && name[1] == 14 && namelen == 2) {
+    if (oldp && oldlenp && *oldlenp >= sizeof(u64)) {
+      auto* proc = Process::GetActive();
+      *static_cast<u64*>(oldp) =
+          proc && proc->GetPlatform() == Process::Platform::kPs5 ? 2 : 0;
+      *oldlenp = sizeof(u64);
+    }
+    return 0;
+  }
+
   // Benign zero-filled PS5 config oids ({0x1337,9}):
-  // kern.app.memconf, machdep.auto_update_version, kern.gjevmtrb. Zero =
+  // machdep.auto_update_version, kern.gjevmtrb. Zero =
   // default/no-override/off; a missing answer is not survivable (libSceAgc
   // aborts when the gjevmtrb query errors).
   else if (name[0] == 0x1337 && name[1] == 9 && namelen == 2) {
@@ -511,8 +526,12 @@ int PS4ABI sys_sysctl(int* name,
       static_cast<u32*>(oldp)[1] = 13;
       *oldlenp = 8;
       return 0;
-    } else if (name == "kern.app.memconf" ||
-               name == "machdep.auto_update_version" ||
+    } else if (name == "kern.app.memconf") {
+      static_cast<u32*>(oldp)[0] = 0x1337;
+      static_cast<u32*>(oldp)[1] = 14;
+      *oldlenp = 8;
+      return 0;
+    } else if (name == "machdep.auto_update_version" ||
                name == "kern.gjevmtrb" || name == "kern.nfxtmeqp" ||
                name == "kern.vegccsjk") {
       // Obfuscated oid names rotate per SDK release (gjevmtrb,

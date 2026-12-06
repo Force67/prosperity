@@ -74,7 +74,7 @@ int PS4ABI sys_clock_gettime(u32 clock_id, sce_timespec* tp) {
   // FreeBSD's (kern_clock_gettime): 0/9/10 realtime, 13 second (coarse
   // realtime), 14 thread cpu time, the rest monotonic/uptime. 15 is the PS4's
   // CLOCK_PROCTIME (sceKernelGetProcessTime): wall time since the process
-  // started, not cpu time.
+  // started, not cpu time. 16..19 are Sony's network clocks, wall time too.
   clockid_t host;
   bool proctime = false;
   switch (clock_id) {
@@ -82,6 +82,10 @@ int PS4ABI sys_clock_gettime(u32 clock_id, sce_timespec* tp) {
     case 9:   // CLOCK_REALTIME_PRECISE
     case 10:  // CLOCK_REALTIME_FAST
     case 13:  // CLOCK_SECOND (coarse wall clock)
+    case 16:  // network clock (sceRtcGetCurrentNetworkTick)
+    case 17:  // debug network clock
+    case 18:  // ad network clock
+    case 19:  // raw network clock
       host = CLOCK_REALTIME;
       break;
     case 1:   // CLOCK_VIRTUAL (user cpu time) -> process cpu time

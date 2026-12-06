@@ -27,6 +27,7 @@ Service& SaveDataService();
 Service& NetCtlService();
 Service& NpManagerService();
 Service& NpWebService();
+Service& NpGameIntentService();
 Service& UserService();
 Service& AudioSystemService();
 Service& MbusService();

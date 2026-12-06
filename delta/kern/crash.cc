@@ -57,6 +57,16 @@ DELTA_OPTION(u32, kBrkArmPos, "DELTA_GUEST_BRK_ARM_POS", 0);
 DELTA_OPTION(const char*, kBrkPeek, "DELTA_GUEST_BRK_PEEK", nullptr);
 DELTA_OPTION(const char*, kBrkWprot, "DELTA_GUEST_BRK_WPROT", nullptr);
 DELTA_OPTION(const char*, kCrashPeek, "DELTA_CRASH_PEEK", nullptr);
+DELTA_OPTION(const char*,
+             kCrashScan,
+             "DELTA_CRASH_SCAN",
+             nullptr,
+             "<reg>[:<hex size>]: scan the buffer a register points at on a crash");
+DELTA_OPTION(uintptr_t,
+             kAssertDump,
+             "DELTA_ASSERT_DUMP",
+             0,
+             "guest address of an assert whose first hits dump registers");
 DELTA_OPTION(bool, kCntClamp, "DELTA_CNT_CLAMP", false);
 DELTA_OPTION(bool, kHdrFill, "DELTA_HDR_FILL", false);
 DELTA_OPTION(bool, kHdrWait, "DELTA_HDR_WAIT", false);
@@ -69,6 +79,7 @@ namespace kern {
 
 namespace {
 CsRangeDescriber g_cs_range_describer = nullptr;
+
 }
 void SetCsRangeDescriber(CsRangeDescriber fn) {
   g_cs_range_describer = fn;
@@ -151,6 +162,80 @@ inline bool TrkRd64(u64 va, u64& out) {
     return false;
   out = *reinterpret_cast<const u64*>(va);
   return true;
+}
+
+// Skipped guest asserts, counted per site: the first hit of every site and each
+// power of ten after it are logged, so a site that fires in a loop shows up as
+// one climbing line instead of hiding behind the first sites to assert.
+// DELTA_ASSERT_DUMP=<hex addr>: the first hits at that site also dump the
+// registers, what they point at and the strings on the stack.
+struct AssertSite {
+  base::Atomic<uintptr_t> rip{0};
+  base::Atomic<u64> hits{0};
+};
+AssertSite g_assert_sites[256];
+
+void DumpAssertSite(const greg_t* g) {
+  static const struct {
+    const char* name;
+    int idx;
+  } kRegs[] = {{"rax", REG_RAX}, {"rbx", REG_RBX}, {"rcx", REG_RCX},
+               {"rdx", REG_RDX}, {"rsi", REG_RSI}, {"rdi", REG_RDI},
+               {"r8", REG_R8},   {"r9", REG_R9},   {"r10", REG_R10},
+               {"r11", REG_R11}, {"r12", REG_R12}, {"r13", REG_R13},
+               {"r14", REG_R14}, {"r15", REG_R15}};
+  for (const auto& r : kRegs) {
+    const uintptr_t v = g[r.idx];
+    base::String line;
+    base::FormatTo(line, "  {}={:#x}", r.name, (unsigned long long)v);
+    if (v >= 0x10000 && TrkMincore(v) && TrkMincore(v + 0x3f)) {
+      const auto* q = reinterpret_cast<const u64*>(v);
+      for (int i = 0; i < 8; i++)
+        base::FormatTo(line, " {:016x}", (unsigned long long)q[i]);
+    }
+    BASE_LOGI("assert", "{}", line.c_str());
+  }
+  const auto* s = reinterpret_cast<const char*>(g[REG_RSP]);
+  for (int o = 0; o < 0x1000; o++) {
+    if (!TrkMincore(g[REG_RSP] + o))
+      break;
+    int len = 0;
+    while (len < 160 && s[o + len] >= 0x20 && s[o + len] < 0x7f)
+      len++;
+    if (len >= 8 && s[o + len] == 0) {
+      BASE_LOGI("assert", "  rsp+{:#x}: \"{}\"", o,
+                base::String(s + o, len).c_str());
+      o += len;
+    }
+  }
+}
+
+void NoteSkippedAssert(const greg_t* g, u8 vector) {
+  const uintptr_t rip = g[REG_RIP];
+  u64 hits = 0;
+  for (auto& site : g_assert_sites) {
+    uintptr_t cur = site.rip.load();
+    if (cur == 0 && site.rip.compare_exchange_strong(cur, rip))
+      cur = rip;
+    if (cur == rip) {
+      hits = site.hits.fetch_add(1) + 1;
+      break;
+    }
+  }
+  u64 mark = 1;
+  while (mark < hits)
+    mark *= 10;
+  if (hits && hits != mark)
+    return;
+  char sym[256];
+  Symbolize(rip, sym, sizeof(sym));
+  BASE_LOGI("assert",
+            "skipped guest int 0x{:02x} @ {} hits={} "
+            "rsi={} rdx={} r15={} rax={} rcx={}",
+            vector, sym, hits, (long long)g[REG_RSI], (long long)g[REG_RDX],
+            (long long)g[REG_R15], (long long)g[REG_RAX], (long long)g[REG_RCX]);
+  if (kAssertDump && rip == kAssertDump && hits <= 3)
+    DumpAssertSite(g);
 }
 // Re-walk the title's size-ordered free tree like the faulting insert and name
 // the FIELD holding the bad pointer (the insert only ever has the VALUE in a
@@ -479,18 +564,7 @@ static void CrashHandler(int sig, siginfo_t* si, void* ucv) {
     }
     if (ip && ip[0] == 0xcd &&
         (ip[1] == 0x41 || ip[1] == 0x44 || ip[1] == 0x45)) {
-      static base::Atomic<int> n{0};
-      if (n.fetch_add(1) < 20) {
-        char sym[256];
-        Symbolize(uc->uc_mcontext.gregs[REG_RIP], sym, sizeof(sym));
-        auto* g = uc->uc_mcontext.gregs;
-        BASE_LOGI("assert",
-                  "skipped guest int 0x{:02x} @ {} "
-                  "rsi={} rdx={} r15={} rax={} rcx={}",
-                  ip[1], sym, (long long)g[REG_RSI], (long long)g[REG_RDX],
-                  (long long)g[REG_R15], (long long)g[REG_RAX],
-                  (long long)g[REG_RCX]);
-      }
+      NoteSkippedAssert(uc->uc_mcontext.gregs, ip[1]);
       uc->uc_mcontext.gregs[REG_RIP] += 2;
       return;
     }
@@ -788,53 +862,60 @@ static void CrashHandler(int sig, siginfo_t* si, void* ucv) {
     }
     BASE_LOGI("crashHandler", "  find: {} hit(s)", hits);
     std::fflush(stderr);
-  } else if (const char* pk = kBrkPeek) {
+  } else if (const char* list = kBrkPeek) {
     // "deref:<hex addr>:<bytes>" dumps what the POINTER at addr points at, for
-    // a table the guest reaches through a field rather than a register.
-    const bool deref = std::strncmp(pk, "deref:", 6) == 0;
-    if (deref)
-      pk += 6;
-    uintptr_t at = std::strtoull(pk, nullptr, 16);
-    const char* colon = std::strchr(pk, ':');
-    const size_t n = colon ? std::strtoul(colon + 1, nullptr, 0) : 256;
-    const long pgsz = sysconf(_SC_PAGESIZE);
-    unsigned char vec = 0;
-    if (deref && at >= 0x10000 &&
-        mincore(reinterpret_cast<void*>(at & ~((uintptr_t)pgsz - 1)), 1,
-                &vec) == 0) {
-      const uintptr_t via = at;
-      at = *reinterpret_cast<const uintptr_t*>(via);
-      BASE_LOGI("crashHandler", "  peek deref {:#x} -> {:#x}",
-                (unsigned long long)via, (unsigned long long)at);
-    }
-    if (at >= 0x10000 &&
-        mincore(reinterpret_cast<void*>(at & ~((uintptr_t)pgsz - 1)), 1,
-                &vec) == 0) {
-      if (FILE* m = std::fopen("/proc/self/maps", "r")) {
-        char line[512];
-        while (std::fgets(line, sizeof(line), m)) {
-          unsigned long lo = 0, hi = 0;
-          if (std::sscanf(line, "%lx-%lx", &lo, &hi) == 2 && at >= lo &&
-              at < hi) {
-            BASE_LOGI("crashHandler", "  peek maps: {}", line);
-            break;
+    // a table the guest reaches through a field rather than a register. Several
+    // entries may be given, separated by commas.
+    for (const char* pk = list; pk && *pk;) {
+      const char* next = std::strchr(pk, ',');
+      const bool deref = std::strncmp(pk, "deref:", 6) == 0;
+      if (deref)
+        pk += 6;
+      uintptr_t at = std::strtoull(pk, nullptr, 16);
+      const char* colon = std::strchr(pk, ':');
+      if (colon && next && colon > next)
+        colon = nullptr;
+      const size_t n = colon ? std::strtoul(colon + 1, nullptr, 0) : 256;
+      const long pgsz = sysconf(_SC_PAGESIZE);
+      unsigned char vec = 0;
+      if (deref && at >= 0x10000 &&
+          mincore(reinterpret_cast<void*>(at & ~((uintptr_t)pgsz - 1)), 1,
+                  &vec) == 0) {
+        const uintptr_t via = at;
+        at = *reinterpret_cast<const uintptr_t*>(via);
+        BASE_LOGI("crashHandler", "  peek deref {:#x} -> {:#x}",
+                  (unsigned long long)via, (unsigned long long)at);
+      }
+      if (at >= 0x10000 &&
+          mincore(reinterpret_cast<void*>(at & ~((uintptr_t)pgsz - 1)), 1,
+                  &vec) == 0) {
+        if (FILE* m = std::fopen("/proc/self/maps", "r")) {
+          char line[512];
+          while (std::fgets(line, sizeof(line), m)) {
+            unsigned long lo = 0, hi = 0;
+            if (std::sscanf(line, "%lx-%lx", &lo, &hi) == 2 && at >= lo &&
+                at < hi) {
+              BASE_LOGI("crashHandler", "  peek maps: {}", line);
+              break;
+            }
           }
+          std::fclose(m);
         }
-        std::fclose(m);
+        const auto* b = reinterpret_cast<const u8*>(at);
+        base::String peekbytes;
+        for (size_t i = 0; i < n; i++) {
+          if (i % 32 == 0)
+            base::FormatTo(peekbytes,
+                           "\n  peek {:#x}:", (unsigned long long)(at + i));
+          base::FormatTo(peekbytes, " {:02x}", b[i]);
+        }
+        base::FormatTo(peekbytes, "\n");
+        BASE_LOGI("crashHandler", "{}", peekbytes.c_str());
+      } else {
+        BASE_LOGI("crashHandler", "  peek {:#x}: not mapped",
+                  (unsigned long long)at);
       }
-      const auto* b = reinterpret_cast<const u8*>(at);
-      base::String peekbytes;
-      for (size_t i = 0; i < n; i++) {
-        if (i % 32 == 0)
-          base::FormatTo(peekbytes,
-                         "\n  peek {:#x}:", (unsigned long long)(at + i));
-        base::FormatTo(peekbytes, " {:02x}", b[i]);
-      }
-      base::FormatTo(peekbytes, "\n");
-      BASE_LOGI("crashHandler", "{}", peekbytes.c_str());
-    } else {
-      BASE_LOGI("crashHandler", "  peek {:#x}: not mapped",
-                (unsigned long long)at);
+      pk = next ? next + 1 : nullptr;
     }
     std::fflush(stderr);
   }
@@ -843,6 +924,45 @@ static void CrashHandler(int sig, siginfo_t* si, void* ucv) {
   // guest stack for module .text return addresses and printable ASCII strings
   // in the guest heap arena (always mapped, can't fault). DELTA_CRASH_PEEK:
   // the raw top of stack, which the symbolising scan hides.
+  // DELTA_CRASH_SCAN=<reg>[:<hex size>]: per-4 KiB non-zero byte counts and
+  // the FourCC chunk tags in the buffer a register points at, to tell a buffer
+  // that was never filled from one filled with the wrong bytes.
+  if (const char* cs = kCrashScan) {
+    static const struct {
+      const char* name;
+      int idx;
+    } kRegs[] = {{"rax", REG_RAX}, {"rbx", REG_RBX}, {"rcx", REG_RCX},
+                 {"rdx", REG_RDX}, {"rsi", REG_RSI}, {"rdi", REG_RDI},
+                 {"r8", REG_R8},   {"r9", REG_R9},   {"r10", REG_R10},
+                 {"r11", REG_R11}, {"r12", REG_R12}, {"r13", REG_R13},
+                 {"r14", REG_R14}, {"r15", REG_R15}};
+    const char* colon = std::strchr(cs, ':');
+    const size_t name_len = colon ? static_cast<size_t>(colon - cs) : std::strlen(cs);
+    const u64 size = colon ? std::strtoull(colon + 1, nullptr, 16) : 0x10000;
+    for (const auto& r : kRegs) {
+      if (std::strlen(r.name) != name_len || std::strncmp(cs, r.name, name_len))
+        continue;
+      const uintptr_t base = gr[r.idx];
+      const auto* b = reinterpret_cast<const u8*>(base);
+      for (u64 blk = 0; blk < size && TrkMincore(base + blk); blk += 0x1000) {
+        const u64 end = base::Min<u64>(blk + 0x1000, size);
+        u32 nz = 0;
+        for (u64 k = blk; k < end; k++)
+          nz += b[k] != 0;
+        BASE_LOGI("crashHandler", "  scan {}+{:#x}: {} of {:#x} bytes non-zero",
+                  r.name, blk, nz, end - blk);
+      }
+      auto upper = [](u8 c) { return c >= 'A' && c <= 'Z'; };
+      for (u64 o = 0; o + 8 <= size && TrkMincore(base + o + 7); o += 4) {
+        if (upper(b[o]) && upper(b[o + 1]) && upper(b[o + 2]) &&
+            upper(b[o + 3]))
+          BASE_LOGI("crashHandler",
+                    "  scan {}+{:#x}: tag {}{}{}{} next {:02x}{:02x}{:02x}{:02x}",
+                    r.name, o, (char)b[o], (char)b[o + 1], (char)b[o + 2],
+                    (char)b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]);
+      }
+    }
+  }
   if (kCrashPeek && gr[REG_RSP] >= 0x10000) {
     auto* q = reinterpret_cast<const u64*>(gr[REG_RSP] & ~7ull);
     base::String rspwords;

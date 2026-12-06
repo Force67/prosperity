@@ -18,7 +18,6 @@
 #include "base/threading/lock_guard.h"
 #include "base/threading/mutex.h"
 #include "guest/session.h"
-#include "options/options.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -31,12 +30,6 @@
 
 namespace kern {
 namespace {
-
-DELTA_OPTION(bool,
-             kNetworkAccess,
-             "DELTA_NETWORK_ACCESS",
-             false,
-             "let titles send network traffic beyond this machine");
 
 // FreeBSD address families, as the guest sees them.
 constexpr u8 kBsdAfInet = 2;

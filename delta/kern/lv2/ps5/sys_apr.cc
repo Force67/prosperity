@@ -8,9 +8,11 @@
  * one worker per priority runs them in order, as the coprocessor does.
  */
 
+#include <cerrno>
 #include <cstring>
 #include <ctime>
 #include "base/arch.h"
+#include "base/atomic.h"
 #include "base/containers/deque.h"
 #include "base/containers/hash_map.h"
 #include "base/containers/vector.h"
@@ -32,6 +34,7 @@
 #include "kern/lv2/sys_mem.h"
 #include "kern/lv2/sys_signal.h"
 #include "kern/lv2/sys_thread.h"
+#include "kern/probe/read_watch.h"
 #include "kern/process.h"
 #include "kern/ps4/dev/file_dev.h"
 #include "kern/vfs.h"
@@ -181,10 +184,28 @@ int ReadFile(u32 id, u64 dst, u64 len, u64 off) {
     f->file.Reset(vfs::OpenRead(f->path.c_str()).GetBase());
   if (!f->file.Exists())
     return kErrFileId;
-  host_memory::BeforeHostWrite(p, n);
-  f->file.Seek(off, io::SeekMode::kSeekSet);
-  f->file.Read(p, n);
-  return 0;
+  // The host kernel writes the destination, and a page the write tracker
+  // protects again between opening it and the read fails that read with
+  // EFAULT: the stream comes back short and the title gets a buffer with a
+  // hole in it. Keep going until every byte is in.
+  u64 got = 0;
+  for (int stalls = 0; got < n && stalls < 8;) {
+    host_memory::BeforeHostWrite(p + got, n - got);
+    f->file.Seek(static_cast<i64>(off + got), io::SeekMode::kSeekSet);
+    const u64 r = f->file.Read(p + got, n - got);
+    got += r;
+    if (got < n) {
+      ++stalls;
+      static base::Atomic<int> logged{0};
+      if (logged.fetch_add(1) < 20)
+        BASE_LOGW("apr", "short read {} off={:#x} got {:#x} of {:#x}: errno {}",
+                  f->path.c_str(), off, got, n, errno);
+    }
+  }
+  if (probe::ReadWatching())
+    probe::NoteFileRead("apr", f->path.c_str(), static_cast<i64>(off), p, n,
+                        static_cast<i64>(got));
+  return got == n ? 0 : kErrFaultWrite;
 }
 
 u64 TimeCounter() {

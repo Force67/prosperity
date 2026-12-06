@@ -231,6 +231,8 @@ static const Ps5Row kPs5Rows[] = {
     {619, "test_debug_rwmem", H(&Ps5Nosys)},
     {623, "get_gpo", H(&Ps5Eperm)},
     {627, "get_cpu_usage_all", H(&Ps5Nosys)},
+    {629, "physhm_open", H(&Ps5PhyshmOpen)},
+    {630, "physhm_unlink", H(&Ps5PhyshmUnlink)},
     {632, "thr_suspend_ucontext", H(&sys_thr_suspend_ucontext)},
     {633, "thr_resume_ucontext", H(&sys_thr_resume_ucontext)},
     {634, "thr_get_ucontext", H(&sys_thr_get_ucontext)},

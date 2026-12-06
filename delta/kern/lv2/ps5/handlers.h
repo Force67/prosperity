@@ -37,6 +37,8 @@ int PS4ABI Ps5VirtualQuery(const void* addr,
                            void* info,
                            size_t info_size);
 int PS4ABI Ps5Mname(u8* addr, size_t len, const char* name, void* unused);
+int PS4ABI Ps5PhyshmOpen(const char* path, u32 flags, u16 mode);
+int PS4ABI Ps5PhyshmUnlink(const char* path);
 int PS4ABI Ps5GetResidentFmemCount2(int pid, int which, u64* count, u64* peak);
 
 // files and descriptors

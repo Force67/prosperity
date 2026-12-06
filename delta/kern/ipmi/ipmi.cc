@@ -110,7 +110,8 @@ Service* FindService(const char* name) {
       &PlayGoService(),      &NpManagerService(), &NpWebService(),
       &UserService(),        &LncService(),       &ArbitratorIpcService(),
       &AudioSystemService(), &NetCtlService(),    &MbusService(),
-      &AppContentService(),  &ImeService(),       &SaveDataService()};
+      &AppContentService(),  &ImeService(),       &SaveDataService(),
+      &NpGameIntentService()};
   for (Service* s : all)
     if (std::strcmp(s->Name(), name) == 0)
       return s;

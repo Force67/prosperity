@@ -1703,9 +1703,35 @@ i64 PS4ABI sys_mmap_dmem(void* addr,
               fixed_req ? 1 : 0);
   if (fd >= 0 && phys_offset >= 0 &&
       static_cast<u64>(phys_offset) + len <= DmemBackingSize()) {
-    const int mflags = MAP_SHARED | (fixed_req ? MAP_FIXED : 0);
-    void* p = ::mmap(addr, len, PROT_READ | PROT_WRITE, mflags, fd,
-                     static_cast<off_t>(phys_offset));
+    // Without MAP_FIXED the host would place the view wherever it likes, far
+    // above the range guest allocators index by address. Take a free hint as
+    // is, otherwise carve the range from the guest arena like sys_mmap does.
+    void* target = addr;
+    int mflags = MAP_SHARED | MAP_FIXED;
+    if (!fixed_req) {
+      const u32 align_log = (static_cast<u32>(flags) >> 24) & 0x1F;
+      const size_t align =
+          align_log >= 14 && align_log < 40 ? size_t(1) << align_log : 0;
+      void* hinted =
+          addr && !(reinterpret_cast<uintptr_t>(addr) & (align ? align - 1 : 0))
+              ? ::mmap(addr, len, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_FIXED_NOREPLACE, fd,
+                       static_cast<off_t>(phys_offset))
+              : MAP_FAILED;
+      if (hinted == addr) {
+        target = hinted;
+        mflags = 0;  // already mapped
+      } else {
+        if (hinted != MAP_FAILED)
+          ::munmap(hinted, len);
+        target = AllocLowGuest(len, align);
+        if (!target)
+          return -SysError::eNOMEM;
+      }
+    }
+    void* p = mflags ? ::mmap(target, len, PROT_READ | PROT_WRITE, mflags, fd,
+                              static_cast<off_t>(phys_offset))
+                     : target;
     if (p != MAP_FAILED) {
       Process::GetActive()->GetVma().AddDirect(
           reinterpret_cast<u8*>(p), len, host_memory::PageProtection::kW,
