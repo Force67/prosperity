@@ -51,10 +51,11 @@ namespace {
 // console's.
 constexpr u64 kDmemTotal = 0x180000000ull;  // 6 GiB
 DELTA_OPTION(u64, kDmemTotalOverride, "DELTA_DMEM_TOTAL", 0);
-// A PS5 hands a game 12.5 GiB of 16; Astro Bot reserves ~7.6 GiB then asks for
-// one 4.5 GiB block anywhere, missing 12 GiB by 72 MiB (its allocator asserts,
-// engine runs with no GPU heap).
-constexpr u64 kDmemTotalPs5 = 0x320000000ull;  // 12.5 GiB
+// A PS5 hands a game 12.5 GiB of 16, a PS5 Pro about 1.2 GiB more. Our socid
+// is a Pro's (sceKernelHasTrinityMode is true), so titles take their Pro
+// budgets, up to 7.1 GiB of direct memory plus 6.1 GiB handed to AMM.
+// Astro Bot reserves ~7.6 GiB then asks for one 4.5 GiB block anywhere.
+constexpr u64 kDmemTotalPs5 = 0x370000000ull;  // 13.75 GiB
 u64 DmemTotal() {
   if (kDmemTotalOverride)
     return kDmemTotalOverride;
