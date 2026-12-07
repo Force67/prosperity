@@ -74,13 +74,14 @@ inline bool IsReadableRange(u64 address, u64 bytes) {
   if (read != static_cast<ssize_t>(count) && !GuestOwnerHolds(address, end))
     return read < 0 && errno != EFAULT && IsReadableMapping(address, bytes);
 
-  const size_t pages = static_cast<size_t>((last_page - first_page) / page + 1);
-  static thread_local base::Vector<unsigned char> residency;
-  if (residency.size() < pages)
-    residency.resize(pages);
-  if (mincore(reinterpret_cast<void*>(first_page), pages * page,
-              residency.data()) != 0)
-    return errno != ENOMEM && IsReadableMapping(address, bytes);
+  // A fixed window: a garbage size of terabytes once sized this to gigabytes.
+  constexpr u64 kWindowPages = 1 << 16;
+  static thread_local unsigned char residency[kWindowPages];
+  for (u64 at = first_page; at <= last_page; at += kWindowPages * page) {
+    const u64 pages = base::Min<u64>((last_page - at) / page + 1, kWindowPages);
+    if (mincore(reinterpret_cast<void*>(at), pages * page, residency) != 0)
+      return errno != ENOMEM && IsReadableMapping(address, bytes);
+  }
   return true;
 }
 
@@ -196,23 +197,25 @@ inline bool IsReadableRangeCached(u64 address, u64 bytes) {
     if (all)
       return true;
   }
+  // A fixed direct-mapped table: lookups with garbage descriptor addresses
+  // made a hash map rehash itself to gigabytes.
   struct Entry {
+    u64 address = 0;
     u64 bytes = 0;
     u64 generation = 0;
     bool readable = false;
   };
-  static thread_local base::HashMap<u64, Entry> cache;
-  static thread_local u64 seen_generation = 0;
+  constexpr u32 kSlots = 4096;
+  static thread_local Entry cache[kSlots];
   const u64 span_gen =
       readable_gen ^ (ReadableSpanGeneration().load(base::memory_order_acquire)
                       << 32);
-  if (seen_generation != span_gen) {
-    seen_generation = span_gen;
-    cache.clear();
-  }
-  auto it = cache.find(address);
-  if (it != cache.end() && it->second.bytes == bytes)
-    return it->second.readable;
+  Entry& slot =
+      cache[((address >> 4) ^ (address >> 20) ^ (bytes * 0x9e3779b1u)) &
+            (kSlots - 1)];
+  if (slot.generation == span_gen && slot.address == address &&
+      slot.bytes == bytes)
+    return slot.readable;
   const bool readable = IsReadableRange(address, bytes);
   if (readable && paged) {
     for (u64 page = first; page <= last; page++)
@@ -224,7 +227,7 @@ inline bool IsReadableRangeCached(u64 address, u64 bytes) {
     if (GuestPageTable::Page* p = table.At(first << kPageShift))
       p->readable.store(gen | GuestPageTable::kUnreadable,
                         base::memory_order_relaxed);
-  cache[address] = {bytes, span_gen, readable};
+  slot = {address, bytes, span_gen, readable};
   return readable;
 }
 

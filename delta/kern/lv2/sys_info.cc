@@ -44,6 +44,13 @@
 namespace {
 DELTA_OPTION(bool, kArndZero, "DELTA_ARND_ZERO", false);
 DELTA_OPTION(bool, kSotc7core, "DELTA_SOTC_7CORE", false);
+// libkernel's sceKernelHasTrinityMode is (socid & ~0x1f) == 0x840fc0. Titles
+// then take their Pro path, whose shaders target a newer GPU than RDNA2.
+DELTA_OPTION(bool,
+             kPs5Pro,
+             "DELTA_PS5_PRO",
+             false,
+             "Report a PS5 Pro SoC id (titles take their Pro path)");
 DELTA_OPTION(bool, kSysctlCaller, "DELTA_SYSCTL_CALLER", false);
 }  // namespace
 
@@ -389,13 +396,13 @@ int PS4ABI sys_sysctl(int* name,
   // rejects target >= 0xd when (socid & ~0xf) == 0x840fc0. The modules' bounds
   // pin the answer: libSceAgc 01.14 wants > 0x840f4f, libSceVdecCore >
   // 0x840f7f, libkernel caps at 0x840fdf, and the target-0xe gate excludes
-  // 0x840fcx. PS5-only oid.
+  // 0x840fcx. 0x840f80 is a base PS5, 0x840fd0 a Pro. PS5-only oid.
   else if (name[0] == 0x1337 && name[1] == 7 && namelen == 2) {
     if (oldp && oldlenp && *oldlenp >= sizeof(u32)) {
       const auto* active = Process::GetActive();
       *reinterpret_cast<u32*>(oldp) =
           active && active->GetPlatform() == Process::Platform::kPs5
-              ? 0x840fd0
+              ? (kPs5Pro ? 0x840fd0u : 0x840f80u)
               : ps4::GetHardwareModeProfile().main_soc_id;
       *oldlenp = sizeof(u32);
     }

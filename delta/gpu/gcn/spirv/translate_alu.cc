@@ -1908,6 +1908,24 @@ void EmitVop3(Translator& t,
       }
       EmitVop2(t, op == 0x360 ? 0x01 : 0x02, vdst, s0, s1, 0, false, 0);
       break;
+    case 0x362:  // v_ldexp_f32
+      if (!t.rdna_sources) {
+        WarnUnsupported("vop3", op);
+        set_f(s0);
+        break;
+      }
+      set_f(t.m.ExtInst(t.t_f, GLSLstd450Ldexp,
+                        {t.m.Bitcast(t.t_f, s0), t.m.Bitcast(t.t_i, u1)}));
+      break;
+    case 0x305:  // v_mul_lo_u16
+      if (!t.rdna_sources) {
+        WarnUnsupported("vop3", op);
+        set_f(s0);
+        break;
+      }
+      set_u(t.And(t.Mul(t.And(u0, t.U32(0xffff)), t.And(u1, t.U32(0xffff))),
+                  t.U32(0xffff)));
+      break;
     default:
       WarnUnsupported("vop3", op);
       set_f(s0);

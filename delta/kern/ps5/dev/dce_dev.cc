@@ -101,9 +101,14 @@ bool DcePs5BeginEopFlip(u64 context, u64* scanout) {
     if (flip.context == context && !flip.ready) {
       flip.ready = true;
       *scanout = flip.scanout;
+      if (kDceTracePs5)
+        BASE_LOGI("dce5", "eop flip ctx={} begins", context);
       return true;
     }
   }
+  if (kDceTracePs5)
+    BASE_LOGI("dce5", "eop flip ctx={} has no pending flip ({} pending)",
+              context, g_pending_flips.size());
   return false;
 }
 
@@ -121,6 +126,8 @@ void DcePs5CompleteEopFlip(u64 context) {
     pool = g_port.pool;
     g_pending_flips.erase(it);
   }
+  if (kDceTracePs5)
+    BASE_LOGI("dce5", "eop flip ctx={} completes", context);
   guest::display::WaitFlip(flip.mode, [=] {
     {
       std::lock_guard lock(g_mutex);
@@ -265,6 +272,9 @@ i32 DceDevicePs5::Ioctl(u32 command, void* args) {
       const int mode = (flip_mode - 1) % 3 == 1 ? 2 : 1;
       const i64 arg = static_cast<i64>(p[3]);
       auto* label = reinterpret_cast<u64*>(p[6]);
+      if (kDceTracePs5)
+        BASE_LOGI("dce5", "flip submit index={} mode={} eop={} label={:#x}",
+                  index, flip_mode, p[5], p[6]);
       if (label && !host_memory::IsMemoryRangeMapped(label, sizeof(*label)))
         return -static_cast<i32>(SysError::eFAULT);
       u64 scanout;

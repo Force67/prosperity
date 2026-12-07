@@ -90,6 +90,12 @@ DELTA_OPTION(bool, kGpuForcequad, "DELTA_GPU_FORCEQUAD", false);
 DELTA_OPTION(bool, kGpuNokill, "DELTA_GPU_NOKILL", false);
 DELTA_OPTION(bool, kDirectGraphics, "DELTA_GPU_DIRECT_GRAPHICS", true);
 DELTA_OPTION(bool, kGpuPosprobe, "DELTA_GPU_POSPROBE", false);
+DELTA_OPTION(bool,
+             kMeshFull,
+             "DELTA_PS5_MESH_FULL",
+             false,
+             "Emit every NGG vertex and primitive slot regardless of the "
+             "shader's GS_ALLOC_REQ counts (tells culled from unrasterised)");
 DELTA_OPTION(bool, kGpuPosunset, "DELTA_GPU_POSUNSET", false);
 DELTA_OPTION(bool, kLdsMark, "DELTA_GPU_LDSMARK", false);
 DELTA_OPTION(int, kGpuPstex, "DELTA_GPU_PSTEX", 0);
@@ -2006,6 +2012,54 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
         }
         break;
       }
+      if (op >= 0x0e && op <= 0x12) {
+        // Packed f16 math with any half selection and negation: each output
+        // half picks its own half of every source.
+        const u32 op_sel = (w >> 11) & 7;
+        const u32 op_sel_hi = ((w1 >> 27) & 3) | ((w >> 12) & 4);
+        const u32 neg_lo = (w1 >> 29) & 7, neg_hi = (w >> 8) & 7;
+        const u32 nsrc = op == 0x0e ? 3 : 2;
+        Id half[2][3];
+        for (u32 i = 0; i < nsrc; i++) {
+          const Id pair = t.m.ExtInst(
+              t.t_v2, GLSLstd450UnpackHalf2x16,
+              {RdnaF16Bits(t, (w1 >> (i * 9)) & 0x1ff, inst.literal)});
+          for (u32 out = 0; out < 2; out++) {
+            const u32 pick = ((out ? op_sel_hi : op_sel) >> i) & 1;
+            Id v = t.m.CompositeExtract(t.t_f, pair, pick);
+            if (((out ? neg_hi : neg_lo) >> i) & 1)
+              v = t.FNeg(v);
+            half[out][i] = v;
+          }
+        }
+        Id result[2];
+        for (u32 out = 0; out < 2; out++) {
+          const Id* s = half[out];
+          Id r;
+          switch (op) {
+            case 0x0e:
+              r = t.m.ExtInst(t.t_f, GLSLstd450Fma, {s[0], s[1], s[2]});
+              break;
+            case 0x0f:
+              r = t.m.Emit(spv::Op::OpFAdd, t.t_f, {s[0], s[1]});
+              break;
+            case 0x10:
+              r = t.FMul(s[0], s[1]);
+              break;
+            case 0x11:
+              r = t.m.ExtInst(t.t_f, GLSLstd450NMin, {s[0], s[1]});
+              break;
+            default:
+              r = t.m.ExtInst(t.t_f, GLSLstd450NMax, {s[0], s[1]});
+              break;
+          }
+          result[out] = (w >> 15) & 1 ? t.FClamp01(r) : r;
+        }
+        t.SetVg(vdst, t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16,
+                                  {t.m.CompositeConstruct(
+                                      t.t_v2, {result[0], result[1]})}));
+        break;
+      }
       if ((w & 0x0000FF00u) != 0x00004000u ||
           (w1 & 0xF8000000u) != 0x18000000u) {
         gpu::gcn::WarnUnsupported("vop3p.modifier", op, w, w1);
@@ -2114,6 +2168,31 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
         t.SetVg(vdst, (op_sel & 8) ? t.Or(t.And(t.Vg(vdst), t.U32(0xFFFF)),
                                           t.Shl(bits, t.U32(16)))
                                    : bits);
+        break;
+      }
+      if (op == 0x311 || op == 0x30e) {
+        const auto half = [&](u32 src, u32 i) {
+          const Id raw = t.SrcRaw(src, inst.literal);
+          return t.And((op_sel >> i) & 1 ? t.Shr(raw, t.U32(16)) : raw,
+                       t.U32(0xFFFF));
+        };
+        Id lo = half(s0, 0), hi = half(s1, 1);
+        if (op == 0x311) {  // v_pack_b32_f16
+          const auto mod = [&](Id h, u32 i) {
+            if ((abs >> i) & 1)
+              h = t.And(h, t.U32(0x7FFF));
+            if ((neg >> i) & 1)
+              h = t.Xor(h, t.U32(0x8000));
+            return h;
+          };
+          t.SetVg(vdst, t.Or(mod(lo, 0), t.Shl(mod(hi, 1), t.U32(16))));
+          break;
+        }
+        // v_sub_nc_i16; op_sel[3] writes the high half and keeps the low one.
+        const Id diff = t.And(t.Sub(lo, hi), t.U32(0xFFFF));
+        t.SetVg(vdst, (op_sel & 8) ? t.Or(t.And(t.Vg(vdst), t.U32(0xFFFF)),
+                                          t.Shl(diff, t.U32(16)))
+                                   : diff);
         break;
       }
       if (op_sel)
@@ -2314,17 +2393,24 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
                            gcn_op & 0x10 ? 126 : 106);
         break;
       }
+      const bool int64 = (op >= 0xA0 && op <= 0xA7) ||
+                         (op >= 0xB0 && op <= 0xB7) ||
+                         (op >= 0xE0 && op <= 0xE7) ||
+                         (op >= 0xF0 && op <= 0xF7);
       const bool supported = op <= 0x1F || (op >= 0x80 && op <= 0x87) ||
                              (op >= 0x90 && op <= 0x97) ||
                              (op >= 0xC0 && op <= 0xC7) ||
-                             (op >= 0xD0 && op <= 0xD7);
+                             (op >= 0xD0 && op <= 0xD7) || int64;
       if (!supported) {
         gpu::gcn::WarnUnsupported("vopc.rdna", op, w, w1);
         break;
       }
+      const bool sext = op <= 0xBF;
       gpu::gcn::EmitVopc(t, op, t.SrcF(src0, lit), t.SrcF(vopc_src1, lit),
                          t.SrcRaw(src0, lit), t.SrcRaw(vopc_src1, lit),
-                         (op & 0x10) ? 126 : 106);
+                         (op & 0x10) ? 126 : 106,
+                         int64 ? t.SrcRawHi(src0, lit, sext) : 0,
+                         int64 ? t.SrcRawHi(vopc_src1, lit, sext) : 0);
       break;
     }
     case Enc::kVintrp:
@@ -3239,11 +3325,17 @@ bool TranslateMesh(Program es_program,
   }
 
   const Id vertices =
-      t.UMin(t.m.Load(t.t_u, t.m.AccessChain(count_ptr, counts, {t.U32(0)})),
-             t.U32(cfg.max_vertices));
+      kMeshFull
+          ? t.U32(cfg.max_vertices)
+          : t.UMin(t.m.Load(t.t_u,
+                            t.m.AccessChain(count_ptr, counts, {t.U32(0)})),
+                   t.U32(cfg.max_vertices));
   const Id primitives =
-      t.UMin(t.m.Load(t.t_u, t.m.AccessChain(count_ptr, counts, {t.U32(1)})),
-             t.U32(cfg.max_primitives));
+      kMeshFull
+          ? t.U32(cfg.max_primitives)
+          : t.UMin(t.m.Load(t.t_u,
+                            t.m.AccessChain(count_ptr, counts, {t.U32(1)})),
+                   t.U32(cfg.max_primitives));
   t.m.EmitVoid(spv::Op::OpSetMeshOutputsEXT, {vertices, primitives});
   const auto output_array = [&](Id type, u32 size, spv::BuiltIn builtin) {
     const Id var = t.m.Variable(

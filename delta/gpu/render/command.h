@@ -198,7 +198,7 @@ struct GuestMemoryRange {
 };
 
 struct ComputeInfo {
-  static constexpr u32 kMaxResources = 128;
+  static constexpr u32 kMaxResources = 176;
 
   u64 cs_addr = 0;
   u64 expanded_htile_base = 0;

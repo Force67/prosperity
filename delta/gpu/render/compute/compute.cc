@@ -14,6 +14,7 @@
 #include "base/memory/move.h"
 #include "base/threading/lock_guard.h"
 #include "gpu/gcn/gcn_resource.h"
+#include "gpu/gcn/gcn_translate.h"
 #include "gpu/gpu_check.h"
 #include "gpu/guest_memory.h"
 #include "gpu/guest_page_table.h"
@@ -50,6 +51,12 @@ DELTA_OPTION(int, kCsSyncFrom, "DELTA_GPU_CSSYNC_FROM", 0);
 DELTA_OPTION(int, kCsFlushFrom, "DELTA_GPU_CSFLUSH_FROM", 0);
 DELTA_OPTION(bool, kCsTrack, "DELTA_GPU_CS_TRACK", false);
 DELTA_OPTION(bool, kCsAged, "DELTA_GPU_CS_AGED", false);
+DELTA_OPTION(bool,
+             kAsyncCs,
+             "DELTA_GPU_ASYNC_CS",
+             false,
+             "Compile compute pipelines on the shader worker and skip their "
+             "dispatches until ready, as draws already are");
 bool CsSyncReporting() {
   return kCsSyncReport && gpu::render::g_frame.num >= kCsSyncFrom;
 }
@@ -127,6 +134,52 @@ rhi::Pipeline* CreateCsPipeline(rhi::PipelineLayout* layout,
 
 base::Mutex g_prebuilt_mutex;
 
+namespace {
+struct PendingCs {
+  base::Vector<u32> spirv;
+  rhi::PipelineLayout* layout = nullptr;
+  rhi::BindGroupLayout* set_layout = nullptr;
+  rhi::Pipeline* pipe = nullptr;
+  base::Atomic<bool> done{false};
+};
+base::HashMap<u64, base::SharedPointer<PendingCs>> g_pending_cs;
+
+// Null until the worker has built the pipeline; the dispatch is skipped
+// meanwhile instead of stalling every queue behind a driver compile.
+bool TakeAsyncCsPipe(const ComputeInfo& ci, u64 key, CsPipe& cp) {
+  const auto found = g_pending_cs.find(key);
+  if (found == g_pending_cs.end()) {
+    auto pending = base::MakeShared<PendingCs>();
+    pending->set_layout =
+        CsSetLayout(ci.num_res, ci.gds_binding,
+                    ci.recomp->guest_memory_binding, ci.recomp->textures);
+    if (!pending->set_layout)
+      return false;
+    pending->layout = CsPipelineLayout(pending->set_layout);
+    if (!pending->layout) {
+      Device().Destroy(pending->set_layout);
+      return false;
+    }
+    pending->spirv = ci.recomp->spirv;
+    g_pending_cs[key] = pending;
+    gcn::PostShaderWork([pending] {
+      pending->pipe = CreateCsPipeline(pending->layout, pending->spirv);
+      pending->spirv = {};
+      pending->done.store(true, base::memory_order_release);
+    });
+    return false;
+  }
+  const base::SharedPointer<PendingCs> pending = found->second;
+  if (!pending->done.load(base::memory_order_acquire))
+    return false;
+  g_pending_cs.erase(found);
+  cp.set_layout = pending->set_layout;
+  cp.layout = pending->layout;
+  cp.pipe = pending->pipe;
+  return true;
+}
+}  // namespace
+
 u64 PrebuiltKey(const base::Vector<u32>& spirv,
                 u32 num_res,
                 int guest_memory_binding) {
@@ -172,25 +225,30 @@ CsPipe* GetCsPipe(const ComputeInfo& ci) {
       return &g_cs.pipes[key];
     }
   }
-  cp.set_layout =
-      CsSetLayout(ci.num_res, ci.gds_binding, ci.recomp->guest_memory_binding,
-                  ci.recomp->textures);
-  if (!cp.set_layout)
-    return nullptr;
-  cp.layout = CsPipelineLayout(cp.set_layout);
-  if (!cp.layout) {
-    Device().Destroy(cp.set_layout);
-    return nullptr;
+  if (kAsyncCs) {
+    if (!TakeAsyncCsPipe(ci, key, cp))
+      return nullptr;
+  } else {
+    cp.set_layout =
+        CsSetLayout(ci.num_res, ci.gds_binding,
+                    ci.recomp->guest_memory_binding, ci.recomp->textures);
+    if (!cp.set_layout)
+      return nullptr;
+    cp.layout = CsPipelineLayout(cp.set_layout);
+    if (!cp.layout) {
+      Device().Destroy(cp.set_layout);
+      return nullptr;
+    }
+    if (CsSyncReporting())
+      BASE_LOGI("cspipe", "compile cs={:#x} words={}", ci.cs_addr,
+                ci.recomp->spirv.size());
+    const u64 started = NowNs();
+    cp.pipe = CreateCsPipeline(cp.layout, ci.recomp->spirv);
+    g_stats.ns_pipe_build += NowNs() - started;
+    if (CsSyncReporting())
+      BASE_LOGI("cspipe", "compiled cs={:#x} ms={:.3f}", ci.cs_addr,
+                double(NowNs() - started) / 1e6);
   }
-  if (CsSyncReporting())
-    BASE_LOGI("cspipe", "compile cs={:#x} words={}", ci.cs_addr,
-              ci.recomp->spirv.size());
-  const u64 started = NowNs();
-  cp.pipe = CreateCsPipeline(cp.layout, ci.recomp->spirv);
-  g_stats.ns_pipe_build += NowNs() - started;
-  if (CsSyncReporting())
-    BASE_LOGI("cspipe", "compiled cs={:#x} ms={:.3f}", ci.cs_addr,
-              double(NowNs() - started) / 1e6);
 
   g_stats.pipe_build_n++;
   if (!cp.pipe) {
@@ -407,6 +465,7 @@ const guest::SessionReset g_session_reset([] {
     munmap(g_cs.own, kOwnBlocks * sizeof(OwnBlock));
   guest::ResetResource(g_cs);
   guest::ResetResource(g_cs_stats);
+  guest::ResetResource(g_pending_cs);
 });
 
 }  // namespace gpu::render::cs

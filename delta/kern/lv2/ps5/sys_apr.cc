@@ -290,6 +290,9 @@ bool Compare(u64 v, u64 ref, u32 cmp, u32 bits) {
   }
 }
 
+// The queue whose worker is running, for DELTA_APR_TRACE lines.
+thread_local int t_queue = -1;
+
 // Blocks the worker until `ready` holds or the session stops.
 template <class Pred>
 void WaitUntil(Pred ready, const char* what, u64 at) {
@@ -365,6 +368,9 @@ int CommonCommand(const u32* c, u32 n) {
       if (access == 0 && (idx & 1))
         return kErrFormat;
       const u32 bits = AccessBits(access);
+      if (kAprTrace)
+        BASE_LOGI("apr", "queue {} waits counter {:#x} cmp {} ref {:#x} mask {:#x}",
+                  t_queue, idx, cmp, ref, mask);
       WaitUntil(
           [&] {
             u64 v = ReadCounter(idx, access);
@@ -419,6 +425,9 @@ int CommonCommand(const u32* c, u32 n) {
         value |= u64(c[2]) << 32;
       if (access == 0 && (idx & 1))
         return kErrFormat;
+      if (kAprTrace)
+        BASE_LOGI("apr", "queue {} writes counter {:#x} op {} value {:#x}",
+                  t_queue, idx, wop, value);
       base::LockGuard<base::Mutex> lk(g_m);
       WriteCounter(idx, access, value, wop);
       g_cv.NotifyAll();
@@ -540,6 +549,7 @@ int Execute(const u32* cmd, u32 ndw, u32* err_dw) {
 }
 
 void Worker(u32 prio) {
+  t_queue = static_cast<int>(prio);
   base::UniqueLock<base::Mutex> lk(g_m);
   while (!guest::Stopping()) {
     if (g_queues[prio].empty()) {

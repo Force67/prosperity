@@ -46,6 +46,7 @@
 #include "kern/lv2/sys_signal.h"
 #include "kern/lv2/sys_thread.h"
 #include "kern/module.h"
+#include "kern/probe/hw_watch.h"
 #include "kern/process.h"
 #include "options/options.h"
 
@@ -123,6 +124,61 @@ static void MarkThreadStarted() {
     g_start_cv.NotifyAll();
   }
 }
+
+// Guest threads run on the host thread's stack, but libthr recorded the stack
+// it allocated in the new thread's struct pthread (thr_new's arg), and
+// pthread_attr_get_np answers from there. A title that scans its own stack
+// from a local up to that end walks from one stack into another and off the
+// map. While the thread runs, the record names the stack it really runs on;
+// the original goes back before exit so libthr frees its own allocation.
+class HostStackView {
+ public:
+  HostStackView(void* pthread, void* base, size_t size) {
+#if defined(DELTA_BACKEND_NATIVE)
+    if (!pthread || !base || !size)
+      return;
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) != 0)
+      return;
+    void* host_base = nullptr;
+    size_t host_size = 0;
+    pthread_attr_getstack(&a, &host_base, &host_size);
+    pthread_attr_destroy(&a);
+    auto* words = static_cast<u64*>(pthread);
+    constexpr int kScan = 0x400 / 8;
+    if (!host_memory::IsMemoryRangeMapped(words, kScan * 8))
+      return;
+    for (int i = 0; i + 1 < kScan; i++) {
+      if (words[i] != reinterpret_cast<u64>(base) || words[i + 1] != size)
+        continue;
+      if (field_)
+        return;  // ambiguous: leave the record alone
+      field_ = &words[i];
+    }
+    if (!field_)
+      return;
+    field_[0] = reinterpret_cast<u64>(host_base);
+    field_[1] = host_size;
+    orig_base_ = reinterpret_cast<u64>(base);
+    orig_size_ = size;
+    static base::Atomic<bool> told{false};
+    if (!told.exchange(true))
+      BASE_LOGI("thr_new",
+                "stack record at pthread+{:#x} now names the host stack {:p}+{:#x}",
+                (field_ - words) * 8, host_base, host_size);
+#endif
+  }
+  ~HostStackView() {
+    if (field_) {
+      field_[0] = orig_base_;
+      field_[1] = orig_size_;
+    }
+  }
+
+ private:
+  u64* field_ = nullptr;
+  u64 orig_base_ = 0, orig_size_ = 0;
+};
 
 int PS4ABI sys_thr_new(thr_param* p, int size) {
   // The kernel rejects an oversized param block; param_size == 0x68 for every
@@ -220,13 +276,17 @@ int PS4ABI sys_thr_new(thr_param* p, int size) {
   }
   if (!guest::SpawnThread(
           "sys_thread",
-          [gthread, tid, started, gsb, gss] {
+          [gthread, tid, started, gsb, gss, arg] {
             t_tid = tid;
             NoteGuestThreadHost(t_tid);
             SignalThreadStart(tid);
             t_started = started.get();
             RegisterGuestThreadStack(gsb, gss);
-            cpu::GetBackend().RunGuestThread(gthread);
+            probe::ArmHwWatchThread();
+            {
+              HostStackView view(arg, gsb, gss);
+              cpu::GetBackend().RunGuestThread(gthread);
+            }
             UnregisterGuestThreadStack();
             SignalThreadExit();
           },

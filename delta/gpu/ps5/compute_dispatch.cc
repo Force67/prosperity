@@ -37,6 +37,12 @@
 namespace {
 DELTA_OPTION(bool, kNoCs, "DELTA_GPU_NOCS", false);
 DELTA_OPTION(const char*, kCsProbe, "DELTA_GPU_CSPROBE", nullptr);
+DELTA_OPTION(const char*,
+             kCsSkip,
+             "DELTA_GPU_CS_SKIP",
+             nullptr,
+             "<hex addr prefix>,...: never dispatch compute shaders whose "
+             "address starts with one of these");
 DELTA_OPTION(bool, kCsAnyMem, "DELTA_PS5_CSANYMEM", false);
 DELTA_OPTION(bool, kCsNativeImages, "DELTA_GPU_CS_NATIVE_IMAGES", true);
 }  // namespace
@@ -274,13 +280,17 @@ void DispatchCompute(render::Renderer& renderer,
     base::FormatTo(
         line,
         "cs={:#x} groups=[{} {} {}] base=[{} {} {}] init={:#x} tg=[{} {} {}] "
-        "user_sgpr={} rsrc2={:#x} ud:",
+        "user_sgpr={} rsrc2={:#x} indirect={:#x} ud:",
         cs_addr, groups[0], groups[1], groups[2], group_base[0], group_base[1],
         group_base[2], initiator, threads[0], threads[1], threads[2], user_sgpr,
-        rsrc2);
+        rsrc2, indirect_args);
     const u32* ud = regs.At(mmCOMPUTE_USER_DATA_0);
     for (int k = 0; k < 16; k++)
       base::FormatTo(line, " {:08x}", ud[k]);
+    if (indirect_args && gpu::IsReadableRange(indirect_args, 12)) {
+      const auto* a = reinterpret_cast<const u32*>(indirect_args);
+      base::FormatTo(line, " args=[{} {} {}]", a[0], a[1], a[2]);
+    }
     BASE_LOGI("csprobe", "{}", line.c_str());
   }
 
@@ -291,6 +301,15 @@ void DispatchCompute(render::Renderer& renderer,
   if (!IsGuestAddress(cs_addr) || !threads[0] || !threads[1] || !groups[0] ||
       !groups[1])
     return;
+  if (kCsSkip) {
+    for (const char* q = kCsSkip; *q;) {
+      const char* end = std::strchr(q, ',');
+      const size_t n = end ? static_cast<size_t>(end - q) : std::strlen(q);
+      if (n && std::strncmp(probe_buf, q, n) == 0)
+        return;
+      q += n + (end ? 1 : 0);
+    }
+  }
   if (kNoCs || !renderer.available() ||
       !gpu::IsReadableRangeCached(cs_addr, kMaxShaderBytes))
     return;

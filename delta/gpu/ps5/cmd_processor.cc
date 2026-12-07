@@ -48,6 +48,18 @@ DELTA_OPTION(bool, kNoCopy, "DELTA_GPU_NODMACOPY", false);
 DELTA_OPTION(u64, kMemWatch, "DELTA_AGC_MEMWATCH", 0);
 DELTA_OPTION(u64, kLabelWatch, "DELTA_AGC_LABELWATCH", 0);
 DELTA_OPTION(u64, kLabelWatchSize, "DELTA_AGC_LABELWATCH_SIZE", 0x4000000);
+DELTA_OPTION(bool,
+             kSettleIndirect,
+             "DELTA_GPU_SETTLE_INDIRECT",
+             true,
+             "Wait for pending GPU writes to indirect dispatch args and check "
+             "them before dispatching");
+DELTA_OPTION(bool,
+             kRingStallDump,
+             "DELTA_AGC_RINGSTALL_DUMP",
+             false,
+             "When a ring queue stays stalled on a wait, log the packets of "
+             "its last submissions (indirect buffers one level deep)");
 }  // namespace
 
 namespace gpu::ps5 {
@@ -64,8 +76,11 @@ bool MemWatchHit(u64 base, u64 bytes) {
 struct RingStall {
   bool ring_walk = false;
   bool stalled = false;
+  // Per IB depth: the IB packet's target a stalled walk was inside, and where
+  // that walk resumes (it may have chained on to another buffer).
   u64 ib[10] = {};
-  u32 ib_dw[10] = {};
+  const u32* resume[10] = {};
+  const u32* resume_end[10] = {};
   u64 wait_addr = 0;
   u64 wait_ref = 0;
   base::TimeTicks wait_since;
@@ -90,6 +105,11 @@ struct QueueState {
   u64 dispatch_indirect_base = 0;
   base::Array<u32, 0x400> pushed_context{};
   bool context_pushed = false;
+  // DELTA_AGC_RINGSTALL_DUMP history.
+  base::Array<base::Vector<u32>, 3> recent;
+  const void* recent_last = nullptr;
+  u32 recent_next = 0;
+  u64 dumped_wait = 0;
 };
 QueueState g_graphics_queue;
 base::Map<u32, QueueState> g_ring_queues;
@@ -534,6 +554,71 @@ bool WaitGraphics(u32 op, const u32* body, u32 count) {
   return true;
 }
 
+void DumpPackets(u32 queue,
+                 const char* what,
+                 const u32* p,
+                 u32 words,
+                 u32 depth) {
+  for (u32 i = 0; i < words;) {
+    const u32 hdr = p[i];
+    if (Pm4TypeOf(hdr) != Pm4Type::kType3) {
+      i++;
+      continue;
+    }
+    const u32 op = Pm4Opcode(hdr);
+    const u32 count = Pm4Count(hdr);
+    if (op == IT_NOP && ((hdr >> 16) & 0x3FFF) == 0x3FFF) {
+      i++;
+      continue;
+    }
+    if (i + 1 + count > words)
+      break;
+    const u32* body = &p[i + 1];
+    base::String line;
+    base::FormatTo(line, "ring q{} {} {}[{}] op {:#x} n={}:", queue, what,
+                   depth ? "  ib" : "", i, op, count);
+    for (u32 k = 0; k < count && k < 7; k++)
+      base::FormatTo(line, " {:08x}", body[k]);
+    BASE_LOGI("ringdump", "{}", line.c_str());
+    if (depth == 0 &&
+        (op == IT_INDIRECT_BUFFER || op == IT_INDIRECT_BUFFER_CNST) &&
+        count >= 3) {
+      const u64 ib = (static_cast<u64>(body[1] & 0xFFFF) << 32) | body[0];
+      const u32 ib_words = body[2] & 0xFFFFF;
+      if (ib_words && ib_words <= 0x40000 && IsGuestAddress(ib) &&
+          gpu::IsReadableRangeCached(ib, static_cast<u64>(ib_words) * 4))
+        DumpPackets(queue, what, reinterpret_cast<const u32*>(ib), ib_words,
+                    1);
+    }
+    i += 1 + count;
+  }
+}
+
+void NoteRingSubmit(QueueState& q, const void* dcb, u32 words) {
+  if (dcb == q.recent_last)
+    return;
+  q.recent_last = dcb;
+  const auto* w = static_cast<const u32*>(dcb);
+  q.recent[q.recent_next++ % q.recent.size()].assign(w, w + words);
+}
+
+void DumpRingStall(QueueState& q, u32 queue) {
+  if (q.stall.wait_addr == q.dumped_wait)
+    return;
+  q.dumped_wait = q.stall.wait_addr;
+  BASE_LOGI("ringdump", "ring q{} stalled on {:#x} ref={:#x}", queue,
+            (unsigned long)q.stall.wait_addr,
+            (unsigned long)q.stall.wait_ref);
+  for (u32 k = 0; k < q.recent.size(); k++) {
+    const auto& r = q.recent[(q.recent_next + k) % q.recent.size()];
+    if (r.empty())
+      continue;
+    base::String what;
+    base::FormatTo(what, "sub-{}", q.recent.size() - 1 - k);
+    DumpPackets(queue, what.c_str(), r.data(), static_cast<u32>(r.size()), 0);
+  }
+}
+
 bool StallOnWait(u32 op, const u32* body, u32 count) {
   if (!g_queue->stall.ring_walk) {
     return !WaitGraphics(op, body, count);
@@ -571,6 +656,8 @@ bool StallOnWait(u32 op, const u32* body, u32 count) {
               w.value, (now_ns - w.ns) / 1e9);
     }
     ReportHeldLabels();
+    if (kRingStallDump)
+      DumpRingStall(*g_queue, render::g_submit_queue);
     g_queue->stall.wait_since = now;
   }
   return true;
@@ -719,6 +806,9 @@ void PublishPacket(void (*handle)(const u32*, u32),
       base, bytes);
 }
 
+constexpr u32 kMaxIndirectGroupsX = 1u << 24;
+constexpr u32 kMaxIndirectGroupsYZ = 0xFFFF;
+
 void HandleDispatchIndirect(render::Renderer& renderer,
                             const u32* body,
                             u32 count) {
@@ -734,26 +824,49 @@ void HandleDispatchIndirect(render::Renderer& renderer,
       (initiator & 4) ||
       (!g_queue->regs[mmCOMPUTE_START_X] && !g_queue->regs[mmCOMPUTE_START_Y] &&
        !g_queue->regs[mmCOMPUTE_START_Z]);
-  if (starts_at_zero && (render::CanDispatchIndirect(args) ||
-                         !render::GuestBytesSettled(args, 12))) {
+  // Group counts past what any queue accepts mean the args were never
+  // produced (their writer was skipped); launching them occupies the GPU for
+  // minutes, so pending GPU writes are settled and the counts checked first.
+  const auto* a = reinterpret_cast<const u32*>(args);
+  const auto impossible = [a] {
+    return a[0] > kMaxIndirectGroupsX || a[1] > kMaxIndirectGroupsYZ ||
+           a[2] > kMaxIndirectGroupsYZ ||
+           u64{a[0]} * a[1] * a[2] > kMaxIndirectGroupsX;
+  };
+  bool settled = render::GuestBytesSettled(args, 12);
+  if (!settled && (kSettleIndirect || impossible()) &&
+      render::FlushCsWritesRange(renderer, args, 12, "indirect-cs"))
+    settled = true;
+  if (settled && impossible()) {
+    static u32 reported = 0;
+    if (reported++ < 16)
+      BASE_LOGW("agc",
+                "indirect dispatch cs={:#x} args={:#x} holds [{:#x} {:#x} "
+                "{:#x}], skipped",
+                g_queue->regs.ShaderAddr(mmCOMPUTE_PGM_LO), args, a[0], a[1],
+                a[2]);
+    return;
+  }
+  if (starts_at_zero && (render::CanDispatchIndirect(args) || !settled)) {
     const u32 placeholder[4] = {1, 1, 1, initiator};
     DispatchCompute(renderer, g_queue->regs, placeholder, 4, args);
     return;
   }
   if (!render::FlushCsWritesRange(renderer, args, 12, "indirect-cs"))
     return;
-  const u32* a = reinterpret_cast<const u32*>(args);
   const u32 groups[4] = {a[0], a[1], a[2], count >= 2 ? body[count - 1] : 5};
-  if (groups[0] > (1u << 20) || groups[1] > (1u << 20) ||
-      groups[2] > (1u << 20)) {
+  if (groups[0] > kMaxIndirectGroupsX || groups[1] > kMaxIndirectGroupsYZ ||
+      groups[2] > kMaxIndirectGroupsYZ ||
+      u64{groups[0]} * groups[1] * groups[2] > kMaxIndirectGroupsX) {
     static u32 reported = 0;
     if (reported++ < 16)
       BASE_LOGW("agc",
                 "indirect dispatch cs={:#x} args={:#x} packet={:p} count={} "
-                "body=[{:#x} {:#x} {:#x}] groups=[{:#x} {:#x} {:#x}]",
+                "body=[{:#x} {:#x} {:#x}] groups=[{:#x} {:#x} {:#x}], skipped",
                 g_queue->regs.ShaderAddr(mmCOMPUTE_PGM_LO), args, body, count,
                 body[0], count >= 2 ? body[1] : 0, count >= 3 ? body[2] : 0,
                 groups[0], groups[1], groups[2]);
+    return;
   }
   if (!groups[0] || !groups[1] || !groups[2])
     return;
@@ -894,6 +1007,13 @@ u32 Walk(render::Renderer& renderer,
   u32 trail_n = 0;
   u32 last_op = 0;
   u32 predicate_end = 0;
+  const u32* chain_to = nullptr;
+  u32 chain_words = 0;
+  const auto stalled_at = [&](u32 at) {
+    g_queue->stall.resume[base::Min(depth, 9u)] = p + at;
+    g_queue->stall.resume_end[base::Min(depth, 9u)] = p + words;
+    return at;
+  };
   while (i < words) {
     if (predicate_end && i >= predicate_end) {
       render::EndGuestPredicate();
@@ -972,27 +1092,48 @@ u32 Walk(render::Renderer& renderer,
                             gpu::IsReadableRangeCached(
                                 ib, static_cast<u64>(ib_words) * sizeof(u32));
         TraceIndirectBuffer(ib, ib_words, follow);
-        if (follow) {
+        // CHAIN: the CP jumps to the target and never comes back, which is
+        // how command buffers link their chunks; nesting each hop would run
+        // into the depth limit and drop the rest of the stream.
+        const bool chain = ((body[2] >> 20) & 1) && depth > 0;
+        if (follow && chain) {
           render::FlushCsWritesRange(
               renderer, ib, static_cast<u64>(ib_words) * sizeof(u32), "ib");
-          u32 start = 0;
+          chain_to = reinterpret_cast<const u32*>(ib);
+          chain_words = ib_words;
+        } else if (follow) {
+          render::FlushCsWritesRange(
+              renderer, ib, static_cast<u64>(ib_words) * sizeof(u32), "ib");
+          const u32* from = reinterpret_cast<const u32*>(ib);
+          const u32* end = from + ib_words;
           if (g_queue->stall.ib[depth + 1] == ib) {
-            start = base::Min(g_queue->stall.ib_dw[depth + 1], ib_words);
+            from = g_queue->stall.resume[depth + 1];
+            end = g_queue->stall.resume_end[depth + 1];
             g_queue->stall.ib[depth + 1] = 0;
           }
-          const u32 done =
-              Walk(renderer, reinterpret_cast<const u32*>(ib) + start,
-                   ib_words - start, dump, depth + 1);
+          Walk(renderer, from, static_cast<u32>(end - from), dump, depth + 1);
           if (g_queue->stall.stalled) {
             g_queue->stall.ib[depth + 1] = ib;
-            g_queue->stall.ib_dw[depth + 1] = start + done;
-            return i;
+            return stalled_at(i);
           }
         } else {
           static int n = 0;
-          if (n++ < 16)
-            BASE_LOGW("agc", "IB {:#x}+{:#x} dwords not followed", (u64)ib,
-                      ib_words);
+          if (n++ < 16) {
+            base::String line;
+            base::FormatTo(line,
+                           "IB {:#x}+{:#x} dwords not followed (depth {}, "
+                           "dword {}/{}); packets before:",
+                           (u64)ib, ib_words, depth, i, words);
+            const u32 seen = trail_n < 8 ? trail_n : 8;
+            for (u32 k = 0; k < seen; k++) {
+              const u32 s = (trail_n - seen + k) & 31;
+              const u32 at = trail_pos[s];
+              base::FormatTo(line, " [{}]{:08x}", at, trail_hdr[s]);
+              for (u32 d = 1; d <= 3 && at + d < words; d++)
+                base::FormatTo(line, ".{:08x}", p[at + d]);
+            }
+            BASE_LOGW("agc", "{}", line.c_str());
+          }
         }
         break;
       }
@@ -1045,10 +1186,26 @@ u32 Walk(render::Renderer& renderer,
       case 0x93:
         if (StallOnWait(op, body, count)) {
           g_queue->stall.stalled = true;
-          return i;
+          return stalled_at(i);
         }
         NoteSkippedOpcode(op, "waitOnAddress, already satisfied");
         break;
+      case IT_REWIND: {
+        // The CP holds here until the VALID bit is set, then refetches what
+        // follows: a chained command buffer patches the IB to its next chunk
+        // in after this one was submitted. A host copy cannot be patched.
+        const u64 valid = reinterpret_cast<u64>(body);
+        if (count < 1 || (body[0] & 0x80000000u) || !IsGuestAddress(valid))
+          break;
+        const u32 wait[6] = {0x13,        static_cast<u32>(valid),
+                             static_cast<u32>(valid >> 32), 0x80000000u,
+                             0x80000000u, 0};
+        if (StallOnWait(0x3c, wait, 6)) {
+          g_queue->stall.stalled = true;
+          return stalled_at(i);
+        }
+        break;
+      }
       case 0x58:
         if (count >= 7 && (body[6] & 0x3)) {
           rdna::NextProgramGeneration();
@@ -1169,6 +1326,16 @@ u32 Walk(render::Renderer& renderer,
     }
     last_op = op;
     i += 1 + count;
+    if (chain_to) {
+      if (predicate_end) {
+        render::EndGuestPredicate();
+        predicate_end = 0;
+      }
+      p = chain_to;
+      words = chain_words;
+      chain_to = nullptr;
+      i = 0;
+    }
   }
   if (predicate_end)
     render::EndGuestPredicate();
@@ -1212,6 +1379,8 @@ u32 SubmitDcbRing(const void* dcb, u32 size_bytes, u32 queue, u64 visible_ns) {
   g_queue->stall.ring_walk = true;
   g_queue->stall.visible_ns = visible_ns;
   g_queue->stall.stalled = false;
+  if (kRingStallDump)
+    NoteRingSubmit(*g_queue, dcb, words);
   const u32 done = Walk(renderer, static_cast<const u32*>(dcb), words, dump, 0);
   render::SubmitForPublishedLabels();
   g_queue->stall.ring_walk = false;

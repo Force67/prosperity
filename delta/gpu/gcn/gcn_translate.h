@@ -20,7 +20,7 @@ u32 VsProbeVertexBits();
 void ResetShaderWork();
 void PostShaderWork(base::Function<void()> job);
 
-inline constexpr u32 kMaxCsResources = 128;
+inline constexpr u32 kMaxCsResources = 176;
 inline constexpr u32 kCsTexBindingBase = 192;
 
 inline constexpr u32 kLdsWaves = 1024;

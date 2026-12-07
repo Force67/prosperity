@@ -2,6 +2,8 @@
  * PS4Delta : PS4/PS5 emulation and research project
  */
 
+#include "kern/probe/guest_break.h"
+#include "kern/probe/hw_watch.h"
 #include "kern/probe/probe.h"
 #include "kern/probe/probe_arm.h"
 #include "kern/probe/probe_internal.h"
@@ -805,6 +807,8 @@ void OnProcessCreated(Process& p, Module& main_module, bool ps5) {
   }
   // Generic guest-function hit counter (works for PS4 and PS5 eboots).
   InvestigateFnWatch(*first);
+  ArmGuestBreaks(*first);
+  ArmHwWatchThread();
   InvestigateFnArgs(*first);
   ApplyGuestPatches(*first);
   ForceSotcPayload(*first);

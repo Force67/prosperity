@@ -680,6 +680,14 @@ void ResolveRecompiledShaders(const Regs& regs,
       rdna::HasNggTransfer(es_code);
   const bool unified_ngg =
       point_ngg && !split_ngg && rdna::HasNggPrimitiveExports(es_code);
+  if (point_ngg && !split_ngg && !unified_ngg) {
+    static int reported = 0;
+    if (reported++ < 8)
+      BASE_LOGW("agc",
+                "point draw es={:#x} gs={:#x} has no NGG primitive exports, "
+                "drawn as points",
+                binding.es_addr, binding.gs_addr);
+  }
   if (split_ngg || unified_ngg) {
     const u32 vertices_per_input = regs[mmVGT_GS_MAX_VERT_OUT] & 0x7ff;
     const u32 primitives_per_input = regs[mmGE_NGG_SUBGRP_CNTL] & 0x1ff;
@@ -704,6 +712,14 @@ void ResolveRecompiledShaders(const Regs& regs,
           lds,
           gs_user_data_addr,
           split_ngg};
+    } else {
+      static int reported = 0;
+      if (reported++ < 8)
+        BASE_LOGW("agc",
+                  "NGG draw es={:#x} not emulated: per input {} verts {} "
+                  "prims, onchip {:#x}, inputs {}, lds {} -> drawn as points",
+                  binding.es_addr, vertices_per_input, primitives_per_input,
+                  regs[mmVGT_GS_ONCHIP_CNTL], inputs, lds);
     }
   }
   const gcn::Recompiled& rc =

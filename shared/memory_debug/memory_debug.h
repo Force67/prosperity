@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "base/arch.h"
@@ -53,6 +54,9 @@ struct Snapshot {
 const Description& Describe(Bucket bucket);
 
 #if defined(DELTA_MEMORY_DEBUG)
+// Every operator new of at least `bytes` prints a host backtrace to stderr
+// (the first 16); 0 turns it off.
+void ReportAllocationsFrom(size_t bytes);
 Bucket CurrentBucket();
 Bucket SetBucket(Bucket bucket);
 // Signed deltas permit frees on a different thread without a pointer registry.
@@ -62,6 +66,7 @@ Snapshot ReadSnapshot();
 void TrackMapping(void* address, u64 size, Bucket bucket, bool replace = false);
 void ForgetMapping(void* address, u64 size);
 #else
+inline void ReportAllocationsFrom(size_t) {}
 inline Bucket CurrentBucket() {
   return Bucket::kRuntime;
 }

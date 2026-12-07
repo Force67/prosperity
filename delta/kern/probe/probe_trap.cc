@@ -19,6 +19,8 @@
 
 #include "cpu/backend.h"
 #include "guest/session.h"
+#include "kern/probe/guest_break.h"
+#include "kern/probe/hw_watch.h"
 #include "kern/probe/probe_arm.h"
 
 #include "base/arch.h"
@@ -493,6 +495,10 @@ static void ResumeWatchedWrite(uintptr_t at, void* ucv) {
 // probe owned this trap and the handler must resume the guest.
 bool OnSignal(int sig, siginfo_t* si, void* ucv) {
 #if defined(__x86_64__)
+  if (sig == SIGTRAP && OnHwWatchTrap(si, ucv))
+    return true;
+  if (sig == SIGTRAP && OnGuestBreakTrap(ucv))
+    return true;
   if (sig == SIGTRAP && ucv && g_wprot_step_page) {
     const size_t pgsz = (size_t)sysconf(_SC_PAGESIZE);
     ::mprotect(reinterpret_cast<void*>(g_wprot_step_page), pgsz, PROT_READ);

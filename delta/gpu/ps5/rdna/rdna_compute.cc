@@ -79,6 +79,7 @@ DELTA_OPTION(bool, kGpuSpirvNoopt, "DELTA_GPU_SPIRV_NOOPT", false);
 DELTA_OPTION(bool, kDualLanes, "DELTA_GPU_DUAL_LANES", true);
 DELTA_OPTION(bool, kGpuShtrace, "DELTA_GPU_SHTRACE", false);
 DELTA_OPTION(bool, kAgcTrace, "DELTA_AGC_TRACE", false);
+DELTA_OPTION(const char*, kSpvDump, "DELTA_GPU_SPVDUMP", nullptr);
 }  // namespace
 
 namespace gpu::rdna {
@@ -140,6 +141,7 @@ bool CsMimgSupported(u32 op) {
     case 0x18:
     case 0x19:
     case 0x1a:
+    case 0x20:
     case 0x22:
     case 0x24:
     case 0x27:
@@ -149,6 +151,7 @@ bool CsMimgSupported(u32 op) {
     case 0x37:
     case 0x44:
     case 0x47:
+    case 0x54:
     case 0x57:
     case 0x5f:
       return true;
@@ -482,10 +485,16 @@ Id StepTexels(Translator& t, Id coord, Id texels, Id extent) {
 
 void EmitLoweredMimg(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 w = inst.raw[0], w1 = inst.raw[1], op = inst.opcode;
-  const bool explicit_lod = op == 0x2c || op == 0x34 || op == 0x44;
+  const bool explicit_lod =
+      op == 0x2c || op == 0x34 || op == 0x44 || op == 0x54;
   const bool compare = op == 0x2c || op == 0x2f || op == 0x5f;
-  const bool offset = op == 0x34 || op == 0x37 || op == 0x57 || op == 0x5f;
-  const bool gather = op == 0x44 || op == 0x47 || op == 0x57 || op == 0x5f;
+  const bool offset =
+      op == 0x34 || op == 0x37 || op == 0x54 || op == 0x57 || op == 0x5f;
+  const bool gather =
+      op == 0x44 || op == 0x47 || op == 0x54 || op == 0x57 || op == 0x5f;
+  // Compute has no derivatives to pick a level from; sample the base one.
+  if (op == 0x20)
+    gpu::gcn::NoteApproximated("mimg.cs.implicit-lod", op);
   const bool da = (w & 0x4000) != 0;
   const u32 dmask = (w >> 8) & 0xF;
   const u32 vdata = (w1 >> 8) & 0xFF;
@@ -957,12 +966,14 @@ static bool EmitCsMemoryUnpredicated(Translator& t,
       Inst lowered = inst;
       lowered.raw[0] = (w & ~0x4000u) | (arrayed_dim ? 0x4000u : 0u);
       switch (inst.opcode) {
+        case 0x20:
         case 0x2c:
         case 0x2f:
         case 0x34:
         case 0x37:
         case 0x44:
         case 0x47:
+        case 0x54:
         case 0x57:
         case 0x5f:
           EmitLoweredMimg(t, lowered, sc);
@@ -1080,6 +1091,16 @@ gpu::gcn::RecompiledCs RecompileCompute(const u32* cs_code,
     tmp.spirv = spv_bin;
   if (tmp.spirv.empty())
     return r;
+  if (const char* dir = kSpvDump) {
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/cs_%lx%s.spv", dir,
+                  (unsigned long)reinterpret_cast<uintptr_t>(cs_code),
+                  t.dual ? "_dual" : "");
+    if (FILE* f = std::fopen(path, "wb")) {
+      std::fwrite(tmp.spirv.data(), 4, tmp.spirv.size(), f);
+      std::fclose(f);
+    }
+  }
   tmp.ok = true;
   return tmp;
 }

@@ -1890,13 +1890,37 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
     return value;
   };
   if (MubufAtomic(op)) {
-    if (sc.cs_runtime_resources.count(binding)) {
-      WarnUnsupported("mubuf.runtime-atomic", op, w, w1);
-      sc.cs_unsupported = true;
-      return;
-    }
     const bool glc = (w >> 14) & 1;
-    const Id ptr = CsSsboPtr(t, sc, binding, dword_idx);
+    // A runtime-addressed buffer is reached through its guest address; an
+    // unmapped one (address 0) skips the atomic and returns 0.
+    const bool runtime = sc.cs_runtime_resources.count(binding) != 0;
+    Id ptr, result_var = 0, merge = 0;
+    if (runtime) {
+      const Id wide = t.m.TypeInt(64, false);
+      const Id offset =
+          t.m.Emit(spv::Op::OpShiftLeftLogical, wide,
+                   {t.m.Emit(spv::Op::OpUConvert, wide, {dword_idx}), t.U32(2)});
+      const Id address = CsGuestAddress(
+          t, sc,
+          t.m.Emit(spv::Op::OpIAdd, wide, {CsGuestBase(t, sc, binding), offset}),
+          t.U32(4), true);
+      const Id valid = t.m.Emit(spv::Op::OpINotEqual, t.t_bool,
+                                {address, t.m.ConstNull(wide)});
+      result_var = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
+                                t.m.ConstNull(t.t_u));
+      t.m.Store(result_var, t.U32(0));
+      const Id body = t.m.NewBlock();
+      merge = t.m.NewBlock();
+      t.m.SelectionMerge(merge);
+      t.m.BranchConditional(valid, body, merge);
+      t.m.OpenBlock(body);
+      ptr = t.m.Emit(
+          spv::Op::OpConvertUToPtr,
+          t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u),
+          {address});
+    } else {
+      ptr = CsSsboPtr(t, sc, binding, dword_idx);
+    }
     const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
     const Id relaxed = t.U32(0);
     const Id src = t.Vg(vdata);
@@ -1945,6 +1969,13 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
         WarnUnsupported("mubuf.atomic", op, w, w1);
         sc.cs_unsupported = true;
         return;
+    }
+    if (runtime) {
+      if (old_value)
+        t.m.Store(result_var, old_value);
+      t.m.Branch(merge);
+      t.m.OpenBlock(merge);
+      old_value = t.m.Load(t.t_u, result_var);
     }
     if (glc && old_value)
       t.SetVg(vdata, old_value);
@@ -2051,12 +2082,35 @@ void EmitCsMtbuf(Translator& t, const Inst& inst, StageContext& sc) {
     return;
   }
   const u32 n = (op & 3) + 1;
-  if (!MtbufIsRawDwords(inst, n))
-    WarnUnsupported("mtbuf.raw-format", op, w, w1);
   const u32 binding = static_cast<u32>(b);
   const Id byte_off = BufferByteOffset(t, inst, inst_offset, idxen, offen,
                                        vaddr, srsrc, soffset);
   const Id dword_idx = t.Shr(byte_off, t.U32(2));
+  if (!MtbufIsRawDwords(inst, n)) {
+    const u32 dfmt = (w >> 19) & 0xF, nfmt = (w >> 23) & 0x7;
+    if (!((kFormatWidth >> (dfmt * 2)) & 3)) {
+      WarnUnsupported("mtbuf.raw-format", op, w, w1);
+      return;
+    }
+    const BufferFormat f = DecodeBufferFormat(t, t.U32(dfmt), t.U32(nfmt));
+    if (op < 4) {
+      for (u32 i = 0; i < n; i++)
+        t.SetVg(vdata + i,
+                FormattedComponentWith(
+                    t, f,
+                    [&](Id idx) { return CsSsboLoad(t, sc, binding, idx); },
+                    byte_off, i));
+      return;
+    }
+    const Id store_done = BeginCsIndexedStore(t, inst);
+    for (u32 i = 0; i < n; i++)
+      StoreFormattedComponent(t, sc, binding, f, byte_off, i, t.Vg(vdata + i));
+    if (store_done) {
+      t.m.Branch(store_done);
+      t.m.OpenBlock(store_done);
+    }
+    return;
+  }
   if (op < 4) {
     for (u32 i = 0; i < n; i++)
       t.SetVg(vdata + i,
@@ -3286,6 +3340,22 @@ void EmitDs(Translator& t, const Inst& inst, StageContext& sc) {
                     t.U32(static_cast<u32>(spv::Scope::Workgroup)), t.U32(0),
                     t.Vg(data0)});
       t.SetVg(vdst, old_value);
+      break;
+    }
+    case 16:
+    case 48: {
+      // DS_CMPST: data0 is the comparator, data1 the value stored on a match.
+      const Id sem =
+          t.U32(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease) |
+                static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory));
+      const Id old = t.m.Emit(
+          spv::Op::OpAtomicCompareExchange, t.t_u,
+          {lds_at(single_addr(), true),
+           t.U32(static_cast<u32>(spv::Scope::Workgroup)), sem,
+           t.U32(static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory)),
+           t.Vg(data1), t.Vg(data0)});
+      if (op == 48)
+        t.SetVg(vdst, old);
       break;
     }
     case 13:

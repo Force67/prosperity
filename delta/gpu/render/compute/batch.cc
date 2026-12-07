@@ -61,9 +61,7 @@ bool CsBatchInit() {
   return true;
 }
 
-void CsBatchLogFault(const CsBatch& b, const char* what) {
-  BASE_LOGI("gpuvk", "cs batch DEVICE FAULT: {} failed id={} n={}", what,
-            (unsigned long long)b.id, b.count);
+void CsBatchLogDispatches(const CsBatch& b) {
   for (const auto& d : b.log) {
     base::String res;
     for (u32 i = 0; i < d.num_res && i < 4; i++)
@@ -75,8 +73,26 @@ void CsBatchLogFault(const CsBatch& b, const char* what) {
               (unsigned long)d.cs_addr, d.groups[0], d.groups[1], d.groups[2],
               d.num_res, res.c_str());
   }
+}
+
+void CsBatchLogFault(const CsBatch& b, const char* what) {
+  BASE_LOGI("gpuvk", "cs batch DEVICE FAULT: {} failed id={} n={}", what,
+            (unsigned long long)b.id, b.count);
+  CsBatchLogDispatches(b);
   Device().ReportDeviceLoss();
   g_cs.failed = true;
+}
+
+// A batch that runs for seconds is a shader that does not terminate (a spin
+// on memory nothing writes); name its dispatches once, then keep waiting.
+bool CsBatchWaitSubmission(const CsBatch& b) {
+  constexpr u64 kSlowNs = 10'000'000'000ull;
+  if (Device().Wait(b.submission, kSlowNs))
+    return true;
+  BASE_LOGW("gpuvk", "cs batch id={} n={} not done after 10 s",
+            (unsigned long long)b.id, b.count);
+  CsBatchLogDispatches(b);
+  return Device().Wait(b.submission);
 }
 
 void CsBatchFinalize(CsBatch& b) {
@@ -278,7 +294,7 @@ bool CsBatchWaitId(u64 id, CsSyncWhy why) {
         oldest = &b;
     if (!oldest)
       break;
-    if (!Device().Wait(oldest->submission)) {
+    if (!CsBatchWaitSubmission(*oldest)) {
       CsBatchLogFault(*oldest, "wait");
       return false;
     }
