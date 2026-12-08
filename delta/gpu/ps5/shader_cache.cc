@@ -224,16 +224,21 @@ const gcn::Recompiled& GetGraphicsShader(const GraphicsShaderState& state) {
   const RecompTimer timer;
   const gcn::Recompiled& rc =
       cache
-          .emplace(
-              key,
-              rdna::Recompile(
-                  reinterpret_cast<const u32*>(state.vs_addr),
-                  state.ps_addr ? reinterpret_cast<const u32*>(state.ps_addr)
-                                : nullptr,
-                  state.vs_user_data, state.ps_user_data, state.ps_input_ena,
-                  state.gl_clip, state.vs_user_sgprs, state.ps_user_sgprs,
-                  state.ps_in_cntl, state.ps_num_interp,
-                  state.ngg.gs_code ? &state.ngg : nullptr))
+          .emplace(key,
+                   rdna::Recompile(
+                       {.vs_code = reinterpret_cast<const u32*>(state.vs_addr),
+                        .ps_code = state.ps_addr ? reinterpret_cast<const u32*>(
+                                                       state.ps_addr)
+                                                 : nullptr,
+                        .vs_user_data = state.vs_user_data,
+                        .ps_user_data = state.ps_user_data,
+                        .ps_input_ena = state.ps_input_ena,
+                        .gl_clip_space = state.gl_clip,
+                        .vs_user_sgprs = state.vs_user_sgprs,
+                        .ps_user_sgprs = state.ps_user_sgprs,
+                        .ps_in_cntl = state.ps_in_cntl,
+                        .ps_num_interp = state.ps_num_interp,
+                        .ngg = state.ngg.gs_code ? &state.ngg : nullptr}))
           .first->second;
   TraceRecompileDone(rc.ok);
   if (!rc.ok)
@@ -250,7 +255,8 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
   static const guest::SessionReset reset_cache(
       [] { guest::ResetResource(cache); });
   const auto* code = reinterpret_cast<const u32*>(state.cs_addr);
-  const u32 code_dwords = rdna::ComputeCodeDwords(code);
+  const u32 code_dwords =
+      state.code_dwords ? state.code_dwords : rdna::ComputeCodeDwords(code);
   u64 calls = 0;
   if (state.user_data)
     rdna::CachedInlinedProgram(code, code_dwords, state.user_data,
@@ -277,13 +283,22 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
   ReportComputeMiss(key, state, cache);
   const RecompTimer timer;
   return cache
-      .emplace(key,
-               rdna::RecompileCompute(
-                   reinterpret_cast<const u32*>(state.cs_addr), state.thread_x,
-                   state.thread_y, state.thread_z, state.user_sgpr,
-                   state.tgid_enable, state.lds_dwords, state.trap_present,
-                   state.wave32, native_mask, uint_mask, plan_only, formats,
-                   state.user_data, state.scratch_lane_bytes))
+      .emplace(key, rdna::RecompileCompute(
+                        {.cs_code = reinterpret_cast<const u32*>(state.cs_addr),
+                         .num_thread_x = state.thread_x,
+                         .num_thread_y = state.thread_y,
+                         .num_thread_z = state.thread_z,
+                         .user_sgpr = state.user_sgpr,
+                         .tgid_enable = state.tgid_enable,
+                         .lds_dwords = state.lds_dwords,
+                         .trap_present = state.trap_present,
+                         .wave32 = state.wave32,
+                         .native_mask = native_mask,
+                         .uint_mask = uint_mask,
+                         .plan_only = plan_only,
+                         .formats = formats,
+                         .user_data = state.user_data,
+                         .scratch_lane_bytes = state.scratch_lane_bytes}))
       .first->second;
 }
 

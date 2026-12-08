@@ -1,5 +1,4 @@
 /* PS4Delta: checked guest-address reads and writes for runtime compute. */
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 #include "base/containers/vector.h"
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/spirv/translator.h"
@@ -788,4 +787,3 @@ void EmitCsLinearImage(Translator& t,
   }
 }
 }  // namespace gpu::gcn
-#endif

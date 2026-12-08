@@ -262,13 +262,6 @@ struct Translator {
     half = h;
     lane_id = mask_lane_id = half_lane[h];
   }
-  Id VgHalf(u32 i, u32 h) {
-    const u32 was = half;
-    SetHalf(h);
-    const Id v = Vg(i);
-    SetHalf(was);
-    return v;
-  }
   // `candidate` is this half's reading of `lane`; returns the reading from
   // the half that owns the lane. Called once per half, low half first.
   Id PickHalf(Id candidate, Id lane) {
@@ -1373,6 +1366,42 @@ void DeclareGuestMemory(Translator& t,
                         u32 binding,
                         u32 set = 0);
 void DeclareDirectMemory(Translator& t, StageContext& sc);
+
+// The user-data push block for graphics stage `slot` (0 vertex, 1 pixel),
+// plus the code-base words when PushCodeBase() (translate_stage.cc).
+Id DeclareUserData(Translator& t, u32 slot);
+// A pixel shader with no outputs, for depth-only draws.
+bool TranslateDepthOnlyPs(Translator& t);
+
+// The compute-stage skeleton the GCN and RDNA translators share
+// (translate_stage.cc).
+struct CsBuiltins {
+  Id local_id = 0;
+  Id group_id = 0;
+};
+// One storage buffer per resource, then GDS when the shader uses it.
+void DeclareCsBuffers(Translator& t, StageContext& sc, const RecompiledCs& r);
+void DeclareCsLds(Translator& t, StageContext& sc);
+// User data plus the dispatch bounds; returns the push-constant variable.
+Id DeclareCsPushBlock(Translator& t, StageContext& sc);
+CsBuiltins DeclareCsBuiltins(Translator& t);
+// Loads the user SGPRs and appends the enabled workgroup-id components.
+void SeedCsUserData(Translator& t,
+                    Id pc_var,
+                    Id group_id,
+                    u32 user_sgpr,
+                    u32 tgid_enable);
+// Closes `main`, declares the entry point and records the workgroup size.
+void FinishCs(Translator& t,
+              Id main_fn,
+              const base::Vector<Id>& iface,
+              u32 num_thread_x,
+              u32 num_thread_y,
+              u32 num_thread_z,
+              RecompiledCs& r);
+// Clears the candidates whose resource cannot be a sampled image.
+u64 DropUnsampledResources(const RecompiledCs& r, u64 candidates);
+
 bool EmitDirectLoad(Translator& t, const Inst& inst, StageContext& sc);
 Id CsGuestBase(Translator& t, StageContext& sc, u32 binding);
 Id CsGuestAddress(Translator& t,

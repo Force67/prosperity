@@ -176,7 +176,13 @@ bool RunKernel(const Code& body,
 
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(isa);
-  programs.push_back(gpu::gcn::RecompileCompute(code.data(), 64, 1, 1, 8, 1, 0));
+  programs.push_back(gpu::gcn::RecompileCompute({.cs_code = code.data(),
+                                                 .num_thread_x = 64,
+                                                 .num_thread_y = 1,
+                                                 .num_thread_z = 1,
+                                                 .user_sgpr = 8,
+                                                 .tgid_enable = 1,
+                                                 .lds_dwords = 0}));
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   gpu::gcn::RecompiledCs& program = programs.back();
   if (!program.ok || program.resources.size() != 1)
@@ -1399,9 +1405,13 @@ TEST(GcnExecNeo, InterpolatesPackedHalfAttributes) {
   static gpu::gcn::Recompiled program;
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kNeo);
-  program = gpu::gcn::Recompile(vs, ps, user_data, user_data,
-                                /*ps_input_ena=*/0x2, in_cntl,
-                                /*ps_num_interp=*/1);
+  program = gpu::gcn::Recompile({.vs_code = vs,
+                                 .ps_code = ps,
+                                 .vs_user_data = user_data,
+                                 .ps_user_data = user_data,
+                                 .ps_input_ena = 0x2,
+                                 .ps_in_cntl = in_cntl,
+                                 .ps_num_interp = 1});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(program.ok);
   alignas(65536) static base::Array<u8, 65536> target{};

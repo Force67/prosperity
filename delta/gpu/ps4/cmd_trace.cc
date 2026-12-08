@@ -11,6 +11,7 @@
 #include "base/logging.h"
 #include "base/strings/format.h"
 #include "base/strings/xstring.h"
+#include "hash/fnv.h"
 #include "host_memory/host_memory.h"
 #include "options/options.h"
 
@@ -77,7 +78,6 @@ DELTA_OPTION(bool, kSpriteDump, "DELTA_GPU_SPRITEDUMP", false);
 DELTA_OPTION(bool, kTexfmt, "DELTA_GPU_TEXFMT", false);
 DELTA_OPTION(int, kTexTrackFrame, "DELTA_GPU_TEXTRACK_FRAME", -1);
 DELTA_OPTION(bool, kVattrDump, "DELTA_GPU_VATTRDUMP", false);
-DELTA_OPTION(bool, kWaitTrace, "DELTA_GPU_WAITTRACE", false);
 
 class Elapsed {
  public:
@@ -466,7 +466,7 @@ void TracePsInputCntl(const Regs& regs,
     u64 h = ps_addr;
     bool special = false;
     for (u32 i = 0; i < n_interp && i < 32; i++) {
-      h = (h ^ ps_in_cntl[i]) * 0x100000001b3ull;
+      h = hash::Fnv1a64Mix(h, ps_in_cntl[i]);
       special |= (ps_in_cntl[i] & ~0x1Fu) != 0;
     }
     static base::HashSet<u64> seen;
@@ -1365,7 +1365,7 @@ void TraceCcbHistogram(u32 words) {
 }
 
 void TraceWaitRegMem(bool timed_out) {
-  if (!kWaitTrace)
+  if (!kWaitTraceFrom)
     return;
   static base::Atomic<u64> waits{0}, expired{0};
   waits.fetch_add(1);

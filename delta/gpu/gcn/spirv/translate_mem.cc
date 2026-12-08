@@ -2,7 +2,6 @@
  * PS4Delta : PS4 emulation and research project
  */
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 #include <cstdint>
 #include <initializer_list>
@@ -16,8 +15,10 @@
 #include "base/containers/vector.h"
 #include "base/math/value_bounds.h"
 #include "base/strings/to_string.h"
+#include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/gcn_audit.h"
 #include "gpu/gcn/spirv/translator.h"
+#include "gpu/gcn/translate_options.h"
 #include "options/options.h"
 
 namespace {
@@ -25,7 +26,6 @@ DELTA_OPTION(float, kDebugUv, "DELTA_GPU_DEBUGUV", 0.f);
 }  // namespace
 
 namespace {
-DELTA_OPTION(int, kPsTexBind, "DELTA_GPU_PSTEX", 0);
 DELTA_OPTION(int, kIdxStride, "DELTA_GPU_IDXSTRIDE", 0);
 }  // namespace
 
@@ -75,7 +75,7 @@ Id CsSsboBoundWord(Translator& t, StageContext& sc, u32 binding) {
 Id CsSsboBound(Translator& t, StageContext& sc, u32 binding) {
   if (!CsBindingValid(sc, binding))
     return t.U32(0);
-  if (binding >= 48 || !sc.cs_bounds_var)
+  if (binding >= kCsBoundWords || !sc.cs_bounds_var)
     return t.m.Emit(spv::Op::OpArrayLength, t.t_u, {sc.cs_ssbo[binding], 0});
   return t.And(CsSsboBoundWord(t, sc, binding),
                t.U32((1u << kBoundBiasShift) - 1));
@@ -87,7 +87,7 @@ static Id CsSsboIndex(Translator& t,
                       StageContext& sc,
                       u32 binding,
                       Id dword_idx) {
-  if (sc.cs_bounds_var && binding < 48) {
+  if (sc.cs_bounds_var && binding < kCsBoundWords) {
     const Id word = CsSsboBoundWord(t, sc, binding);
     const Id bound = t.And(word, t.U32((1u << kBoundBiasShift) - 1));
     dword_idx = t.SelectB(t.IsNonZero(bound),
@@ -2022,7 +2022,7 @@ void EmitMimg(Translator& t,
     texel = sample(uv, kLod, {lod});
   }
 
-  if (!dref && !gather && (kPsTexBind == 0 || bind == (u32)(kPsTexBind - 1)) &&
+  if (!dref && !gather && (kGpuPstex == 0 || bind == (u32)(kGpuPstex - 1)) &&
       t.last_texel_var) {
     Id v = texel;
     if (int_img) {
@@ -4658,4 +4658,3 @@ u32 GraphicsLdsDwords(const Program& program, const u8* reachable) {
 
 }  // namespace gpu::gcn
 
-#endif

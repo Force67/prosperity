@@ -13,6 +13,7 @@
 #include "base/containers/vector.h"
 #include "base/memory/shared_pointer.h"
 #include "gpu/guest_memory.h"
+#include "hash/fnv.h"
 
 namespace gpu::rdna {
 namespace {
@@ -499,7 +500,7 @@ u64 g_generation = 1;
 u64 HashCode(const u32* code, u32 dwords) {
   u64 h = 1469598103934665603ull;
   for (u32 i = 0; i < dwords; i++)
-    h = (h ^ code[i]) * 1099511628211ull;
+    h = hash::Fnv1a64Mix(h, code[i]);
   return h;
 }
 
@@ -527,9 +528,10 @@ base::SharedPointer<const Program> CachedReachableProgram(const u32* code,
 
   if (!code)
     return base::MakeShared<const Program>();
-  const u64 addr = reinterpret_cast<u64>(code);
+  // The length bound is part of the key: a shorter bound decodes less.
+  const u64 key = reinterpret_cast<u64>(code) ^ u64(max_dwords) << 48;
 
-  auto it = cache.find(addr);
+  auto it = cache.find(key);
   if (it != cache.end() && it->second.generation == g_generation)
     return it->second.program;
   if (it != cache.end() &&
@@ -559,7 +561,7 @@ base::SharedPointer<const Program> CachedReachableProgram(const u32* code,
     cache.clear();
   auto program = base::MakeShared<const Program>(
       ReachableProgram(DecodeShader(code, max_dwords)));
-  cache[addr] = {hash, hashed, g_generation, program};
+  cache[key] = {hash, hashed, g_generation, program};
   return program;
 }
 
@@ -575,8 +577,9 @@ u64 CachedCodeHash(const u32* code, u32 max_dwords) {
 
   if (!code)
     return 0;
-  const u64 addr = reinterpret_cast<u64>(code);
-  auto it = cache.find(addr);
+  // The length bound is part of the key: a shorter bound decodes less.
+  const u64 key = reinterpret_cast<u64>(code) ^ u64(max_dwords) << 48;
+  auto it = cache.find(key);
   if (it != cache.end() && it->second.generation == g_generation)
     return it->second.hash;
   if (it != cache.end() && it->second.hash == HashCode(code, it->second.len)) {
@@ -598,7 +601,7 @@ u64 CachedCodeHash(const u32* code, u32 max_dwords) {
   const u64 hash = HashCode(code, len);
   if (cache.size() > 16384)
     cache.clear();
-  cache[addr] = {hash, len, g_generation};
+  cache[key] = {hash, len, g_generation};
   return hash;
 }
 

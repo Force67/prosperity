@@ -47,11 +47,8 @@
 namespace {
 DELTA_OPTION(bool, kCeOn, "DELTA_GPU_CE", true);
 DELTA_OPTION(bool, kDrawParameters, "DELTA_GPU_DRAW_PARAMETERS", true);
-DELTA_OPTION(u32, kWaitTraceFrom, "DELTA_GPU_WAITTRACE", 0);
 DELTA_OPTION(bool, kRenderThread, "DELTA_GPU_RENDER_THREAD", true);
 DELTA_OPTION(bool, kNoCopy, "DELTA_GPU_NODMACOPY", false);
-DELTA_OPTION(bool, kFenceFlush, "DELTA_GPU_CS_FENCE_FLUSH", true);
-DELTA_OPTION(bool, kPrefetchShaders, "DELTA_GPU_PREFETCH_SHADERS", true);
 }  // namespace
 
 namespace gpu::render {
@@ -84,6 +81,9 @@ u64 g_ce_counter = 0;
 u64 g_de_counter = 0;
 
 constexpr u32 kMaxIbDepth = 8;
+// Chains do not nest, so they are bounded by hops instead: a chain that loops
+// back on itself would otherwise hang the CP thread.
+constexpr u32 kMaxIbChain = 1u << 16;
 
 class FenceLabels {
  public:
@@ -152,7 +152,7 @@ void WriteEventLabel(const char* packet,
                      u32 data_sel,
                      u64 value,
                      u32 int_sel = 0) {
-  if (data_sel && kFenceFlush && render::CsTracksGuestWrites())
+  if (data_sel && render::CsTracksGuestWrites())
     render::FlushCsWrites(render::DefaultRenderer(), "fence");
   const u64 written = data_sel >= 3 ? GpuClockTimestamp() : value;
   WriteAfterGpu(
@@ -320,8 +320,9 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
   const u32 bytes = body[5] & 0x1FFFFF;
   const bool src_is_memory = src_sel == 0 || src_sel == 3;
   const bool dst_is_memory = dst_sel == 0 || dst_sel == 3;
-  const auto addressable = [](u64 address) {
-    return address >= 0x1000000ull && address < kGuestEnd;
+  const auto addressable = [](u64 address, u64 bytes) {
+    return address >= 0x1000000ull && address < kGuestEnd &&
+           bytes <= kGuestEnd - address;
   };
   bool copied = false;
   if (!kNoCopy && bytes && (src_sel == 1 || dst_sel == 1)) {
@@ -332,9 +333,8 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
     return;
   }
   if (!kNoCopy && src_is_memory && dst_is_memory && bytes &&
-      bytes <= 0x1000000u && src != dst && addressable(src) &&
-      addressable(src + bytes) && addressable(dst) &&
-      addressable(dst + bytes) && GpuWriteMapped("DMA_DATA", dst, bytes) &&
+      bytes <= 0x1000000u && src != dst && addressable(src, bytes) &&
+      addressable(dst, bytes) && GpuWriteMapped("DMA_DATA", dst, bytes) &&
       host_memory::IsMemoryRangeMapped(reinterpret_cast<void*>(src), bytes)) {
     NoteGpuWriteNear("DMA_DATA", dst, bytes);
     if (render::GuestBytesSettled(src, bytes) &&
@@ -347,7 +347,7 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
     }
   }
   if (!kNoCopy && src_sel == 2 && dst_is_memory && bytes &&
-      bytes <= 0x8000000u && addressable(dst) && addressable(dst + bytes) &&
+      bytes <= 0x8000000u && addressable(dst, bytes) &&
       GpuWriteMapped("DMA_DATA fill", dst, bytes)) {
     render::ApplyMemoryFill(renderer, dst, bytes, body[1]);
     copied = true;
@@ -695,6 +695,7 @@ struct CeStream {
 CeStream g_ce;
 
 void FlattenCcb(const u32* p, u32 words, u32 depth) {
+  u32 hops = 0;
   u32 i = 0;
   while (i < words) {
     const u32 hdr = p[i];
@@ -714,11 +715,20 @@ void FlattenCcb(const u32* p, u32 words, u32 depth) {
     const u32* chain = nullptr;
     u32 chain_dwords = 0;
     if (op == IT_INDIRECT_BUFFER_CNST) {
-      if (depth < kMaxIbDepth &&
-          ResolveIndirectBuffer(&p[i + 1], count, chain, chain_dwords))
+      const bool chains = IbChains(&p[i + 1], count);
+      const bool followed =
+          (chains ? hops++ < kMaxIbChain : depth < kMaxIbDepth) &&
+          ResolveIndirectBuffer(&p[i + 1], count, chain, chain_dwords);
+      if (chains) {
+        if (!followed)
+          return;
+        p = chain;
+        words = chain_dwords;
+        i = 0;
+        continue;
+      }
+      if (followed)
         FlattenCcb(chain, chain_dwords, depth + 1);
-      if (IbChains(&p[i + 1], count))
-        return;
     } else {
       g_ce.packets.push_back(&p[i]);
     }
@@ -828,6 +838,9 @@ u32 WalkDcb(render::Renderer& renderer,
             u32 depth,
             bool dump) {
   const bool time_packets = WantPacketCost();
+  const u32 total = words;
+  bool chained = false;
+  u32 hops = 0;
   u32 i = 0;
   while (i < words) {
     const u32 hdr = p[i];
@@ -980,18 +993,29 @@ u32 WalkDcb(render::Renderer& renderer,
       case IT_INDIRECT_BUFFER_CNST: {
         const u32* chain = nullptr;
         u32 chain_dwords = 0;
+        // CHAIN: the CP jumps to the target and never comes back, which is
+        // how command buffers link their chunks. Follow it in place: nesting
+        // each hop would hit the depth limit and drop the rest of the stream.
+        const bool chains = IbChains(body, count);
         const bool followed =
-            depth < kMaxIbDepth &&
+            (chains ? hops++ < kMaxIbChain : depth < kMaxIbDepth) &&
             ResolveIndirectBuffer(body, count, chain, chain_dwords);
         TraceIndirectBuffer(i, depth, chain_dwords, followed);
+        if (chains && followed && op == IT_INDIRECT_BUFFER) {
+          p = chain;
+          words = chain_dwords;
+          i = 0;
+          chained = true;
+          continue;
+        }
         if (followed) {
           if (op == IT_INDIRECT_BUFFER_CNST)
             FlattenCcb(chain, chain_dwords, depth + 1);
           else
             WalkDcb(renderer, chain, chain_dwords, depth + 1, dump);
         }
-        if (IbChains(body, count))
-          return words;
+        if (chains)
+          return total;
         break;
       }
       case IT_INCREMENT_CE_COUNTER:
@@ -1025,7 +1049,7 @@ u32 WalkDcb(render::Renderer& renderer,
           op, ((base::TimeTicks::Now() - op_start).InMicroseconds() * 1000));
     i += 1 + count;
   }
-  return i;
+  return chained ? total : i;
 }
 
 struct RegUndo {
@@ -1041,6 +1065,7 @@ void PrefetchSet(Regs& regs, u32 off, u32 value) {
 }
 
 void PrefetchWalk(Regs& regs, const u32* p, u32 words, u32 depth) {
+  u32 hops = 0;
   u32 i = 0;
   while (i < words) {
     const u32 hdr = p[i];
@@ -1079,11 +1104,20 @@ void PrefetchWalk(Regs& regs, const u32* p, u32 words, u32 depth) {
       case IT_INDIRECT_BUFFER: {
         const u32* chain = nullptr;
         u32 chain_dwords = 0;
-        if (depth < kMaxIbDepth &&
-            ResolveIndirectBuffer(body, count, chain, chain_dwords))
+        const bool chains = IbChains(body, count);
+        const bool followed =
+            (chains ? hops++ < kMaxIbChain : depth < kMaxIbDepth) &&
+            ResolveIndirectBuffer(body, count, chain, chain_dwords);
+        if (chains) {
+          if (!followed)
+            return;
+          p = chain;
+          words = chain_dwords;
+          i = 0;
+          continue;
+        }
+        if (followed)
           PrefetchWalk(regs, chain, chain_dwords, depth + 1);
-        if (IbChains(body, count))
-          return;
         break;
       }
       case IT_DISPATCH_DIRECT:
@@ -1231,7 +1265,7 @@ void SubmitDcb(const void* dcb, u32 size_bytes) {
   const bool dump = ShouldDumpDcb(size_bytes);
   TraceDcbStat(words);
 
-  if (kPrefetchShaders && renderer.available()) {
+  if (renderer.available()) {
     PrefetchWalk(g_regs, p, words, 0);
     for (u32 k = g_prefetch_undo.size(); k-- > 0;)
       g_regs[g_prefetch_undo[k].off] = g_prefetch_undo[k].old;

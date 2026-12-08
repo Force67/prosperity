@@ -127,7 +127,10 @@ TEST(VkGuestDirect, AttachesLatePoolWithoutChangingShaderTable) {
   EXPECT_EQ(&direct_shader, &gpu::ps5::GetGraphicsShader(shader));
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  const auto program = gpu::gcn::Recompile(vs, ps, user_data, user_data);
+  const auto program = gpu::gcn::Recompile({.vs_code = vs,
+                                            .ps_code = ps,
+                                            .vs_user_data = user_data,
+                                            .ps_user_data = user_data});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(program.ok);
   ASSERT_TRUE(program.direct_reads);
@@ -176,7 +179,10 @@ TEST(VkGuestDirect, AttachesLatePoolWithoutChangingShaderTable) {
                                 0xbf810000};
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
   const auto indirect_program =
-      gpu::gcn::Recompile(vs, literal_ps, user_data, user_data);
+      gpu::gcn::Recompile({.vs_code = vs,
+                           .ps_code = literal_ps,
+                           .vs_user_data = user_data,
+                           .ps_user_data = user_data});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(indirect_program.ok);
   draw.recomp = &indirect_program;

@@ -238,8 +238,13 @@ bool RunKernel(const Code& body,
 
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(isa);
-  programs.push_back(gpu::gcn::RecompileCompute(code.data(), kWave, 1, 1, 8, 1,
-                                                lds_granules));
+  programs.push_back(gpu::gcn::RecompileCompute({.cs_code = code.data(),
+                                                 .num_thread_x = kWave,
+                                                 .num_thread_y = 1,
+                                                 .num_thread_z = 1,
+                                                 .user_sgpr = 8,
+                                                 .tgid_enable = 1,
+                                                 .lds_dwords = lds_granules}));
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   gpu::gcn::RecompiledCs& program = programs.back();
   if (!program.ok || program.resources.size() != 1)

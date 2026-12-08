@@ -5,6 +5,7 @@
 #include "gpu/render/image/texture_cache.h"
 #include "base/arch.h"
 #include "guest/session.h"
+#include "hash/fnv.h"
 #include "memory_debug/memory_debug.h"
 
 #include "gpu/gcn/gcn_detile.h"
@@ -17,7 +18,6 @@
 #include "gpu/render/device.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/image/guest_format.h"
-#include "gpu/render/hash.h"
 #include "gpu/render/debug/labels.h"
 #include "gpu/render/image/render_target.h"
 #include "gpu/render/renderer.h"
@@ -63,7 +63,6 @@ DELTA_OPTION(bool, kTexRaw, "DELTA_GPU_TEXRAW", false);
 DELTA_OPTION(u64, kTexWatch, "DELTA_GPU_TEXWATCH", 0);
 DELTA_OPTION(int, kTexCensus, "DELTA_GPU_TEXCENSUS", 0);
 DELTA_OPTION(int, kForceLod, "DELTA_GPU_FORCELOD", -1);
-DELTA_OPTION(bool, kTexMemo, "DELTA_GPU_TEXMEMO", true);
 }  // namespace
 
 namespace gpu::render {
@@ -89,17 +88,17 @@ struct TexImageKey {
 struct TexImageKeyHash {
   size_t operator()(const TexImageKey& k) const {
     u64 h = 1469598103934665603ull;
-    h = HashWord(h, k.base);
-    h = HashWord(h, k.w);
-    h = HashWord(h, k.h);
-    h = HashWord(h, k.tiling);
-    h = HashWord(h, k.pitch);
-    h = HashWord(h, k.layers);
-    h = HashWord(h, k.depth);
-    h = HashWord(h, k.mip_levels);
-    h = HashWord(h, k.pow2_pad);
-    h = HashWord(h, k.is_3d);
-    h = HashWord(h, static_cast<u64>(k.format));
+    h = hash::Fnv1a64Mix(h, k.base);
+    h = hash::Fnv1a64Mix(h, k.w);
+    h = hash::Fnv1a64Mix(h, k.h);
+    h = hash::Fnv1a64Mix(h, k.tiling);
+    h = hash::Fnv1a64Mix(h, k.pitch);
+    h = hash::Fnv1a64Mix(h, k.layers);
+    h = hash::Fnv1a64Mix(h, k.depth);
+    h = hash::Fnv1a64Mix(h, k.mip_levels);
+    h = hash::Fnv1a64Mix(h, k.pow2_pad);
+    h = hash::Fnv1a64Mix(h, k.is_3d);
+    h = hash::Fnv1a64Mix(h, static_cast<u64>(k.format));
     return static_cast<size_t>(h);
   }
 };
@@ -121,13 +120,13 @@ struct SamplerKey {
 
 struct SamplerKeyHash {
   size_t operator()(const SamplerKey& k) const {
-    u64 h = HashWord(1469598103934665603ull, k.valid);
+    u64 h = hash::Fnv1a64Mix(1469598103934665603ull, k.valid);
     for (u32 word : k.raw)
-      h = HashWord(h, word);
-    h = HashWord(h, k.image_min_lod);
-    h = HashWord(h, k.force_lod_zero);
-    h = HashWord(h, k.depth_compare);
-    h = HashWord(h, k.integer);
+      h = hash::Fnv1a64Mix(h, word);
+    h = hash::Fnv1a64Mix(h, k.image_min_lod);
+    h = hash::Fnv1a64Mix(h, k.force_lod_zero);
+    h = hash::Fnv1a64Mix(h, k.depth_compare);
+    h = hash::Fnv1a64Mix(h, k.integer);
     return static_cast<size_t>(h);
   }
 };
@@ -150,13 +149,13 @@ struct TexKey {
 struct TexKeyHash {
   size_t operator()(const TexKey& k) const {
     u64 h = TexImageKeyHash{}(k.image);
-    h = HashWord(h, k.base_array);
-    h = HashWord(h, k.view_layers);
-    h = HashWord(h, k.base_mip);
-    h = HashWord(h, k.view_mips);
-    h = HashWord(h, k.swizzle);
-    h = HashWord(h, SamplerKeyHash{}(k.sampler));
-    return static_cast<size_t>(HashWord(h, k.arrayed));
+    h = hash::Fnv1a64Mix(h, k.base_array);
+    h = hash::Fnv1a64Mix(h, k.view_layers);
+    h = hash::Fnv1a64Mix(h, k.base_mip);
+    h = hash::Fnv1a64Mix(h, k.view_mips);
+    h = hash::Fnv1a64Mix(h, k.swizzle);
+    h = hash::Fnv1a64Mix(h, SamplerKeyHash{}(k.sampler));
+    return static_cast<size_t>(hash::Fnv1a64Mix(h, k.arrayed));
   }
 };
 
@@ -177,12 +176,12 @@ struct TexViewKey {
 struct TexViewKeyHash {
   size_t operator()(const TexViewKey& k) const {
     u64 h = TexImageKeyHash{}(k.image);
-    h = HashWord(h, k.base_array);
-    h = HashWord(h, k.view_layers);
-    h = HashWord(h, k.base_mip);
-    h = HashWord(h, k.view_mips);
-    h = HashWord(h, k.swizzle);
-    return static_cast<size_t>(HashWord(h, k.arrayed));
+    h = hash::Fnv1a64Mix(h, k.base_array);
+    h = hash::Fnv1a64Mix(h, k.view_layers);
+    h = hash::Fnv1a64Mix(h, k.base_mip);
+    h = hash::Fnv1a64Mix(h, k.view_mips);
+    h = hash::Fnv1a64Mix(h, k.swizzle);
+    return static_cast<size_t>(hash::Fnv1a64Mix(h, k.arrayed));
   }
 };
 
@@ -249,11 +248,11 @@ struct MultiTexKey {
 
 struct MultiTexKeyHash {
   size_t operator()(const MultiTexKey& k) const {
-    u64 h = HashWord(1469598103934665603ull, k.num_texs);
+    u64 h = hash::Fnv1a64Mix(1469598103934665603ull, k.num_texs);
     for (u32 i = 0; i < k.num_texs; i++) {
-      h = HashWord(h, reinterpret_cast<u64>(k.view[i]));
-      h = HashWord(h, reinterpret_cast<u64>(k.sampler[i]));
-      h = HashWord(h, static_cast<u64>(k.state[i]));
+      h = hash::Fnv1a64Mix(h, reinterpret_cast<u64>(k.view[i]));
+      h = hash::Fnv1a64Mix(h, reinterpret_cast<u64>(k.sampler[i]));
+      h = hash::Fnv1a64Mix(h, static_cast<u64>(k.state[i]));
     }
     return static_cast<size_t>(h);
   }
@@ -277,6 +276,7 @@ struct TextureCacheState {
   u64 epoch = 1;
   TexMemo memo[kTexMemoSlots];
   int memo_frame = -1;
+  int evict_empty_frame = -1;
   base::HashMap<MultiTexKey, MultiTexSet, MultiTexKeyHash> multi_sets;
   base::Vector<MultiTexSet> retired_multi_sets;
 };
@@ -786,12 +786,18 @@ void RetireTextureImages(const TexImageKeySet& keys) {
 constexpr size_t kMaxTextureImages = 3000;
 
 bool EvictTextures(u64 bytes, u64 budget) {
+  // Images created later in a frame are used in that frame, so a scan that
+  // found nothing stays empty until the frame ends.
+  if (g_texture_cache.evict_empty_frame == g_frame.num)
+    return false;
   base::Vector<base::Pair<int, TexImageKey>> old;
   for (const auto& [key, entry] : g_texture_cache.images)
     if (entry.last_used_frame != g_frame.num)
       old.push_back({entry.last_used_frame, key});
-  if (old.empty())
+  if (old.empty()) {
+    g_texture_cache.evict_empty_frame = g_frame.num;
     return false;
+  }
   base::Sort(old.begin(), old.end(),
              [](const auto& a, const auto& b) { return a.first < b.first; });
   const u64 want_bytes = budget - base::Min(budget, budget / 16 + bytes);
@@ -1167,8 +1173,14 @@ static rhi::TextureView* ResolveTextureView(u64 base,
                        64)
         << 20;
     if (g_texture_cache.images.size() >= kMaxTextureImages &&
-        !EvictTextures(0, kTextureBudget))
+        !EvictTextures(0, kTextureBudget)) {
+      static int warned = 0;
+      if (!warned++)
+        BASE_LOGW("texcache",
+                  "this frame samples more than {} images; dropping the rest",
+                  kMaxTextureImages);
       return nullptr;
+    }
     TexImageEntry image_entry;
     image_entry.footprint = footprint;
     image_entry.layout = layout;
@@ -1356,7 +1368,7 @@ rhi::TextureView* TexViewFor(const DrawInfo::DrawTex& t) {
   }
   const TexMemoKey memo_key = MemoKeyOf(t);
   TexMemo& memo = g_texture_cache.memo[TexMemoSlot(memo_key)];
-  if (kTexMemo && memo.epoch == g_texture_cache.epoch && memo.key == memo_key)
+  if (memo.epoch == g_texture_cache.epoch && memo.key == memo_key)
     return memo.view;
   rhi::TextureView* view = ResolveTexViewUncached(t);
   if (view)

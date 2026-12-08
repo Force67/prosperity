@@ -11,6 +11,7 @@
 #include "base/strings/format.h"
 #include "base/strings/xstring.h"
 #include "gpu/gcn/gcn_translate.h"
+#include "gpu/gcn/utility_shaders.h"
 #include "gpu/gcn/spirv/spv_emit.h"
 #include "gpu/render/backend.h"
 #include "gpu/rhi/device.h"

@@ -50,7 +50,6 @@ struct FrameState {
   u32 max_idx = 0;
   bool recording = false;
   bool had_room = false;
-  bool room_bake = false;
 
   u64 chunk_seq = 1;
   u32 draws_at_chunk = 0;
@@ -64,6 +63,9 @@ extern FrameState& g_frame;
 bool CreateFrameSlots();
 
 rhi::Device& Device();
+// False between ResetSession and the next session's device: session-reset
+// callbacks run then, and the objects they hold were released with the device.
+bool HasDevice();
 
 rhi::CommandList* BeginImmediate();
 bool EndImmediate(rhi::CommandList* list, const char* why = "imm.other");

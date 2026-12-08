@@ -116,10 +116,22 @@ TEST(VkDraw, ConstantBufferBudgetAppliesAfterDeviceInitialization) {
   alignas(65536) static base::Array<u8, 65536> target{};
   const u64 base = reinterpret_cast<u64>(constants);
   u32 user_data[32] = {u32(base), u32(base >> 32)};
-  static const auto plain =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data, 0, false, 8, 8);
-  static const auto cbuf =
-      gpu::rdna::Recompile(vs, cb_ps, user_data, user_data, 0, false, 8, 8);
+  static const auto plain = gpu::rdna::Recompile({.vs_code = vs,
+                                                  .ps_code = ps,
+                                                  .vs_user_data = user_data,
+                                                  .ps_user_data = user_data,
+                                                  .ps_input_ena = 0,
+                                                  .gl_clip_space = false,
+                                                  .vs_user_sgprs = 8,
+                                                  .ps_user_sgprs = 8});
+  static const auto cbuf = gpu::rdna::Recompile({.vs_code = vs,
+                                                 .ps_code = cb_ps,
+                                                 .vs_user_data = user_data,
+                                                 .ps_user_data = user_data,
+                                                 .ps_input_ena = 0,
+                                                 .gl_clip_space = false,
+                                                 .vs_user_sgprs = 8,
+                                                 .ps_user_sgprs = 8});
   ASSERT_TRUE(plain.ok);
   ASSERT_FALSE(plain.indirect_cbufs);
   ASSERT_TRUE(plain.vs_cbufs.empty());
@@ -236,7 +248,13 @@ TEST(GcnCompute, LockstepBranchSeesEitherHalfOfWave) {
     const auto previous_isa = gpu::gcn::DefaultIsaMode();
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
     auto& compiled = compiled_shaders[trial];
-    compiled = gpu::gcn::RecompileCompute(code, 64, 1, 1, 4, 0, 1);
+    compiled = gpu::gcn::RecompileCompute({.cs_code = code,
+                                           .num_thread_x = 64,
+                                           .num_thread_y = 1,
+                                           .num_thread_z = 1,
+                                           .user_sgpr = 4,
+                                           .tgid_enable = 0,
+                                           .lds_dwords = 1});
     gpu::gcn::SetDefaultIsaMode(previous_isa);
     ASSERT_TRUE(compiled.ok);
     ASSERT_EQ(compiled.resources.size(), 1u);
@@ -281,8 +299,13 @@ TEST(GcnCompute, MultiplyAddPreservesSeparateRounding) {
     std::memcpy(code[trial], shader, sizeof(shader));
     const auto previous_isa = gpu::gcn::DefaultIsaMode();
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-    programs[trial] =
-        gpu::gcn::RecompileCompute(code[trial], 64, 1, 1, 6, 0, 0);
+    programs[trial] = gpu::gcn::RecompileCompute({.cs_code = code[trial],
+                                                  .num_thread_x = 64,
+                                                  .num_thread_y = 1,
+                                                  .num_thread_z = 1,
+                                                  .user_sgpr = 6,
+                                                  .tgid_enable = 0,
+                                                  .lds_dwords = 0});
     gpu::gcn::SetDefaultIsaMode(previous_isa);
     ASSERT_TRUE(programs[trial].ok);
     ASSERT_EQ(programs[trial].resources.size(), 1u);
@@ -351,10 +374,22 @@ TEST(VkDraw, ConstantBindingsFollowTheShaderPlan) {
   const u64 green_base = reinterpret_cast<u64>(green);
   const u32 user_data[32] = {u32(red_base), u32(red_base >> 32),
                              u32(green_base), u32(green_base >> 32)};
-  static const auto one =
-      gpu::rdna::Recompile(vs, ps_one, user_data, user_data, 0, false, 8, 8);
-  static const auto two =
-      gpu::rdna::Recompile(vs, ps_two, user_data, user_data, 0, false, 8, 8);
+  static const auto one = gpu::rdna::Recompile({.vs_code = vs,
+                                                .ps_code = ps_one,
+                                                .vs_user_data = user_data,
+                                                .ps_user_data = user_data,
+                                                .ps_input_ena = 0,
+                                                .gl_clip_space = false,
+                                                .vs_user_sgprs = 8,
+                                                .ps_user_sgprs = 8});
+  static const auto two = gpu::rdna::Recompile({.vs_code = vs,
+                                                .ps_code = ps_two,
+                                                .vs_user_data = user_data,
+                                                .ps_user_data = user_data,
+                                                .ps_input_ena = 0,
+                                                .gl_clip_space = false,
+                                                .vs_user_sgprs = 8,
+                                                .ps_user_sgprs = 8});
   ASSERT_TRUE(one.ok);
   ASSERT_TRUE(two.ok);
   ASSERT_FALSE(one.indirect_cbufs);
@@ -481,8 +516,14 @@ TEST(VkDraw, ResidentGeometryDefersUploadRingsUntilCpuStaging) {
   const u32 ps[4096] = {0x7e0002f2, 0x7e020280, 0x7e040280, 0x7e0602f2,
                         0xf800080f, 0x03020100, 0xbf810000};
   const u32 user_data[32]{};
-  static auto program =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data, 0, false, 8, 8);
+  static auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                              .ps_code = ps,
+                                              .vs_user_data = user_data,
+                                              .ps_user_data = user_data,
+                                              .ps_input_ena = 0,
+                                              .gl_clip_space = false,
+                                              .vs_user_sgprs = 8,
+                                              .ps_user_sgprs = 8});
   ASSERT_TRUE(program.ok);
   using gpu::gcn::spirv::Id;
   gpu::gcn::spirv::Module m;
@@ -523,7 +564,13 @@ TEST(VkDraw, ResidentGeometryDefersUploadRingsUntilCpuStaging) {
   cpu_vertices[200001] = -.25f;
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  static const auto compute = gpu::gcn::RecompileCompute(cs, 64, 1, 1, 5, 0, 0);
+  static const auto compute = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                                          .num_thread_x = 64,
+                                                          .num_thread_y = 1,
+                                                          .num_thread_z = 1,
+                                                          .user_sgpr = 5,
+                                                          .tgid_enable = 0,
+                                                          .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compute.ok);
   gpu::render::BeginFrame(renderer);
@@ -683,14 +730,26 @@ TEST(VkDraw, ResidentConstantsDeferUploadRingUntilCpuStaging) {
   const u64 cpu_base = reinterpret_cast<u64>(cpu);
   u32 user_data[32] = {u32(base + 256), u32((base + 256) >> 32), u32(cpu_base),
                        u32(cpu_base >> 32)};
-  static const auto program =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data, 0, false, 8, 8);
+  static const auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                                    .ps_code = ps,
+                                                    .vs_user_data = user_data,
+                                                    .ps_user_data = user_data,
+                                                    .ps_input_ena = 0,
+                                                    .gl_clip_space = false,
+                                                    .vs_user_sgprs = 8,
+                                                    .ps_user_sgprs = 8});
   ASSERT_TRUE(program.ok);
   ASSERT_FALSE(program.indirect_cbufs);
   ASSERT_EQ(program.ps_cbufs.size(), 2u);
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  static const auto compute = gpu::gcn::RecompileCompute(cs, 64, 1, 1, 5, 0, 0);
+  static const auto compute = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                                          .num_thread_x = 64,
+                                                          .num_thread_y = 1,
+                                                          .num_thread_z = 1,
+                                                          .user_sgpr = 5,
+                                                          .tgid_enable = 0,
+                                                          .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compute.ok);
   gpu::render::BeginFrame(renderer);
@@ -815,14 +874,26 @@ TEST(VkDraw, ResidentRawBuffersDeferUploadRingUntilCpuStaging) {
   const u64 base = reinterpret_cast<u64>(source);
   u32 user_data[32] = {u32(base + 256), u32((base + 256) >> 32), bytes,
                        0x14fac};
-  static const auto program =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data, 0, false, 8, 8);
+  static const auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                                    .ps_code = ps,
+                                                    .vs_user_data = user_data,
+                                                    .ps_user_data = user_data,
+                                                    .ps_input_ena = 0,
+                                                    .gl_clip_space = false,
+                                                    .vs_user_sgprs = 8,
+                                                    .ps_user_sgprs = 8});
   ASSERT_TRUE(program.ok);
   ASSERT_FALSE(program.indirect_cbufs);
   ASSERT_EQ(program.ps_bufs.size(), 1u);
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  static const auto compute = gpu::gcn::RecompileCompute(cs, 64, 1, 1, 5, 0, 0);
+  static const auto compute = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                                          .num_thread_x = 64,
+                                                          .num_thread_y = 1,
+                                                          .num_thread_z = 1,
+                                                          .user_sgpr = 5,
+                                                          .tgid_enable = 0,
+                                                          .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compute.ok);
   gpu::render::BeginFrame(renderer);
@@ -934,10 +1005,22 @@ TEST(VkDraw, RawBindingsFollowTheShaderPlan) {
                              u32(green_base >> 32) | (4u << 16),
                              1,
                              (4u << 15) | (7u << 12)};
-  static const auto one =
-      gpu::rdna::Recompile(vs, ps_one, user_data, user_data, 0, false, 8, 8);
-  static const auto two =
-      gpu::rdna::Recompile(vs, ps_two, user_data, user_data, 0, false, 8, 8);
+  static const auto one = gpu::rdna::Recompile({.vs_code = vs,
+                                                .ps_code = ps_one,
+                                                .vs_user_data = user_data,
+                                                .ps_user_data = user_data,
+                                                .ps_input_ena = 0,
+                                                .gl_clip_space = false,
+                                                .vs_user_sgprs = 8,
+                                                .ps_user_sgprs = 8});
+  static const auto two = gpu::rdna::Recompile({.vs_code = vs,
+                                                .ps_code = ps_two,
+                                                .vs_user_data = user_data,
+                                                .ps_user_data = user_data,
+                                                .ps_input_ena = 0,
+                                                .gl_clip_space = false,
+                                                .vs_user_sgprs = 8,
+                                                .ps_user_sgprs = 8});
   ASSERT_TRUE(one.ok);
   ASSERT_TRUE(two.ok);
   ASSERT_EQ(one.ps_bufs.size(), 1u);
@@ -1034,7 +1117,10 @@ TEST(VkDraw, LdsBindingsDoNotRequireRawBufferDescriptors) {
   const u32 ps[4096] = {0x7e0002f2, 0x7e020280, 0x7e040280, 0x7e0602f2,
                         0xf800080f, 0x03020100, 0xbf810000};
   const u32 user_data[32]{};
-  static auto program = gpu::rdna::Recompile(vs, ps, user_data, user_data);
+  static auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                              .ps_code = ps,
+                                              .vs_user_data = user_data,
+                                              .ps_user_data = user_data});
   ASSERT_TRUE(program.ok);
   ASSERT_TRUE(program.vs_bufs.empty());
   ASSERT_TRUE(program.ps_bufs.empty());
@@ -1572,7 +1658,13 @@ TEST(GcnCompute, CpuReadSeesLatestOfTwoWrites) {
   static gpu::gcn::RecompiledCs compiled;
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  compiled = gpu::gcn::RecompileCompute(code, 64, 1, 1, 5, 0, 0);
+  compiled = gpu::gcn::RecompileCompute({.cs_code = code,
+                                         .num_thread_x = 64,
+                                         .num_thread_y = 1,
+                                         .num_thread_z = 1,
+                                         .user_sgpr = 5,
+                                         .tgid_enable = 0,
+                                         .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compiled.ok);
   ASSERT_EQ(compiled.resources.size(), 1u);
@@ -1624,8 +1716,20 @@ TEST(GcnCompute, MergingChildInvalidatesParentReadback) {
   static gpu::gcn::RecompiledCs writer, reader;
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  writer = gpu::gcn::RecompileCompute(write_code, 64, 1, 1, 5, 0, 0);
-  reader = gpu::gcn::RecompileCompute(read_code, 64, 1, 1, 4, 0, 0);
+  writer = gpu::gcn::RecompileCompute({.cs_code = write_code,
+                                       .num_thread_x = 64,
+                                       .num_thread_y = 1,
+                                       .num_thread_z = 1,
+                                       .user_sgpr = 5,
+                                       .tgid_enable = 0,
+                                       .lds_dwords = 0});
+  reader = gpu::gcn::RecompileCompute({.cs_code = read_code,
+                                       .num_thread_x = 64,
+                                       .num_thread_y = 1,
+                                       .num_thread_z = 1,
+                                       .user_sgpr = 4,
+                                       .tgid_enable = 0,
+                                       .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(writer.ok);
   ASSERT_TRUE(reader.ok);
@@ -1682,7 +1786,13 @@ TEST(GcnCompute, DirtyExtentTracksStoresRatherThanStagingPadding) {
     auto& compiled = shaders[trial];
     const auto previous_isa = gpu::gcn::DefaultIsaMode();
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-    compiled = gpu::gcn::RecompileCompute(code[trial], 64, 1, 1, 5, 0, 0);
+    compiled = gpu::gcn::RecompileCompute({.cs_code = code[trial],
+                                           .num_thread_x = 64,
+                                           .num_thread_y = 1,
+                                           .num_thread_z = 1,
+                                           .user_sgpr = 5,
+                                           .tgid_enable = 0,
+                                           .lds_dwords = 0});
     gpu::gcn::SetDefaultIsaMode(previous_isa);
     ASSERT_TRUE(compiled.ok);
     ASSERT_EQ(compiled.resources.size(), 1u);
@@ -1780,7 +1890,10 @@ TEST(VkDraw, MeshWorkgroupsExpandInputPointsIntoTriangles) {
   const u32 ps[4096] = {0x7e0002f2, 0x7e020280, 0xf800080f, 0x00010100,
                         0xbf810000};
   const u32 user_data[32]{};
-  static auto program = gpu::rdna::Recompile(vs, ps, user_data, user_data);
+  static auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                              .ps_code = ps,
+                                              .vs_user_data = user_data,
+                                              .ps_user_data = user_data});
   ASSERT_TRUE(program.ok);
   using gpu::gcn::spirv::Id;
   gpu::gcn::spirv::Module m;
@@ -1873,8 +1986,17 @@ TEST(VkDraw, SplitNggStagesTransferLdsAndExportConnectivity) {
                         0xbf810000};
   const u32 user_data[32]{};
   const gpu::rdna::NggConfig cfg{gs, 64, 3, 3, 1, 128};
-  static const auto kProgram = gpu::rdna::Recompile(
-      es, ps, user_data, user_data, 0, false, 0, 0, nullptr, 0, &cfg);
+  static const auto kProgram = gpu::rdna::Recompile({.vs_code = es,
+                                                     .ps_code = ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 0,
+                                                     .ps_user_sgprs = 0,
+                                                     .ps_in_cntl = nullptr,
+                                                     .ps_num_interp = 0,
+                                                     .ngg = &cfg});
   ASSERT_TRUE(kProgram.ok);
   ASSERT_FALSE(kProgram.mesh_spirv.empty());
   ASSERT_TRUE(kProgram.vs_spirv.empty());
@@ -1915,8 +2037,17 @@ TEST(VkDraw, UnifiedNggProgramExportsTriangleConnectivity) {
                         0xbf810000};
   const u32 user_data[32]{};
   const gpu::rdna::NggConfig cfg{gs, 64, 3, 3, 1, 128, 0, false};
-  static const auto kProgram = gpu::rdna::Recompile(
-      gs, ps, user_data, user_data, 0, false, 0, 0, nullptr, 0, &cfg);
+  static const auto kProgram = gpu::rdna::Recompile({.vs_code = gs,
+                                                     .ps_code = ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 0,
+                                                     .ps_user_sgprs = 0,
+                                                     .ps_in_cntl = nullptr,
+                                                     .ps_num_interp = 0,
+                                                     .ngg = &cfg});
   ASSERT_TRUE(kProgram.ok);
   EXPECT_TRUE(gpu::rdna::HasNggPrimitiveExports(gs));
   EXPECT_FALSE(gpu::rdna::HasNggTransfer(gs));
@@ -1982,8 +2113,17 @@ TEST(VkDraw, MeshProbeRecordsNggCountsAndPrimitives) {
                         0xbf810000};
   const u32 user_data[32]{};
   const gpu::rdna::NggConfig cfg{gs, 64, 3, 3, 1, 128, 0, false};
-  static const auto kProgram = gpu::rdna::Recompile(
-      gs, ps, user_data, user_data, 0, false, 0, 0, nullptr, 0, &cfg);
+  static const auto kProgram = gpu::rdna::Recompile({.vs_code = gs,
+                                                     .ps_code = ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 0,
+                                                     .ps_user_sgprs = 0,
+                                                     .ps_in_cntl = nullptr,
+                                                     .ps_num_interp = 0,
+                                                     .ngg = &cfg});
   gpu::gcn::g_mesh_probe = 0;
   ASSERT_TRUE(shader->SetFromString("0"));
   ASSERT_TRUE(kProgram.ok);
@@ -2109,8 +2249,20 @@ TEST(VkDraw, NggPointBatchesPreserveEveryExpandedQuad) {
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
   static const gpu::gcn::RecompiledCs compiled[] = {
-      gpu::gcn::RecompileCompute(producer[0], 1, 1, 1, 5, 0, 0),
-      gpu::gcn::RecompileCompute(producer[1], 1, 1, 1, 5, 0, 0)};
+      gpu::gcn::RecompileCompute({.cs_code = producer[0],
+                                  .num_thread_x = 1,
+                                  .num_thread_y = 1,
+                                  .num_thread_z = 1,
+                                  .user_sgpr = 5,
+                                  .tgid_enable = 0,
+                                  .lds_dwords = 0}),
+      gpu::gcn::RecompileCompute({.cs_code = producer[1],
+                                  .num_thread_x = 1,
+                                  .num_thread_y = 1,
+                                  .num_thread_z = 1,
+                                  .user_sgpr = 5,
+                                  .tgid_enable = 0,
+                                  .lds_dwords = 0})};
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compiled[0].ok);
   ASSERT_TRUE(compiled[1].ok);
@@ -2120,8 +2272,17 @@ TEST(VkDraw, NggPointBatchesPreserveEveryExpandedQuad) {
     const gpu::rdna::NggConfig cfg{
         code.data(),    64,  batches[i], batches[i] * 4,
         batches[i] * 2, 128, 0,          false};
-    programs[i] = gpu::rdna::Recompile(code.data(), ps, user_data, user_data, 0,
-                                       false, 0, 0, nullptr, 0, &cfg);
+    programs[i] = gpu::rdna::Recompile({.vs_code = code.data(),
+                                        .ps_code = ps,
+                                        .vs_user_data = user_data,
+                                        .ps_user_data = user_data,
+                                        .ps_input_ena = 0,
+                                        .gl_clip_space = false,
+                                        .vs_user_sgprs = 0,
+                                        .ps_user_sgprs = 0,
+                                        .ps_in_cntl = nullptr,
+                                        .ps_num_interp = 0,
+                                        .ngg = &cfg});
     ASSERT_TRUE(programs[i].ok);
     for (u32 mode = 0; mode < 10; ++mode) {
       SCOPED_TRACE(mode);
@@ -2244,8 +2405,17 @@ TEST(VkDraw, MeshConstantWindowsExceedTheDynamicDescriptorLimit) {
                         0xbf810000};
   const u32 user_data[32]{};
   const gpu::rdna::NggConfig cfg{gs.data(), 64, 3, 3, 1, 128};
-  static const auto kProgram = gpu::rdna::Recompile(
-      es, ps, user_data, user_data, 0, false, 4, 0, nullptr, 0, &cfg);
+  static const auto kProgram = gpu::rdna::Recompile({.vs_code = es,
+                                                     .ps_code = ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 4,
+                                                     .ps_user_sgprs = 0,
+                                                     .ps_in_cntl = nullptr,
+                                                     .ps_num_interp = 0,
+                                                     .ngg = &cfg});
   ASSERT_TRUE(kProgram.ok);
   ASSERT_EQ(kProgram.vs_cbufs.size(), 17u);
   ASSERT_TRUE(kProgram.indirect_cbufs);
@@ -2302,8 +2472,17 @@ TEST(VkDraw, SplitNggUserWindowsAndHighPixelRegistersRemainDistinct) {
   u32 user_data[32]{};
   user_data[0] = 0x3e800000;
   const gpu::rdna::NggConfig cfg{gs, 64, 3, 3, 1, 128};
-  static const auto kProgram = gpu::rdna::Recompile(
-      es, ps, user_data, user_data, 0, false, 4, 30, nullptr, 0, &cfg);
+  static const auto kProgram = gpu::rdna::Recompile({.vs_code = es,
+                                                     .ps_code = ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 4,
+                                                     .ps_user_sgprs = 30,
+                                                     .ps_in_cntl = nullptr,
+                                                     .ps_num_interp = 0,
+                                                     .ngg = &cfg});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<base::Array<u8, 65536>, 2> targets{};
   for (u32 frame = 0; frame < 2; ++frame) {
@@ -2360,8 +2539,14 @@ TEST(VkDraw, VertexAndPixelUserDataPastSixteenDoNotOverlap) {
   const u32 ps[4096] = {0x7e00021d, 0x7e020280, 0xf800080f, 0x00010100,
                         0xbf810000};
   const u32 user_data[32]{};
-  static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data, 0, false, 24, 30);
+  static const auto kProgram = gpu::rdna::Recompile({.vs_code = vs,
+                                                     .ps_code = ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 24,
+                                                     .ps_user_sgprs = 30});
   ASSERT_TRUE(kProgram.ok);
   ASSERT_TRUE(kProgram.indirect_cbufs);
   ASSERT_TRUE(kProgram.vs_cbufs.empty());
@@ -2410,8 +2595,14 @@ TEST(VkDraw, PixelShaderUsesDppOperand) {
   const u32 ps[4096] = {0x7e0002f2, 0x7e0002fa, 0xff00e400, 0x7e020280,
                         0xf800080f, 0x00010100, 0xbf810000};
   const u32 user_data[32]{};
-  static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data, 0, false, 0, 0);
+  static const auto kProgram = gpu::rdna::Recompile({.vs_code = vs,
+                                                     .ps_code = ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 0,
+                                                     .ps_user_sgprs = 0});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<u8, 65536> target{};
   gpu::render::DrawInfo draw;
@@ -2475,8 +2666,14 @@ TEST(VkDraw, SdwaAluWritesSelectedBytesAndPreservesOtherBits) {
                         0xf800080f, 0x00010100, 0xbf810000};
     base::CopyN(tail, base::ArraySize(tail), ps + pc);
     const u32 user_data[32] = {0xabcdef12, c.input, c.expected};
-    programs[i] =
-        gpu::rdna::Recompile(vs, ps, user_data, user_data, 0, false, 0, 3);
+    programs[i] = gpu::rdna::Recompile({.vs_code = vs,
+                                        .ps_code = ps,
+                                        .vs_user_data = user_data,
+                                        .ps_user_data = user_data,
+                                        .ps_input_ena = 0,
+                                        .gl_clip_space = false,
+                                        .vs_user_sgprs = 0,
+                                        .ps_user_sgprs = 3});
     ASSERT_TRUE(programs[i].ok);
     gpu::render::DrawInfo draw;
     draw.recomp = &programs[i];
@@ -2521,8 +2718,17 @@ TEST(VkDraw, NggWavesKeepIndependentBranchesAndFullBallots) {
                         0xbf810000};
   const u32 user_data[32]{};
   const gpu::rdna::NggConfig cfg{gs, 128, 99, 128, 2, 128};
-  static const auto kProgram = gpu::rdna::Recompile(
-      es, ps, user_data, user_data, 0, false, 0, 0, nullptr, 0, &cfg);
+  static const auto kProgram = gpu::rdna::Recompile({.vs_code = es,
+                                                     .ps_code = ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 0,
+                                                     .ps_user_sgprs = 0,
+                                                     .ps_in_cntl = nullptr,
+                                                     .ps_num_interp = 0,
+                                                     .ngg = &cfg});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<u8, 65536> target{};
   gpu::render::DrawInfo draw;
@@ -2563,7 +2769,10 @@ TEST(VkDraw, FetchedVerticesKeepNggVertexAndInstanceIds) {
   const u64 table = reinterpret_cast<u64>(descriptor);
   const u32 user_data[32] = {u32(table), u32(table >> 32)};
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   ASSERT_EQ(kProgram.attrs.size(), 1u);
   alignas(65536) static base::Array<u8, 65536> target{};
@@ -2697,7 +2906,10 @@ TEST(VkDraw, IndirectGeometryKeepsDescriptorBoundsAndGpuIndices) {
   const u32 ps[4096] = {0x7e0002f2, 0x7e020280, 0xf800080f, 0x00010100,
                         0xbf810000};
   const u32 user_data[32]{};
-  static auto program = gpu::rdna::Recompile(vs, ps, user_data, user_data);
+  static auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                              .ps_code = ps,
+                                              .vs_user_data = user_data,
+                                              .ps_user_data = user_data});
   ASSERT_TRUE(program.ok);
   using gpu::gcn::spirv::Id;
   gpu::gcn::spirv::Module m;
@@ -2747,8 +2959,20 @@ TEST(VkDraw, IndirectGeometryKeepsDescriptorBoundsAndGpuIndices) {
   static gpu::gcn::RecompiledCs compiled, packed_compiled;
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  compiled = gpu::gcn::RecompileCompute(cs, 64, 1, 1, 4, 0, 0);
-  packed_compiled = gpu::gcn::RecompileCompute(packed_cs, 64, 1, 1, 4, 0, 0);
+  compiled = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                         .num_thread_x = 64,
+                                         .num_thread_y = 1,
+                                         .num_thread_z = 1,
+                                         .user_sgpr = 4,
+                                         .tgid_enable = 0,
+                                         .lds_dwords = 0});
+  packed_compiled = gpu::gcn::RecompileCompute({.cs_code = packed_cs,
+                                                .num_thread_x = 64,
+                                                .num_thread_y = 1,
+                                                .num_thread_z = 1,
+                                                .user_sgpr = 4,
+                                                .tgid_enable = 0,
+                                                .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compiled.ok);
   ASSERT_EQ(compiled.resources.size(), 1u);
@@ -2895,7 +3119,13 @@ TEST(VkDraw, IndexConversionReadsResidentSubrangesAndStagesMisalignedInputs) {
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
   static gpu::gcn::RecompiledCs compiled;
-  compiled = gpu::gcn::RecompileCompute(cs, 128, 1, 1, 4, 0, 0);
+  compiled = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                         .num_thread_x = 128,
+                                         .num_thread_y = 1,
+                                         .num_thread_z = 1,
+                                         .user_sgpr = 4,
+                                         .tgid_enable = 0,
+                                         .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compiled.ok);
   ASSERT_EQ(compiled.resources.size(), 1u);
@@ -2981,7 +3211,10 @@ TEST(VkDraw, IndexedRawVerticesUseLoadedDescriptorStride) {
   const u32 user_data[32] = {u32(table), u32(table >> 32)};
   gpu::rdna::NextProgramGeneration();
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<u8, 65536> target{};
   gpu::render::DrawInfo draw;
@@ -3098,7 +3331,10 @@ TEST(VkDraw, IndexedTypedLoadUsesLiveStrideAndInstructionFormat) {
   u32 user_data[32] = {u32(vb), u32(vb >> 32) | (32u << 16), 2, 0x21014fac};
   gpu::rdna::NextProgramGeneration();
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   ASSERT_TRUE(kProgram.attrs.empty());
   ASSERT_EQ(kProgram.vs_bufs.size(), 1u);
@@ -3162,7 +3398,10 @@ TEST(VkDraw, BulkDescriptorLoadPreservesInteriorBufferStride) {
   const u32 user_data[32] = {u32(table), u32(table >> 32)};
   gpu::rdna::NextProgramGeneration();
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<u8, 65536> target{};
   gpu::render::DrawInfo draw;
@@ -3292,14 +3531,26 @@ TEST(VkDraw, ConstantBuffersReadResidentComputeOutputInPlace) {
   const u64 green_base = reinterpret_cast<u64>(green);
   u32 user_data[32] = {u32(base + 256), u32((base + 256) >> 32),
                        u32(green_base), u32(green_base >> 32)};
-  static const auto program =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data, 0, false, 8, 8);
+  static const auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                                    .ps_code = ps,
+                                                    .vs_user_data = user_data,
+                                                    .ps_user_data = user_data,
+                                                    .ps_input_ena = 0,
+                                                    .gl_clip_space = false,
+                                                    .vs_user_sgprs = 8,
+                                                    .ps_user_sgprs = 8});
   ASSERT_TRUE(program.ok);
   ASSERT_EQ(program.ps_cbufs.size(), 2u);
   ASSERT_FALSE(program.indirect_cbufs);
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  static auto compute = gpu::gcn::RecompileCompute(cs, 64, 1, 1, 5, 0, 0);
+  static auto compute = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                                    .num_thread_x = 64,
+                                                    .num_thread_y = 1,
+                                                    .num_thread_z = 1,
+                                                    .user_sgpr = 5,
+                                                    .tgid_enable = 0,
+                                                    .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compute.ok);
   ASSERT_EQ(compute.resources.size(), 1u);
@@ -3451,13 +3702,21 @@ TEST(VkDraw, RawBuffersReadResidentComputeOutputInPlace) {
   const u64 base = reinterpret_cast<u64>(source);
   u32 user_data[32] = {u32(base + 256), u32((base + 256) >> 32),
                        gpu::render::kRawBufWindow, 0x14fac};
-  static const auto program =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+  static const auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                                    .ps_code = ps,
+                                                    .vs_user_data = user_data,
+                                                    .ps_user_data = user_data});
   ASSERT_TRUE(program.ok);
   ASSERT_EQ(program.ps_bufs.size(), 1u);
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  static auto compute = gpu::gcn::RecompileCompute(cs, 64, 1, 1, 5, 0, 0);
+  static auto compute = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                                    .num_thread_x = 64,
+                                                    .num_thread_y = 1,
+                                                    .num_thread_z = 1,
+                                                    .user_sgpr = 5,
+                                                    .tgid_enable = 0,
+                                                    .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compute.ok);
   ASSERT_EQ(compute.resources.size(), 1u);
@@ -3575,7 +3834,10 @@ TEST(VkDraw, PixelTypedLoadConvertsPackedDataWithByteOffsets) {
   const u64 base = reinterpret_cast<u64>(data);
   const u32 user_data[32] = {u32(base), u32(base >> 32), sizeof(data), 0x14fac};
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   ASSERT_EQ(kProgram.ps_bufs.size(), 1u);
   alignas(65536) static base::Array<u8, 65536> target{};
@@ -3635,7 +3897,10 @@ TEST(VkDraw, SingleLayerArraySamplesRenderedImage) {
   for (u32 trial = 0; trial < 2; ++trial) {
     SCOPED_TRACE(trial);
     const u32* ps = shaders[trial];
-    const auto program = gpu::rdna::Recompile(vs, ps, user_data, user_data);
+    const auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                               .ps_code = ps,
+                                               .vs_user_data = user_data,
+                                               .ps_user_data = user_data});
     ASSERT_TRUE(program.ok);
     gpu::render::BeginFrame(renderer);
     auto* rt =
@@ -3700,7 +3965,10 @@ TEST(VkDraw, PixelOneDimensionalSampleSurvivesAddtidSpill) {
                         0xbf810000};
   const u32 user_data[32]{};
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<u8, 65536> texture{64, 128, 255, 255},
       target{};
@@ -3765,7 +4033,10 @@ TEST(VkDraw, RawVertexBufferReadsPastOneMiB) {
                              u32(vertices.size()), 0x21014fac};
   gpu::rdna::NextProgramGeneration();
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<u8, 65536> target{};
   gpu::render::DrawInfo draw;
@@ -3812,10 +4083,14 @@ TEST(VkDraw, SrgbScanoutPreservesEncodedBytes) {
   const u32 user_data[32]{};
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  static const auto program =
-      gpu::gcn::Recompile(kVs, kPs, user_data, user_data);
-  static const auto green =
-      gpu::gcn::Recompile(kVs, kGreen, user_data, user_data);
+  static const auto program = gpu::gcn::Recompile({.vs_code = kVs,
+                                                   .ps_code = kPs,
+                                                   .vs_user_data = user_data,
+                                                   .ps_user_data = user_data});
+  static const auto green = gpu::gcn::Recompile({.vs_code = kVs,
+                                                 .ps_code = kGreen,
+                                                 .vs_user_data = user_data,
+                                                 .ps_user_data = user_data});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(program.ok);
   ASSERT_TRUE(green.ok);
@@ -3903,8 +4178,10 @@ TEST(VkDraw, GcnPixelExportsRespectExec) {
     SCOPED_TRACE(trial);
     const auto previous_isa = gpu::gcn::DefaultIsaMode();
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-    programs[trial] =
-        gpu::gcn::Recompile(kVs, kPs[trial], user_data, user_data);
+    programs[trial] = gpu::gcn::Recompile({.vs_code = kVs,
+                                           .ps_code = kPs[trial],
+                                           .vs_user_data = user_data,
+                                           .ps_user_data = user_data});
     gpu::gcn::SetDefaultIsaMode(previous_isa);
     ASSERT_TRUE(programs[trial].ok);
     gpu::render::DrawInfo draw;
@@ -3947,7 +4224,10 @@ TEST(VkDraw, SinglePointRendersWithAndWithoutIndices) {
                         0xbf810000};
   const u32 user_data[32] = {};
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<base::Array<u8, 65536>, 2> targets{};
   const u16 index = 0;
@@ -4040,7 +4320,10 @@ TEST(VkDraw, NarrowRenderTargetsRoundTripThroughCompute) {
                         0xbf810000};
   const u32 user_data[32] = {};
   static const auto kProgram =
-      gpu::rdna::Recompile(vs, ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(kProgram.ok);
   alignas(65536) static base::Array<base::Array<u8, 65536>, 3> targets{};
   for (u32 format_index = 0; format_index < 3; ++format_index) {

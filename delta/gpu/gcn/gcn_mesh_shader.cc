@@ -1,6 +1,7 @@
+#include "gpu/gcn/utility_shaders.h"
+
 #include "gpu/gcn/gcn_translate.h"
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 #include "base/logging.h"
 #include "base/strings/xstring.h"
 #include "gpu/gcn/spirv/spv_emit.h"
@@ -150,4 +151,3 @@ base::Vector<u32> BuildDispatchArgsShader() {
 }
 
 }  // namespace gpu::gcn
-#endif

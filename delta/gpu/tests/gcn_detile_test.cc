@@ -11,6 +11,7 @@
 #include "base/atomic.h"
 #include "base/containers/vector.h"
 #include "gpu/gcn/gcn_detile.h"
+#include "hash/fnv.h"
 
 namespace {
 
@@ -158,11 +159,7 @@ void Verify16BitRoundTrip(u32 tiling_index) {
 }
 
 u64 HashBytes(const u8* data, size_t size, u64 hash) {
-  for (size_t i = 0; i < size; ++i) {
-    hash ^= data[i];
-    hash *= 1099511628211ull;
-  }
-  return hash;
+  return hash::Fnv1a64(data, size, hash);
 }
 
 TEST(GcnDetile, Depth64ByteSplitIsBijectiveAcrossArrayLayers) {

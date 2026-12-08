@@ -164,35 +164,59 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
   const u64 base = DirectMemory::kBase;
   const u32 user_data[32] = {u32(base), u32(base >> 32), DirectMemory::kBytes,
                              0x14fac};
-  const auto program = gpu::rdna::Recompile(vs, ps, user_data, user_data);
+  const auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                             .ps_code = ps,
+                                             .vs_user_data = user_data,
+                                             .ps_user_data = user_data});
   ASSERT_TRUE(program.ok);
   ASSERT_EQ(program.ps_bufs.size(), 1u);
   const u32 cbuf_ps[4096] = {0xf4000100, 0xfa000000, 0x7e000204,
                              0x7e020280, 0x7e040280, 0x7e0602f2,
                              0xf800080f, 0x03020100, 0xbf810000};
-  const auto constants =
-      gpu::rdna::Recompile(vs, cbuf_ps, user_data, user_data, 0, false, 8, 8);
+  const auto constants = gpu::rdna::Recompile({.vs_code = vs,
+                                               .ps_code = cbuf_ps,
+                                               .vs_user_data = user_data,
+                                               .ps_user_data = user_data,
+                                               .ps_input_ena = 0,
+                                               .gl_clip_space = false,
+                                               .vs_user_sgprs = 8,
+                                               .ps_user_sgprs = 8});
   ASSERT_TRUE(constants.ok);
   ASSERT_EQ(constants.ps_cbufs.size(), 1u);
   ASSERT_FALSE(constants.indirect_cbufs);
   const u32 mixed_ps[4096] = {0xf4000100, 0xfa000000, 0xf4000140, 0xfa002000,
                               0x7e000204, 0x7e020205, 0x7e040280, 0x7e0602f2,
                               0xf800080f, 0x03020100, 0xbf810000};
-  const auto mixed_constants =
-      gpu::rdna::Recompile(vs, mixed_ps, user_data, user_data, 0, false, 8, 8);
+  const auto mixed_constants = gpu::rdna::Recompile({.vs_code = vs,
+                                                     .ps_code = mixed_ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 8,
+                                                     .ps_user_sgprs = 8});
   ASSERT_TRUE(mixed_constants.ok);
   ASSERT_EQ(mixed_constants.ps_cbufs.size(), 1u);
   ASSERT_FALSE(mixed_constants.indirect_cbufs);
   const u32 cs[4096] = {0x7e020204, 0xe0702000, 0x80000100, 0xbf810000};
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  const auto compute = gpu::gcn::RecompileCompute(cs, 64, 1, 1, 5, 0, 0);
+  const auto compute = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                                   .num_thread_x = 64,
+                                                   .num_thread_y = 1,
+                                                   .num_thread_z = 1,
+                                                   .user_sgpr = 5,
+                                                   .tgid_enable = 0,
+                                                   .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(compute.ok);
   ASSERT_EQ(compute.resources.size(), 1u);
   const u32 red_ps[4096] = {0x7e0002f2, 0x7e020280, 0xf800080f, 0x00010100,
                             0xbf810000};
-  auto geometry = gpu::rdna::Recompile(vs, red_ps, user_data, user_data);
+  auto geometry = gpu::rdna::Recompile({.vs_code = vs,
+                                        .ps_code = red_ps,
+                                        .vs_user_data = user_data,
+                                        .ps_user_data = user_data});
   ASSERT_TRUE(geometry.ok);
   using gpu::gcn::spirv::Id;
   gpu::gcn::spirv::Module module;
@@ -943,7 +967,10 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
   const u32 literal_ps[4096] = {0x7e0002f2, 0x7e020280, 0xf800080f, 0x00010100,
                                 0xbf810000};
   const auto indirect_program =
-      gpu::rdna::Recompile(vs, literal_ps, user_data, user_data);
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = literal_ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data});
   ASSERT_TRUE(indirect_program.ok);
   ASSERT_TRUE(indirect_program.vs_bufs.empty());
   ASSERT_TRUE(indirect_program.ps_bufs.empty());
@@ -984,8 +1011,14 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
   EXPECT_EQ(argument_pixels[(8 * 16 + 4) * 4], 255);
   EXPECT_EQ(argument_pixels[(8 * 16 + 12) * 4], 0);
 
-  const auto direct_program =
-      gpu::rdna::Recompile(vs, cbuf_ps, user_data, user_data, 0, false, 8, 8);
+  const auto direct_program = gpu::rdna::Recompile({.vs_code = vs,
+                                                    .ps_code = cbuf_ps,
+                                                    .vs_user_data = user_data,
+                                                    .ps_user_data = user_data,
+                                                    .ps_input_ena = 0,
+                                                    .gl_clip_space = false,
+                                                    .vs_user_sgprs = 8,
+                                                    .ps_user_sgprs = 8});
   ASSERT_TRUE(direct_program.ok);
   ASSERT_TRUE(direct_program.direct);
   ASSERT_TRUE(direct_program.direct_reads);
@@ -1055,8 +1088,14 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
   }
   const u32 direct_vs[4096] = {0xf4000100, 0xfa000000, 0x7e000204, 0x7e020280,
                                0x7e0402f2, 0xf80008cf, 0x02010100, 0xbf810000};
-  const auto direct_vertices = gpu::rdna::Recompile(
-      direct_vs, literal_ps, user_data, user_data, 0, false, 8, 8);
+  const auto direct_vertices = gpu::rdna::Recompile({.vs_code = direct_vs,
+                                                     .ps_code = literal_ps,
+                                                     .vs_user_data = user_data,
+                                                     .ps_user_data = user_data,
+                                                     .ps_input_ena = 0,
+                                                     .gl_clip_space = false,
+                                                     .vs_user_sgprs = 8,
+                                                     .ps_user_sgprs = 8});
   ASSERT_TRUE(direct_vertices.ok);
   ASSERT_TRUE(direct_vertices.direct_vs);
   ASSERT_TRUE(direct_vertices.direct_reads);
@@ -1064,15 +1103,27 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
   const u32 descriptor_ps[4096] = {
       0xf4080100, 0xfa000000, 0x7e000280, 0xe0301000, 0x80010000, 0x7e020280,
       0x7e040280, 0x7e0602f2, 0xf800080f, 0x03020100, 0xbf810000};
-  const auto direct_descriptors = gpu::rdna::Recompile(
-      vs, descriptor_ps, user_data, user_data, 0, false, 8, 8);
+  const auto direct_descriptors =
+      gpu::rdna::Recompile({.vs_code = vs,
+                            .ps_code = descriptor_ps,
+                            .vs_user_data = user_data,
+                            .ps_user_data = user_data,
+                            .ps_input_ena = 0,
+                            .gl_clip_space = false,
+                            .vs_user_sgprs = 8,
+                            .ps_user_sgprs = 8});
   ASSERT_TRUE(direct_descriptors.ok);
   ASSERT_TRUE(direct_descriptors.direct_reads);
   ASSERT_TRUE(direct_descriptors.ps_cbufs.empty());
   ASSERT_TRUE(direct_descriptors.ps_bufs.empty());
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  const auto descriptor_compute =
-      gpu::gcn::RecompileCompute(cs, 1, 1, 1, 5, 0, 0);
+  const auto descriptor_compute = gpu::gcn::RecompileCompute({.cs_code = cs,
+                                                              .num_thread_x = 1,
+                                                              .num_thread_y = 1,
+                                                              .num_thread_z = 1,
+                                                              .user_sgpr = 5,
+                                                              .tgid_enable = 0,
+                                                              .lds_dwords = 0});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   ASSERT_TRUE(descriptor_compute.ok);
   const u64 descriptor_base = direct_base + gpu::render::kMirrorBlock;
@@ -1172,8 +1223,10 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
     const bool descriptor = shader == 2;
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
     auto& gcn_program = gcn_programs[shader];
-    gcn_program = gpu::gcn::Recompile(vertex ? gcn_typed_vs : vs,
-                                      gcn_pixels[shader], user_data, user_data);
+    gcn_program = gpu::gcn::Recompile({.vs_code = vertex ? gcn_typed_vs : vs,
+                                       .ps_code = gcn_pixels[shader],
+                                       .vs_user_data = user_data,
+                                       .ps_user_data = user_data});
     gpu::gcn::SetDefaultIsaMode(previous_isa);
     ASSERT_TRUE(gcn_program.ok);
     ASSERT_TRUE(gcn_program.direct);
@@ -1247,8 +1300,10 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
   const u64 previous_misses = gpu::gcn::g_direct_misses;
   gpu::gcn::g_direct_misses = miss_buffer->address();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  const auto missing_program =
-      gpu::gcn::Recompile(vs, gcn_scalar_ps, user_data, user_data);
+  const auto missing_program = gpu::gcn::Recompile({.vs_code = vs,
+                                                    .ps_code = gcn_scalar_ps,
+                                                    .vs_user_data = user_data,
+                                                    .ps_user_data = user_data});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   gpu::gcn::g_direct_misses = previous_misses;
   ASSERT_TRUE(missing_program.ok);
@@ -1390,8 +1445,10 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
     gpu::render::CollectGuestWrites();
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
     auto& tail_program = tail_programs[trial];
-    tail_program =
-        gpu::gcn::Recompile(vs, tail_pixels[trial], user_data, user_data);
+    tail_program = gpu::gcn::Recompile({.vs_code = vs,
+                                        .ps_code = tail_pixels[trial],
+                                        .vs_user_data = user_data,
+                                        .ps_user_data = user_data});
     gpu::gcn::SetDefaultIsaMode(previous_isa);
     ASSERT_TRUE(tail_program.ok);
     ASSERT_TRUE(tail_program.direct_reads);

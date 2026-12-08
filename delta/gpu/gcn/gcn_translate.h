@@ -99,20 +99,6 @@ inline bool WaveSplitsAcrossSubgroups() {
 bool HostFloat64();
 void SetHostFloat64(bool supported);
 
-struct LdsBarrierPlan {
-  base::Vector<u32> at;
-  bool lockstep = false;
-  bool orders_memory = false;
-};
-LdsBarrierPlan PlanLdsBarriers(const Program& program,
-                               const u8* reachable,
-                               u32 threads_per_group,
-                               const base::HashMap<u32, u32>* bindings =
-                                   nullptr,
-                               u64 shared_mask = 0);
-
-base::Vector<u8> UniformPoints(const Program& program);
-
 struct ShaderBuffer {
   u32 binding = 0;
   u32 srsrc_sgpr = 0;
@@ -185,23 +171,29 @@ struct Recompiled {
 
 constexpr u32 kColFormatUnknown = 0xFFFFFFFFu;
 
-Recompiled Recompile(const u32* vs_code,
-                     const u32* ps_code,
-                     const u32* vs_user_data,
-                     const u32* ps_user_data,
-                     u32 ps_input_ena = 0,
-                     const u32* ps_in_cntl = nullptr,
-                     u32 ps_num_interp = 0,
-                     u32 tex_3d_mask = 0,
-                     u32 tex_1d_mask = 0,
-                     u32 tex_uint_mask = 0,
-                     u32 mrt_uint_mask = 0,
-                     u32 mrt_bound_mask = 0xFF,
-                     bool gl_clip_space = false,
-                     const GsPipeline* gs = nullptr,
-                     u64 int_attr_mask = 0,
-                     u32 col_format = kColFormatUnknown,
-                     u32 tex_cube_mask = 0);
+// What a graphics pipeline's shaders are translated from: the code, the
+// user data and the draw state the translation bakes in.
+struct GfxShaderInputs {
+  const u32* vs_code = nullptr;
+  const u32* ps_code = nullptr;
+  const u32* vs_user_data = nullptr;
+  const u32* ps_user_data = nullptr;
+  u32 ps_input_ena = 0;
+  const u32* ps_in_cntl = nullptr;
+  u32 ps_num_interp = 0;
+  u32 tex_3d_mask = 0;
+  u32 tex_1d_mask = 0;
+  u32 tex_uint_mask = 0;
+  u32 mrt_uint_mask = 0;
+  u32 mrt_bound_mask = 0xFF;
+  bool gl_clip_space = false;
+  const GsPipeline* gs = nullptr;
+  u64 int_attr_mask = 0;
+  u32 col_format = kColFormatUnknown;
+  u32 tex_cube_mask = 0;
+};
+
+Recompiled Recompile(const GfxShaderInputs& in);
 
 // In `mrt_bound_mask`: target 0 blends with a second source, so the MRT1
 // export is that source (location 0, index 1) instead of a target of its own.
@@ -248,49 +240,23 @@ struct RecompiledCs {
   u64 textures_3d = 0;
 };
 
-RecompiledCs RecompileCompute(const u32* cs_code,
-                              u32 num_thread_x,
-                              u32 num_thread_y,
-                              u32 num_thread_z,
-                              u32 user_sgpr,
-                              u32 tgid_enable,
-                              u32 lds_dwords,
-                              u64 native_mask = 0,
-                              u64 uint_mask = 0,
-                              u64 shared_mask = 0,
-                              u64 cube_mask = 0,
-                              const base::Vector<u32>& formats = {});
-
-struct ImageTilingParams {
-  u32 width, height, words, table, mask;
-  u32 tiled_offset, tiled_stride, linear_offset, pitch, linear_stride;
-  u32 detile, elem_bytes;
-  u32 packed;
-  u32 depth16;
-  u32 pack11;
+// What a compute shader is translated from.
+struct CsShaderInputs {
+  const u32* cs_code = nullptr;
+  u32 num_thread_x = 1;
+  u32 num_thread_y = 1;
+  u32 num_thread_z = 1;
+  u32 user_sgpr = 0;
+  u32 tgid_enable = 0;
+  u32 lds_dwords = 0;
+  u64 native_mask = 0;
+  u64 uint_mask = 0;
+  u64 shared_mask = 0;
+  u64 cube_mask = 0;
+  base::Vector<u32> formats;
 };
 
-base::Vector<u32> BuildImageTilingShader();
-
-base::Vector<u32> BuildMeshIndirectShader();
-base::Vector<u32> BuildDispatchArgsShader();
-
-enum class IndexConversionMode { kDirect, kIndirect, kIndirectStrided };
-constexpr u32 kIndexConversionGroups = 2048;
-base::Vector<u32> BuildIndexConversionShader(
-    u32 index_type,
-    bool quads,
-    IndexConversionMode mode = IndexConversionMode::kDirect);
-
-base::Vector<u32> BuildClearPredicateShader();
-
-// Publishes a dispatch's result word by word: where result != shadow (the
-// staged bytes before the dispatch) the word goes to guest, elsewhere the
-// result adopts the guest's word; the shadow then holds what guest holds.
-// Push constants: the word offsets of result, shadow and guest, then the
-// word count.
-constexpr u32 kWordMergeGroup = 64;
-base::Vector<u32> BuildWordMergeShader();
+RecompiledCs RecompileCompute(const CsShaderInputs& in);
 
 void DisassembleAt(u64 code_address, const char* tag);
 base::String ListingAt(u64 code_address, u32 max_dwords);

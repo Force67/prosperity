@@ -358,7 +358,8 @@ class VulkanDevice final : public rhi::Device {
   VkCommandPool side_pool_ = VK_NULL_HANDLE;
   VkCommandBuffer side_cmd_ = VK_NULL_HANDLE;
   VkFence side_fence_ = VK_NULL_HANDLE;
-  base::Atomic<bool> side_busy_{false};
+  // Held across the fence wait in CopyAfter.
+  base::Mutex side_mutex_;
   base::Atomic<u64> rebar_used_{0};
   bool memory_budget_ = false;
   u64 submitted_ = 0;

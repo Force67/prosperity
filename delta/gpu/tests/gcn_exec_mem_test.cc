@@ -249,8 +249,13 @@ class GcnExecMem : public testing::Test {
     const auto previous = gpu::gcn::DefaultIsaMode();
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
     gpu::gcn::Recompiled& program = *new gpu::gcn::Recompiled(
-        gpu::gcn::Recompile(vs_code, ps_code, user_data, user_data, 0x2,
-                            input_control, 1));
+        gpu::gcn::Recompile({.vs_code = vs_code,
+                             .ps_code = ps_code,
+                             .vs_user_data = user_data,
+                             .ps_user_data = user_data,
+                             .ps_input_ena = 0x2,
+                             .ps_in_cntl = input_control,
+                             .ps_num_interp = 1}));
     gpu::gcn::SetDefaultIsaMode(previous);
     Buffer out{};
     EXPECT_TRUE(program.ok);
@@ -325,7 +330,13 @@ class GcnExecMem : public testing::Test {
     const auto previous = gpu::gcn::DefaultIsaMode();
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
     gpu::gcn::RecompiledCs& program = *new gpu::gcn::RecompiledCs(
-        gpu::gcn::RecompileCompute(code, kLanes, 1, 1, 6, 0, lds_granules));
+        gpu::gcn::RecompileCompute({.cs_code = code,
+                                    .num_thread_x = kLanes,
+                                    .num_thread_y = 1,
+                                    .num_thread_z = 1,
+                                    .user_sgpr = 6,
+                                    .tgid_enable = 0,
+                                    .lds_dwords = lds_granules}));
     gpu::gcn::SetDefaultIsaMode(previous);
     Buffer out{};
     EXPECT_TRUE(program.ok);

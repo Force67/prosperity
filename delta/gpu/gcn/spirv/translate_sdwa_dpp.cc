@@ -11,10 +11,8 @@
  */
 
 #include "base/arch.h"
-#include "gpu/gcn/gcn_audit.h"
 #include "gpu/gcn/spirv/translator.h"
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 namespace gpu::gcn {
 namespace {
@@ -565,4 +563,3 @@ Id LdsDirectValue(Translator& t, StageContext& sc, u32 op) {
 
 }  // namespace gpu::gcn
 
-#endif

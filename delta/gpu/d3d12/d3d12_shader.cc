@@ -3,6 +3,7 @@
  */
 
 #include "gpu/d3d12/d3d12_shader.h"
+#include "hash/fnv.h"
 
 #include <spirv_hlsl.hpp>
 
@@ -468,11 +469,9 @@ std::string Lower(const u32* words,
 }  // namespace
 
 u64 HashWords(const u32* words, size_t count, u64 seed) {
-  u64 h = 0xcbf29ce484222325ull ^ seed;
-  for (size_t i = 0; i < count; i++) {
-    h ^= words[i];
-    h *= 0x100000001b3ull;
-  }
+  u64 h = hash::kFnvOffset ^ seed;
+  for (size_t i = 0; i < count; i++)
+    h = hash::Fnv1a64Mix(h, words[i]);
   return h;
 }
 

@@ -430,7 +430,7 @@ void SubmitForPublishedLabels() {
 }
 
 void RecordComputeInFrame() {
-  g_cs_in_frame = kCsInFrame;
+  g_cs_in_frame = true;
 }
 
 bool CsBindsImages() {

@@ -537,8 +537,6 @@ bool CreateDepthImage(DepthTarget& t,
   return true;
 }
 
-DELTA_OPTION(bool, kDepthVariants, "DELTA_GPU_DEPTHVARIANTS", true);
-
 DepthTarget* ActivateDepthVariant(DepthTarget& live,
                                   u64 base,
                                   u32 w,
@@ -550,8 +548,6 @@ DepthTarget* ActivateDepthVariant(DepthTarget& live,
   const auto covers = [&](DepthTarget* t) -> DepthTarget* {
     return (t && t->w >= w && t->h >= h && t->layers >= layers) ? t : nullptr;
   };
-  if (!kDepthVariants)
-    return covers(&live);
   auto& parked = g_targets.depth_variants[base];
   DepthTarget* alt = nullptr;
   for (DepthTarget& v : parked)
@@ -1542,8 +1538,6 @@ bool BeginRegion(const u64* mrt_base,
   if (primary) {
     primary->used_this_frame = true;
     primary->last_frame = g_frame.num;
-    if (primary->w >= 700 && primary->w <= 900)
-      g_frame.room_bake = true;
     g_region.last_rt = base;
   }
   g_region.cur_rt = base;

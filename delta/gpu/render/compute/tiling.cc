@@ -10,26 +10,34 @@
 #include "base/logging.h"
 #include "base/math/value_bounds.h"
 #include "gpu/gcn/gcn_resource.h"
+#include "gpu/gcn/utility_shaders.h"
 #include "gpu/guest_memory.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/renderer_state.h"
 #include "gpu/render/image/tiling.h"
 #include "guest/session.h"
+#include "hash/fnv.h"
 
 namespace gpu::render::cs {
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
-
 TilingState g_tiling;
+
+namespace {
+// The pipeline belongs to the session's device, which ResetSession deletes.
+bool g_tiling_attempted = false;
+const guest::SessionReset g_reset_tiling([] {
+  g_tiling = {};
+  g_tiling_attempted = false;
+});
+}  // namespace
 
 bool InitTiling() {
   auto& s = g_tiling;
   if (s.pipe)
     return true;
-  static bool attempted = false;
-  if (attempted)
+  if (g_tiling_attempted)
     return false;
-  attempted = true;
+  g_tiling_attempted = true;
   const auto code = gcn::BuildImageTilingShader();
   if (code.empty())
     return false;
@@ -70,7 +78,7 @@ u64 TileTableKey(const gcn::TextureLayout32& t,
       l.mips[0].pitch,
       (packed ? 1u : 0u) | (pack11 ? 2u : 0u) | (repack111110 ? 4u : 0u)};
   for (u64 w : words)
-    h = (h ^ w) * 1099511628211ull;
+    h = hash::Fnv1a64Mix(h, w);
   return h;
 }
 
@@ -317,37 +325,6 @@ rhi::Buffer* AcquireScratch(u64 bytes) {
 bool TruthAvailable() {
   return InitTiling();
 }
-#else
-const TileTable* GetTileTable(const gcn::TextureLayout32&,
-                              const gcn::TextureLayout32&,
-                              bool,
-                              bool,
-                              bool) {
-  return nullptr;
-}
-rhi::Buffer* AcquireView(u64, u64, u64, const TileTable*, u64, bool* fresh) {
-  *fresh = true;
-  return nullptr;
-}
-void StampView(rhi::Buffer*, u64, u64, const TileTable*, u64) {}
-void RecordImageTiling(rhi::CommandList*,
-                       const TileTable&,
-                       rhi::Buffer*,
-                       u64,
-                       u64,
-                       rhi::Buffer*,
-                       u64,
-                       bool,
-                       u32,
-                       u32,
-                       bool) {}
-rhi::Buffer* AcquireScratch(u64) {
-  return nullptr;
-}
-bool TruthAvailable() {
-  return false;
-}
-#endif
 
 bool WidensLinear(const ComputeInfo::Res& r) {
   return gcn::TilingIsLinear(r.tiling_idx) &&
@@ -369,7 +346,7 @@ bool GpuTileable(const ComputeInfo::Res& r) {
   for (u64 v : {u64(r.tiling_idx), u64(r.width), u64(r.height), u64(r.pitch),
                 u64(r.layers), u64(r.mip_levels), u64(r.elem_bytes),
                 u64(r.dfmt), u64(r.pow2_pad), r.guest_size, r.size})
-    key = (key ^ v) * 1099511628211ull;
+    key = hash::Fnv1a64Mix(key, v);
   auto [it, inserted] = known.try_emplace(key, false);
   if (!inserted)
     return it->second;
@@ -401,7 +378,6 @@ bool TruthEligible(const ComputeInfo::Res& r) {
          TruthAvailable() && GpuTileable(r);
 }
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 bool StageBcImageOnGpu(const ComputeInfo::Res& res,
                        CsRange& e,
                        const gcn::TextureLayout32& tiled,
@@ -433,7 +409,7 @@ bool StageBcImageOnGpu(const ComputeInfo::Res& res,
   u64 key = 1469598103934665603ull;
   for (u64 v : {u64(block_format), u64(res.width), u64(res.height),
                 u64(res.layers), u64(res.mip_levels)})
-    key = (key ^ v) * 1099511628211ull;
+    key = hash::Fnv1a64Mix(key, v);
   Images& im = images[key];
   if (!im.block || !im.plain) {
     rhi::TextureDesc desc;
@@ -502,12 +478,10 @@ bool StageBcImageOnGpu(const ComputeInfo::Res& res,
   c->CopyTextureToBuffer(e.buf, im.plain, out, res.mip_levels);
   return true;
 }
-#endif
 
 bool RecordGuestImageStage(rhi::CommandList* c,
                            const ComputeInfo::Res& res,
                            CsRange& e) {
-#ifdef DELTA_HAVE_SPIRV_BACKEND
   if (e.truth)
     return RecordGuestRead(c, res.base, e.guest_bytes, e.buf);
   gcn::TextureLayout32 tiled, linear;
@@ -525,19 +499,14 @@ bool RecordGuestImageStage(rhi::CommandList* c,
   RecordImageTiling(c, *table, raw, 0, (tiled.size + 3) & ~u64(3), e.buf,
                     (linear.size + 3) & ~u64(3), true);
   return true;
-#else
-  return false;
-#endif
 }
 
 bool StageImageOnGpu(const ComputeInfo::Res& res, CsRange& e) {
-#ifdef DELTA_HAVE_SPIRV_BACKEND
   if (res.dfmt == 35 || res.dfmt == 40) {
     gcn::TextureLayout32 tiled, linear;
     return BuildCsImageLayouts(res, tiled, linear) &&
            StageBcImageOnGpu(res, e, tiled, linear);
   }
-#endif
   return RecordGuestImageStage(g_cs.list, res, e);
 }
 
@@ -551,7 +520,6 @@ bool ConvertGfx10Image(const gcn::TextureLayout32& tiled,
                        void* dst,
                        bool detile,
                        bool pack11) {
-#ifdef DELTA_HAVE_SPIRV_BACKEND
   if (!g_backend.device || g_cs.failed)
     return false;
   const TileTable* table = GetTileTable(tiled, linear, false, pack11);
@@ -602,9 +570,6 @@ bool ConvertGfx10Image(const gcn::TextureLayout32& tiled,
   for (rhi::Buffer* b : {tiled_buf, linear_buf, upload, readback})
     Device().Destroy(b);
   return ok;
-#else
-  return false;
-#endif
 }
 
 }  // namespace gpu::render

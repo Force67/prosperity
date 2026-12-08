@@ -14,6 +14,7 @@
 #include "base/logging.h"
 #include "base/math/value_bounds.h"
 #include "gpu/gcn/gcn_resource.h"
+#include "gpu/gcn/utility_shaders.h"
 #include "gpu/guest_memory.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/memory/guest_direct.h"
@@ -265,8 +266,6 @@ bool RecordGuestRead(rhi::CommandList* list,
 }
 
 
-DELTA_OPTION(bool, kMirrorOwn, "DELTA_GPU_MIRROR_OWN", true);
-DELTA_OPTION(bool, kMirrorOwnSplit, "DELTA_GPU_MIRROR_OWN_SPLIT", true);
 constexpr u32 kOwnMaxFaults = 4;
 u64 g_capped_block[512];
 int g_capped_frame[512];
@@ -551,7 +550,7 @@ bool BlockReadable(u64 block) {
 }
 
 bool MirrorOwnable(u64 base, u64 bytes) {
-  if (!kMirrorOwn || !gcn::g_direct_table || !Device().caps().copy_after ||
+  if (!gcn::g_direct_table || !Device().caps().copy_after ||
       !g_cs.mirror || !g_cs.mirror->address())
     return false;
   for (u64 block = base & ~(kMirrorBlock - 1); block < base + bytes;
@@ -726,13 +725,12 @@ bool MirrorCopyIn(Renderer& renderer, u64 base, u64 bytes) {
   return MirrorCopyInGuest(base, bytes);
 }
 
-DELTA_OPTION(bool, kMirrorBypass, "DELTA_GPU_MIRROR_BYPASS", true);
 
 rhi::Buffer* MirrorBypass(Renderer& renderer,
                           u64 base,
                           u64 bytes,
                           u64* offset) {
-  if (!kMirrorBypass || !Device().caps().unified_memory)
+  if (!Device().caps().unified_memory)
     return nullptr;
   if (CsRangeDirtyOverlapping(base, bytes) &&
       !FlushCsWritesForGpu(renderer, base, bytes, "mirror"))
@@ -854,11 +852,7 @@ const WordMergePipe* WordMerge() {
   static WordMergePipe p;
   if (!p.tried) {
     p.tried = true;
-#ifdef DELTA_HAVE_SPIRV_BACKEND
     const auto code = gcn::BuildWordMergeShader();
-#else
-    const base::Vector<u32> code;
-#endif
     rhi::BindGroupLayoutDesc set;
     for (u32 i = 0; i < 3; i++)
       set.bindings.push_back(
@@ -1285,7 +1279,7 @@ bool CaptureMirrorShadows(const u64* bases,
                           MirrorShadow* out) {
   static rhi::Buffer* pool = nullptr;
   static const guest::SessionReset reset_pool([] {
-    if (pool)
+    if (pool && HasDevice())
       Device().Destroy(pool);
     pool = nullptr;
   });
@@ -1336,7 +1330,6 @@ void MirrorWriteBack(u64 base,
   RecordMirrorWrite(base, bytes, site);
   g_cs.mirror_self.push_back({base, base + bytes});
   const u64 end = base + bytes;
-  may_own = may_own && (kMirrorOwnSplit || MirrorOwnable(base, bytes));
   const auto publish = [&](u64 run, u64 to) {
     if (!shadow || !shadow->buffer)
       return MirrorCopy(run, to - run, true);
@@ -1899,8 +1892,6 @@ DELTA_OPTION(bool, kIndirectZeroBase, "DELTA_GPU_INDIRECT_ZERO_BASE", true);
 // (the CP writes the base vertex only to a user SGPR), while Vulkan adds
 // vertexOffset to the attribute fetch: a draw with vertex attributes still
 // needs the vertex offset zeroed.
-DELTA_OPTION(bool, kIndirectZeroVertexOffset,
-             "DELTA_GPU_INDIRECT_ZERO_VERTEX_OFFSET", true);
 
 // GCN never adds an indirect draw's start vertex or start instance to the
 // vertex and instance ids a shader sees: the CP writes them into user SGPRs
@@ -1914,8 +1905,7 @@ rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
                                bool indexed,
                                bool vertex_attrs,
                                u64* offset) {
-  const bool offset_only =
-      gcn::g_draw_parameters && kIndirectZeroVertexOffset && vertex_attrs;
+  const bool offset_only = gcn::g_draw_parameters && vertex_attrs;
   if (!kIndirectZeroBase || (gcn::g_draw_parameters && !offset_only))
     return args;
   u64 slot;

@@ -7,6 +7,7 @@
 #include "base/memory/move.h"
 #include "gpu/gcn/gcn_decode.h"
 #include "gpu/gcn/gcn_translate.h"
+#include "gpu/gcn/spirv/gcn_spirv.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
 #include "gpu/ps5/rdna/rdna_translate.h"
@@ -85,7 +86,11 @@ bool Recompile(base::Vector<u32> code) {
   code.push_back(kEndPgm);
   code.resize(4096);
   const u32 user_data[16] = {};
-  return gpu::gcn::Recompile(code.data(), nullptr, user_data, user_data).ok;
+  return gpu::gcn::Recompile({.vs_code = code.data(),
+                              .ps_code = nullptr,
+                              .vs_user_data = user_data,
+                              .ps_user_data = user_data})
+      .ok;
 }
 
 size_t CountOp(const base::Vector<u32>& spirv, u32 op) {
@@ -105,7 +110,10 @@ base::Vector<u32> RecompileVs(base::Vector<u32> code) {
   code.resize(4096);
   const u32 user_data[16] = {};
   const gpu::gcn::Recompiled r =
-      gpu::gcn::Recompile(code.data(), nullptr, user_data, user_data);
+      gpu::gcn::Recompile({.vs_code = code.data(),
+                           .ps_code = nullptr,
+                           .vs_user_data = user_data,
+                           .ps_user_data = user_data});
   EXPECT_TRUE(r.ok);
   return r.vs_spirv;
 }
@@ -169,7 +177,10 @@ TEST(RdnaSpirv, NoColorExportDoesNotSynthesizeWhiteOutput) {
   const u32 color_export[4096] = {0x7e0002f2, 0xf800080f, 0, kEndPgm};
   for (const u32* ps : {no_export, null_export, color_export}) {
     gpu::rdna::NextProgramGeneration();
-    const auto result = gpu::rdna::Recompile(vs, ps, user_data, user_data);
+    const auto result = gpu::rdna::Recompile({.vs_code = vs,
+                                              .ps_code = ps,
+                                              .vs_user_data = user_data,
+                                              .ps_user_data = user_data});
     ASSERT_TRUE(result.ok);
     EXPECT_EQ(result.ps_mrt_mask, ps == color_export ? 1 : 0);
   }
@@ -187,7 +198,10 @@ TEST(RdnaSpirv, ReloadedDescriptorUsesItsOwnGraphicsBuffer) {
   const u64 table = reinterpret_cast<u64>(descriptors);
   const u32 user_data[32] = {u32(table), u32(table >> 32)};
   gpu::rdna::NextProgramGeneration();
-  const auto result = gpu::rdna::Recompile(vs, nullptr, user_data, user_data);
+  const auto result = gpu::rdna::Recompile({.vs_code = vs,
+                                            .ps_code = nullptr,
+                                            .vs_user_data = user_data,
+                                            .ps_user_data = user_data});
   ASSERT_TRUE(result.ok);
   ASSERT_EQ(result.vs_bufs.size(), 2u);
   EXPECT_EQ(result.vs_bufs[0].use_pc, 2u);
@@ -367,7 +381,13 @@ TEST(GcnSpirv, DescriptorRebuiltInPlaceIsANewResource) {
                                kMovS24,      kBufferLoad0, kBufferLoad1,
                                kEndPgm};
   const gpu::gcn::RecompiledCs cs =
-      gpu::gcn::RecompileCompute(code.data(), 64, 1, 1, 4, 0, 0);
+      gpu::gcn::RecompileCompute({.cs_code = code.data(),
+                                  .num_thread_x = 64,
+                                  .num_thread_y = 1,
+                                  .num_thread_z = 1,
+                                  .user_sgpr = 4,
+                                  .tgid_enable = 0,
+                                  .lds_dwords = 0});
   ASSERT_TRUE(cs.ok);
   u32 buffers = 0;
   for (const gpu::gcn::CsResource& res : cs.resources)
@@ -500,8 +520,10 @@ TEST(GcnSpirv, PlansScalarLoadedCbufferDescriptor) {
       0xc2d41d00, kEndPgm,    0x5362724f, 0x00726468,
   };
   const u32 user_data[16] = {};
-  const auto recompiled =
-      gpu::gcn::Recompile(code, nullptr, user_data, user_data);
+  const auto recompiled = gpu::gcn::Recompile({.vs_code = code,
+                                               .ps_code = nullptr,
+                                               .vs_user_data = user_data,
+                                               .ps_user_data = user_data});
 
   ASSERT_TRUE(recompiled.ok);
   ASSERT_EQ(recompiled.vs_cbufs.size(), 2u);
@@ -519,8 +541,11 @@ TEST(GcnSpirv, SeedsPixelPositionFromFragCoord) {
   const u32 user_data[16] = {};
   const u32 ps_input_ena = (1u << 1) | (1u << 8) | (1u << 9);
 
-  const auto recompiled =
-      gpu::gcn::Recompile(vs, ps, user_data, user_data, ps_input_ena);
+  const auto recompiled = gpu::gcn::Recompile({.vs_code = vs,
+                                               .ps_code = ps,
+                                               .vs_user_data = user_data,
+                                               .ps_user_data = user_data,
+                                               .ps_input_ena = ps_input_ena});
 
   ASSERT_TRUE(recompiled.ok);
   EXPECT_TRUE(HasBuiltin(recompiled.fs_spirv, 15));
@@ -536,14 +561,20 @@ TEST(GcnSpirv, NullExportWithValidMaskDiscardsInactiveLanes) {
   const u32 ps_input_ena = 1u << 1;
   // v_cmpx_gt_f32 vcc, 0.5, v0; exp null [off x4] done vm
   const u32 with_vm[4096] = {0x7c2800f0, 0xf8001890, 0, kEndPgm};
-  const auto killed =
-      gpu::gcn::Recompile(vs, with_vm, user_data, user_data, ps_input_ena);
+  const auto killed = gpu::gcn::Recompile({.vs_code = vs,
+                                           .ps_code = with_vm,
+                                           .vs_user_data = user_data,
+                                           .ps_user_data = user_data,
+                                           .ps_input_ena = ps_input_ena});
   ASSERT_TRUE(killed.ok);
   EXPECT_TRUE(HasOp(killed.fs_spirv, kOpKill));
   // Without vm the exec mask is not the valid mask: nothing is discarded.
   const u32 no_vm[4096] = {0x7c2800f0, 0xf8000890, 0, kEndPgm};
-  const auto kept =
-      gpu::gcn::Recompile(vs, no_vm, user_data, user_data, ps_input_ena);
+  const auto kept = gpu::gcn::Recompile({.vs_code = vs,
+                                         .ps_code = no_vm,
+                                         .vs_user_data = user_data,
+                                         .ps_user_data = user_data,
+                                         .ps_input_ena = ps_input_ena});
   ASSERT_TRUE(kept.ok);
   EXPECT_FALSE(HasOp(kept.fs_spirv, kOpKill));
 }
@@ -576,13 +607,23 @@ TEST(GcnSpirv, PerVertexReadParameterIsNotAFlatOutput) {
   // exp mrt0 v0, v1, v0, v0 done vm
   const u32 per_vertex[4096] = {0xc8060002, 0xc8020000, 0xf800180f,
                                 0x00000100, kEndPgm};
-  const auto pv = gpu::gcn::Recompile(vs, per_vertex, user_data, user_data,
-                                      0x2, cntl, 1);
+  const auto pv = gpu::gcn::Recompile({.vs_code = vs,
+                                       .ps_code = per_vertex,
+                                       .vs_user_data = user_data,
+                                       .ps_user_data = user_data,
+                                       .ps_input_ena = 0x2,
+                                       .ps_in_cntl = cntl,
+                                       .ps_num_interp = 1});
   ASSERT_TRUE(pv.ok);
   EXPECT_FALSE(HasDecoration(pv.vs_spirv, kFlat));
   const u32 flat_only[4096] = {0xc8060002, 0xf800180f, 0x00000101, kEndPgm};
-  const auto flat = gpu::gcn::Recompile(vs, flat_only, user_data, user_data,
-                                        0x2, cntl, 1);
+  const auto flat = gpu::gcn::Recompile({.vs_code = vs,
+                                         .ps_code = flat_only,
+                                         .vs_user_data = user_data,
+                                         .ps_user_data = user_data,
+                                         .ps_input_ena = 0x2,
+                                         .ps_in_cntl = cntl,
+                                         .ps_num_interp = 1});
   ASSERT_TRUE(flat.ok);
   EXPECT_TRUE(HasDecoration(flat.vs_spirv, kFlat));
 }

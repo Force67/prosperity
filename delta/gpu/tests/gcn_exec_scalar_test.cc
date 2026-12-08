@@ -139,8 +139,14 @@ bool RunScalarBatch(const base::Vector<Input>& inputs,
   for (u32 k = 0; k < inputs.size(); k++)
     std::memcpy(in + 8 * k, inputs[k].data(), 32);
 
-  auto* program = new gpu::gcn::RecompiledCs(
-      gpu::gcn::RecompileCompute(code, 64, 1, 1, 8, 0, 0));
+  auto* program =
+      new gpu::gcn::RecompiledCs(gpu::gcn::RecompileCompute({.cs_code = code,
+                                                             .num_thread_x = 64,
+                                                             .num_thread_y = 1,
+                                                             .num_thread_z = 1,
+                                                             .user_sgpr = 8,
+                                                             .tgid_enable = 0,
+                                                             .lds_dwords = 0}));
   EXPECT_TRUE(program->ok);
   if (!program->ok)
     return false;

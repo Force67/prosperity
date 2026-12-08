@@ -13,15 +13,16 @@
 #include "base/math/value_bounds.h"
 #include "base/memory/move.h"
 #include "base/threading/lock_guard.h"
+#include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gpu_check.h"
 #include "gpu/guest_memory.h"
 #include "gpu/guest_page_table.h"
 #include "gpu/render/frame.h"
-#include "gpu/render/hash.h"
 #include "gpu/write_tracker.h"
 #include "guest/session.h"
+#include "hash/fnv.h"
 #include "host_memory/host_memory.h"
 
 namespace gpu::render::cs {
@@ -30,18 +31,14 @@ DELTA_OPTION(bool, kCsList, "DELTA_GPU_CSLIST", false);
 DELTA_OPTION(int, kCsHist, "DELTA_GPU_CSHIST", 0);
 DELTA_OPTION(bool, kCsRtTrace, "DELTA_GPU_CSRT", false);
 DELTA_OPTION(bool, kCsRename, "DELTA_GPU_CSRENAME", false);
-DELTA_OPTION(bool, kCsRtCache, "DELTA_GPU_CS_RT_CACHE", true);
 DELTA_OPTION(bool, kCsSubset, "DELTA_GPU_CS_SUBSET", true);
 DELTA_OPTION(bool, kCsSkipUpload, "DELTA_GPU_CS_SKIP_UPLOAD", false);
 u64 g_cs_skip_n = 0;
 DELTA_OPTION(bool, kCsVram, "DELTA_GPU_CSVRAM", true);
 DELTA_OPTION(bool, kCsTexBridge, "DELTA_GPU_CS_TEX_BRIDGE", true);
-DELTA_OPTION(bool, kCsInFrame, "DELTA_GPU_CS_IN_FRAME", true);
 bool g_cs_in_frame = false;
 DELTA_OPTION(bool, kCsImageLazyWb, "DELTA_GPU_CS_IMAGE_LAZY_WB", true);
 DELTA_OPTION(bool, kCsTruth, "DELTA_GPU_CS_TRUTH", true);
-DELTA_OPTION(bool, kCsMergeOverlap, "DELTA_GPU_CS_MERGE_OVERLAP", true);
-DELTA_OPTION(bool, kCsKeepOverlap, "DELTA_GPU_CS_KEEP_OVERLAP", true);
 DELTA_OPTION(u32, kCsBatchCap, "DELTA_GPU_CS_BATCH_CAP", 8);
 DELTA_OPTION(bool, kCsTexBridgeTrace, "DELTA_GPU_CS_TEXBRIDGE_TRACE", false);
 DELTA_OPTION(u64, kCsFlushTrace, "DELTA_GPU_CSFLUSHTRACE", 0);
@@ -118,7 +115,7 @@ rhi::BindGroupLayout* CsSetLayout(u32 num_res,
 rhi::PipelineLayout* CsPipelineLayout(rhi::BindGroupLayout* set_layout) {
   rhi::PipelineLayoutDesc desc;
   desc.groups = {set_layout};
-  desc.push_constant_bytes = 64 * 4;
+  desc.push_constant_bytes = gcn::kCsPushBytes;
   desc.push_constant_stages = rhi::kStageCompute;
   return Device().CreatePipelineLayout(desc);
 }
@@ -186,8 +183,9 @@ u64 PrebuiltKey(const base::Vector<u32>& spirv,
                 int guest_memory_binding) {
   u64 h = 1469598103934665603ull;
   for (u32 w : spirv)
-    h = (h ^ w) * 1099511628211ull;
-  return HashWord(HashWord(h, num_res), static_cast<u32>(guest_memory_binding));
+    h = hash::Fnv1a64Mix(h, w);
+  return hash::Fnv1a64Mix(hash::Fnv1a64Mix(h, num_res),
+                          static_cast<u32>(guest_memory_binding));
 }
 
 CsPipe* GetCsPipe(const ComputeInfo& ci) {

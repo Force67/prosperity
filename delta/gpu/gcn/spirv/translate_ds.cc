@@ -14,7 +14,6 @@
 // that is private to the invocation (graphics-stage LDS) just loads, computes
 // and stores.
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 #include "base/arch.h"
 
@@ -1450,4 +1449,3 @@ void EmitDs(Translator& t, const Inst& inst, StageContext& sc) {
 
 }  // namespace gpu::gcn
 
-#endif

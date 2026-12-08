@@ -34,7 +34,6 @@ DELTA_OPTION(bool, kGpuEudfail, "DELTA_GPU_EUDFAIL", false);
 DELTA_OPTION(bool, kGpuEudtrace, "DELTA_GPU_EUDTRACE", false);
 DELTA_OPTION(bool, kGpuTilehist, "DELTA_GPU_TILEHIST", false);
 DELTA_OPTION(bool, kTrace, "DELTA_GPU_TRACE", false);
-DELTA_OPTION(u64, kSotcCompositeRt, "DELTA_GPU_SOTC_COMPOSITE_RT", 0);
 DELTA_OPTION(u64, kTexSrc, "DELTA_GPU_TEXSRC", 0);
 DELTA_OPTION(u64, kTscan, "DELTA_GPU_TSCAN", 0);
 DELTA_OPTION(const char*, kMemFind, "DELTA_GPU_MEMFIND", nullptr);
@@ -81,7 +80,7 @@ u64 ScanForDescriptor(u64 want_base) {
   while (std::fgets(line, sizeof(line), maps)) {
     u64 lo = 0, hi = 0;
     char perms[8] = {};
-    if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3)
+    if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3)
       continue;
     if (perms[0] != 'r' || lo < kGuestLo || hi > kGuestHi || hi <= lo)
       continue;
@@ -141,7 +140,7 @@ void ScanForDwords(const char* spec) {
   while (std::fgets(line, sizeof(line), maps)) {
     u64 lo = 0, hi = 0;
     char perms[8] = {};
-    if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3)
+    if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3)
       continue;
     if (perms[0] != 'r' || lo < kGuestLo || hi > kGuestHi || hi <= lo)
       continue;
@@ -182,7 +181,7 @@ void ScanForQuadColumns(u32 stride) {
   while (std::fgets(line, sizeof(line), maps)) {
     u64 lo = 0, hi = 0;
     char perms[8] = {};
-    if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3)
+    if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3)
       continue;
     if (perms[0] != 'r' || lo < kGuestLo || hi > kGuestHi || hi <= lo)
       continue;
@@ -1603,7 +1602,7 @@ void TrackTextures(base::Vector<TImage>& result,
   const MimgBindingPlan& plan = cached.plan;
 
   const bool own = trace || kGpuEudtrace || kTwatch || kNullWatch || kNullDis ||
-                   kTscan || kArenaProbe || kSotcCompositeRt || kTexSrc;
+                   kTscan || kArenaProbe || kTexSrc;
   const auto consume = [&](const Inst& inst, auto& eval, u32) {
     if (inst.enc != Enc::kMimg)
       return;
@@ -1757,46 +1756,6 @@ void TrackTextures(base::Vector<TImage>& result,
           }
         }
         break;
-      }
-    }
-    if (code_base == 0x80720da900 && binding == 0 && t.null_descriptor &&
-        kSotcCompositeRt) {
-      const u64 base = kSotcCompositeRt;
-      const u32 descriptor[8] = {
-          static_cast<u32>(base >> 8),
-          static_cast<u32>((base >> 40) & 0x3f) | 0x1c400000,
-          ((270 - 1) << 14) | (960 - 1),
-          0x94000fac,
-          (1024 - 1) << 13,
-          0,
-          0,
-          0,
-      };
-      t = DecodeTImage(descriptor);
-      t.src = eval.src[srsrc];
-      const u64 descriptor_at = eval.src[srsrc];
-      const u64 style_at = eval.src[16];
-      if (GuestRange(style_at - 4, 12)) {
-        auto* style = reinterpret_cast<u32*>(style_at - 4);
-        style[0] = 0x3f800000;
-        style[1] = 0x3f000000;
-        style[2] = 0x42000000;
-      }
-      if (GuestRange(descriptor_at - 32, 20)) {
-        auto* outline = reinterpret_cast<u32*>(descriptor_at - 32);
-        outline[0] = 0;
-        outline[1] = 0;
-        outline[2] = 0;
-        outline[3] = 0x3f800000;
-        outline[4] = 0;
-      }
-      static bool announced = false;
-      if (!announced) {
-        announced = true;
-        BASE_LOGI("sotc-composite",
-                  "substituted null T# with {:#x} 960x270 "
-                  "valid={:d}",
-                  static_cast<unsigned long>(base), t.valid);
       }
     }
     if (eval.trace)

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "hash/fnv.h"
 #include "options/options.h"
 
 #include "base/algorithm.h"
@@ -127,7 +128,7 @@ struct TexKey {
 struct TexKeyHash {
   size_t operator()(const TexKey& k) const {
     u64 h = 1469598103934665603ull;
-    auto mix = [&h](u64 v) { h = (h ^ v) * 1099511628211ull; };
+    auto mix = [&h](u64 v) { h = hash::Fnv1a64Mix(h, v); };
     mix(k.base);
     mix((u64(k.w) << 32) | k.h);
     mix((u64(k.dfmt) << 32) | k.nfmt);
@@ -368,7 +369,7 @@ MemStat StatGuest(u64 base, u64 bytes) {
   u64 h = 1469598103934665603ull;
   const u64 step = probe > 65536 ? probe / 65536 : 1;
   for (u64 i = 0; i < probe; i += step) {
-    h = (h ^ p[i]) * 1099511628211ull;
+    h = hash::Fnv1a64Mix(h, p[i]);
     s.nonzero += p[i] != 0;
     s.sampled++;
   }
@@ -421,7 +422,7 @@ u64 GuestCodeHash(u64 addr, u32* out_dwords) {
   for (u32 i = 0; i < 8192; i++) {
     if (!gpu::IsReadableRange(addr + i * 4ull, 4))
       break;
-    h = (h ^ code[i]) * 1099511628211ull;
+    h = hash::Fnv1a64Mix(h, code[i]);
     if (out_dwords)
       *out_dwords = i + 1;
     if (code[i] == 0xBF810000u)
@@ -433,7 +434,7 @@ u64 GuestCodeHash(u64 addr, u32* out_dwords) {
 u64 SpirvHash(const base::Vector<u32>& spirv) {
   u64 h = 1469598103934665603ull;
   for (u32 w : spirv)
-    h = (h ^ w) * 1099511628211ull;
+    h = hash::Fnv1a64Mix(h, w);
   return h;
 }
 
@@ -1522,7 +1523,7 @@ void DumpMeshProbe() {
   };
   std::fprintf(f,
                "# %zu invocations, %u torn, %u past the %u-slot capacity\n",
-               entries.size(), torn,
+               static_cast<size_t>(entries.size()), torn,
                allocated > slots ? allocated - slots : 0u,
                gcn::kMeshProbeSlots);
   const u32* prev = nullptr;

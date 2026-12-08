@@ -182,7 +182,13 @@ bool Dispatch(const Slot& slot,
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
   const gpu::gcn::RecompiledCs probe =
-      gpu::gcn::RecompileCompute(slot.code, kLanes, 1, 1, user_sgpr, 0, 0);
+      gpu::gcn::RecompileCompute({.cs_code = slot.code,
+                                  .num_thread_x = kLanes,
+                                  .num_thread_y = 1,
+                                  .num_thread_z = 1,
+                                  .user_sgpr = user_sgpr,
+                                  .tgid_enable = 0,
+                                  .lds_dwords = 0});
   EXPECT_TRUE(probe.ok);
   EXPECT_GE(probe.guest_memory_binding, 0);
   if (probe.ok) {

@@ -6,45 +6,6 @@
 #include "base/arch.h"
 #include "guest/session.h"
 
-#ifndef DELTA_HAVE_SPIRV_BACKEND
-namespace gpu::gcn {
-bool RecompileSpirv(const u32*,
-                    const u32*,
-                    const u32*,
-                    const u32*,
-                    u32,
-                    const u32*,
-                    u32,
-                    u32,
-                    u32,
-                    u32,
-                    u32,
-                    u32,
-                    bool,
-                    const GsPipeline*,
-                    u32,
-                    u32,
-                    u32,
-                    Recompiled&) {
-  return false;
-}
-bool RecompileComputeSpirv(const u32*,
-                           u32,
-                           u32,
-                           u32,
-                           u32,
-                           u32,
-                           u32,
-                           u64,
-                           u64,
-                           u64,
-                           u64,
-                           const base::Vector<u32>&,
-                           RecompiledCs&) {
-  return false;
-}
-}  // namespace gpu::gcn
-#else
 
 #include <cstdio>
 #include <cstdlib>
@@ -65,28 +26,27 @@ bool RecompileComputeSpirv(const u32*,
 #include "base/memory/move.h"
 #include "base/strings/string_ref.h"
 #include "base/strings/xstring.h"
+#include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/gcn_audit.h"
 #include "gpu/gcn/gcn_disasm.h"
 #include "gpu/gcn/spirv/spv_post.h"
 #include "gpu/gcn/spirv/translate_f64.h"
 #include "gpu/gcn/spirv/translator.h"
+#include "gpu/gcn/translate_options.h"
+#include "hash/fnv.h"
 #include "options/options.h"
 
 namespace {
-DELTA_OPTION(u32, kCfgMaxIter, "DELTA_GPU_CFG_MAXITER", 16384);
 DELTA_OPTION(bool, kVertexInputByV0, "DELTA_GPU_VERTEX_INPUT_BY_V0", true);
 DELTA_OPTION(const char*, kShDisAddr, "DELTA_GPU_SHDIS_ADDR", nullptr);
-DELTA_OPTION(bool, kGpuNokill, "DELTA_GPU_NOKILL", false);
 // Debug: the probed PS (DELTA_GPU_PROBE_PS) discards every pixel.
 DELTA_OPTION(bool, kGpuPsKillAll, "DELTA_GPU_PS_KILLALL", false);
 DELTA_OPTION(const char*, kProbePs, "DELTA_GPU_PROBE_PS", nullptr);
 DELTA_OPTION(bool, kGpuPswhite, "DELTA_GPU_PSWHITE", false);
 DELTA_OPTION(bool, kProbeAlpha, "DELTA_GPU_PSPROBE_A", false);
-DELTA_OPTION(int, kGpuPstex, "DELTA_GPU_PSTEX", 0);
 DELTA_OPTION(float, kGpuPstexScale, "DELTA_GPU_PSTEXSCALE", 1.f);
 DELTA_OPTION(int, kGpuPsattr, "DELTA_GPU_PSATTR", 0);
 DELTA_OPTION(bool, kGpuPsreach, "DELTA_GPU_PSREACH", false);
-DELTA_OPTION(int, kGpuPsvgpr, "DELTA_GPU_PSVGPR", 0);
 DELTA_OPTION(u32, kGpuPsvgprAt, "DELTA_GPU_PSVGPR_AT", 0);
 DELTA_OPTION(bool, kGpuShdis, "DELTA_GPU_SHDIS", false);
 DELTA_OPTION(u64, kGcnCsVgprCs, "DELTA_GPU_GCN_CSVGPR_CS", 0);
@@ -103,11 +63,8 @@ DELTA_OPTION(bool, kVfetchAtPc, "DELTA_GPU_VFETCH_AT_PC", true);
 // Four arbitrary registers instead of four consecutive ones: "12,23,59,41"
 // (v<n>, or s<n - 1000> for n >= 1000).
 DELTA_OPTION(const char*, kGcnVsVgprList, "DELTA_GPU_GCN_VSVGPR_LIST", nullptr);
-DELTA_OPTION(bool, kGpuShtrace, "DELTA_GPU_SHTRACE", false);
 DELTA_OPTION(bool, kGpuSpirv, "DELTA_GPU_SPIRV", false);
 DELTA_OPTION(u64, kSpvDumpAddr, "DELTA_GPU_SPVDUMP_ADDR", 0);
-DELTA_OPTION(bool, kGpuSpirvCfg, "DELTA_GPU_SPIRV_CFG", false);
-DELTA_OPTION(bool, kGpuSpirvNoopt, "DELTA_GPU_SPIRV_NOOPT", false);
 DELTA_OPTION(bool, kGpuVsflipz, "DELTA_GPU_VSFLIPZ", false);
 DELTA_OPTION(bool, kGpuNoZRemap, "DELTA_GPU_NOZREMAP", false);
 DELTA_OPTION(float, kGpuVsForceZ, "DELTA_GPU_VSFORCEZ", 0.0f);
@@ -126,7 +83,7 @@ bool CodeMatches(const char* spec, const void* code) {
   const auto* dwords = static_cast<const u32*>(code);
   u64 h = 1469598103934665603ull;
   for (u32 i = 0; i < 8192 && code; i++) {
-    h = (h ^ dwords[i]) * 1099511628211ull;
+    h = hash::Fnv1a64Mix(h, dwords[i]);
     if (dwords[i] == 0xBF810000u)
       break;
   }
@@ -1259,7 +1216,7 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
 void CapturePsVgprs(Translator& t, const Inst& inst) {
   if (!t.probe_var || inst.pc != kGpuPsvgprAt.get())
     return;
-  const u32 first = static_cast<u32>(kGpuPsvgpr - 1);
+  const u32 first = static_cast<u32>(kGpuPsVgpr - 1);
   t.m.Store(t.probe_var,
             t.m.CompositeConstruct(t.t_v4, {t.VgF(first), t.VgF(first + 1),
                                             t.VgF(first + 2), t.F32(1.f)}));
@@ -2312,7 +2269,6 @@ LdsBarrierPlan PlanLdsBarriers(const Program& program,
 
 namespace {
 
-DELTA_OPTION(bool, kStructuredCfg, "DELTA_GPU_STRUCTURED_CFG", true);
 
 // Lowers a branchy program to structured SPIR-V: if/else at each conditional
 // branch, merging at its immediate post-dominator, and natural loops with
@@ -3329,9 +3285,6 @@ void EnableDsSwizzle(Translator& t, StageContext& sc, base::Vector<Id>& iface) {
 
 namespace {
 
-constexpr u32 kPsUserDataOffset = 64;
-constexpr u32 kPcBaseOffset = 128;
-
 u32 CbufBindingLimit(const Translator& t) {
   return t.indirect_cbufs ? kIndirectCbufBindings : kMaxCbufBindings;
 }
@@ -3349,31 +3302,6 @@ bool NeedsIndirectCbufs(const std::initializer_list<const Program*> programs) {
     total += static_cast<u32>(cbufs.size());
   }
   return total > kMaxCbufBindings;
-}
-
-Id DeclareUserData(Translator& t, u32 byte_offset) {
-  const Id words = t.m.TypeArray(t.t_u, 16);
-  t.m.Decorate(words, spv::Decoration::ArrayStride, {4});
-  Id block;
-  if (PushCodeBase()) {
-    block = t.m.TypeStruct({words, t.t_u, t.t_u});
-    const u32 base = kPcBaseOffset + (byte_offset ? 8u : 0u);
-    t.m.MemberDecorate(block, 1, spv::Decoration::Offset, {base});
-    t.m.MemberDecorate(block, 2, spv::Decoration::Offset, {base + 4});
-  } else {
-    block = t.m.TypeStruct({words});
-  }
-  t.m.Decorate(block, spv::Decoration::Block);
-  t.m.MemberDecorate(block, 0, spv::Decoration::Offset, {byte_offset});
-  const Id v =
-      t.m.Variable(t.m.TypePointer(spv::StorageClass::PushConstant, block),
-                   spv::StorageClass::PushConstant);
-  t.m.Name(v, "user_data");
-  if (PushCodeBase()) {
-    t.pc_base_var = v;
-    t.pc_base_member = 1;
-  }
-  return v;
 }
 
 void SeedUserData(Translator& t, Id user_data) {
@@ -3935,7 +3863,7 @@ bool TranslatePs(const Program& program,
 
   if (UsesDsSwizzle(program, reachable.data()))
     EnableDsSwizzle(t, sc, iface);
-  const Id user_data = DeclareUserData(t, kPsUserDataOffset);
+  const Id user_data = DeclareUserData(t, 1);
   if (sc.direct)
     DeclareDirectMemory(t, sc);
   DeclareGfxGuestMemory(t, sc, program, r);
@@ -3981,7 +3909,7 @@ bool TranslatePs(const Program& program,
                                         t.m.ConstNull(t.t_u));
   }
   const bool probe = ProbeThisPs(t);
-  if (kGpuPsvgpr > 0 && kGpuPsvgprAt && probe)
+  if (kGpuPsVgpr > 0 && kGpuPsvgprAt && probe)
     t.probe_var =
         t.m.Variable(t.m.TypePointer(spv::StorageClass::Private, t.t_v4),
                      spv::StorageClass::Private, t.m.ConstNull(t.t_v4));
@@ -4032,9 +3960,9 @@ bool TranslatePs(const Program& program,
     t.m.Store(PsColorOut(t, sc, 0), t.m.Load(t.t_v4, in));
   }
 
-  if (kGpuPsvgpr > 0 && probe && has_color_export && (sc.mrt_bound_mask & 1u) &&
+  if (kGpuPsVgpr > 0 && probe && has_color_export && (sc.mrt_bound_mask & 1u) &&
       !(sc.mrt_uint_mask & 1u)) {
-    const u32 first = static_cast<u32>(kGpuPsvgpr - 1);
+    const u32 first = static_cast<u32>(kGpuPsVgpr - 1);
     const Id v = t.probe_var ? t.m.Load(t.t_v4, t.probe_var)
                              : t.m.CompositeConstruct(
                                    t.t_v4, {t.VgF(first), t.VgF(first + 1),
@@ -4072,15 +4000,6 @@ bool TranslatePs(const Program& program,
   return true;
 }
 
-bool TranslateDepthOnlyPs(Translator& t) {
-  const Id main_fn = t.m.BeginFunction(t.t_void, t.t_fn);
-  t.m.ReturnVoid();
-  t.m.EndFunction();
-  t.m.EntryPoint(spv::ExecutionModel::Fragment, main_fn, "main", {});
-  t.m.ExecMode(main_fn, spv::ExecutionMode::OriginUpperLeft);
-  return true;
-}
-
 namespace {
 bool NativeMimgForm(u32 op) {
   switch (op) {
@@ -4115,11 +4034,7 @@ u64 NativeImageCandidates(const Program& program,
     (NativeMimgForm(op) && plain ? ok : bad) |= 1ull << it->second;
     (((w >> 14) & 1) ? da : flat) |= 1ull << it->second;
   }
-  u64 out = ok & ~bad & ~(da & flat);
-  for (const CsResource& res : r.resources)
-    if (res.binding < 64 && (res.kind != 1 || res.written ||
-                             res.runtime_image || res.runtime_address))
-      out &= ~(1ull << res.binding);
+  const u64 out = DropUnsampledResources(r, ok & ~bad & ~(da & flat));
   *arrayed = out & da;
   return out;
 }
@@ -4221,69 +4136,16 @@ bool TranslateCs(const Program& program,
   }
 
   t.InitTypes(&program);
-  const Id t_run = t.m.TypeRuntimeArray(t.t_u);
-  t.m.Decorate(t_run, spv::Decoration::ArrayStride, {4});
-  const Id t_buf = t.m.TypeStruct({t_run});
-  t.m.Decorate(t_buf, spv::Decoration::Block);
-  t.m.MemberDecorate(t_buf, 0, spv::Decoration::Offset, {0});
-  const Id p_buf = t.m.TypePointer(spv::StorageClass::StorageBuffer, t_buf);
-  sc.cs_ssbo.resize(r.resources.size());
-  for (const CsResource& res : r.resources) {
-    const Id v = t.m.Variable(p_buf, spv::StorageClass::StorageBuffer);
-    t.m.Decorate(v, spv::Decoration::DescriptorSet, {0});
-    t.m.Decorate(v, spv::Decoration::Binding, {res.binding});
-    t.m.Name(v, "buf" + base::ToString(res.binding));
-    sc.cs_ssbo[res.binding] = v;
-  }
-  if (r.gds_binding >= 0) {
-    const Id v = t.m.Variable(p_buf, spv::StorageClass::StorageBuffer);
-    t.m.Decorate(v, spv::Decoration::DescriptorSet, {0});
-    t.m.Decorate(v, spv::Decoration::Binding,
-                 {static_cast<u32>(r.gds_binding)});
-    t.m.Name(v, "gds");
-    sc.gds_var = v;
-  }
-
-  if (sc.lds_dwords) {
-    // Undecorated: a same-length array type elsewhere (push constants) carries
-    // an ArrayStride, which Workgroup storage must not.
-    const Id lds_arr = t.m.TypeArrayUndecorated(t.t_u, sc.lds_dwords);
-    sc.lds_var =
-        t.m.Variable(t.m.TypePointer(spv::StorageClass::Workgroup, lds_arr),
-                     spv::StorageClass::Workgroup);
-    t.m.Name(sc.lds_var, "lds");
-  }
+  DeclareCsBuffers(t, sc, r);
+  DeclareCsLds(t, sc);
   if (uses_flat) {
     r.guest_memory_binding = static_cast<int>(r.resources.size()) +
                              (r.gds_binding >= 0 ? 1 : 0);
     DeclareGuestMemory(t, sc, static_cast<u32>(r.guest_memory_binding));
   }
-
-  constexpr u32 kUdWords = 16;
-  constexpr u32 kBoundWords = 48;
-  const Id t_arr16 = t.m.TypeArray(t.t_u, kUdWords);
-  t.m.Decorate(t_arr16, spv::Decoration::ArrayStride, {4});
-  const Id t_bounds = t.m.TypeArray(t.t_u, kBoundWords);
-  t.m.Decorate(t_bounds, spv::Decoration::ArrayStride, {4});
-  const Id t_pc = t.m.TypeStruct({t_arr16, t_bounds});
-  t.m.Decorate(t_pc, spv::Decoration::Block);
-  t.m.MemberDecorate(t_pc, 0, spv::Decoration::Offset, {0});
-  t.m.MemberDecorate(t_pc, 1, spv::Decoration::Offset, {4 * kUdWords});
-  const Id pc_var =
-      t.m.Variable(t.m.TypePointer(spv::StorageClass::PushConstant, t_pc),
-                   spv::StorageClass::PushConstant);
-  t.m.Name(pc_var, "user_data");
-  sc.cs_bounds_var = pc_var;
-
-  const Id t_uv3 = t.m.TypeVec(t.t_u, 3);
-  const Id p_in_v3 = t.m.TypePointer(spv::StorageClass::Input, t_uv3);
-  const Id local_id = t.m.Variable(p_in_v3, spv::StorageClass::Input);
-  t.m.Decorate(local_id, spv::Decoration::BuiltIn,
-               {static_cast<u32>(spv::BuiltIn::LocalInvocationId)});
-  const Id group_id = t.m.Variable(p_in_v3, spv::StorageClass::Input);
-  t.m.Decorate(group_id, spv::Decoration::BuiltIn,
-               {static_cast<u32>(spv::BuiltIn::WorkgroupId)});
-  base::Vector<Id> iface{local_id, group_id};
+  const Id pc_var = DeclareCsPushBlock(t, sc);
+  const CsBuiltins builtins = DeclareCsBuiltins(t);
+  base::Vector<Id> iface{builtins.local_id, builtins.group_id};
   const u32 threads = threads_per_group;
   if (uses_cross_lane && HasControlFlow(program) && threads <= kGcnWave &&
       threads > HostSubgroupSize())
@@ -4325,23 +4187,11 @@ bool TranslateCs(const Program& program,
 
   const Id main_fn = t.m.BeginFunction(t.t_void, t.t_fn);
   sc.main_fn = main_fn;
-  const Id p_pc_u = t.m.TypePointer(spv::StorageClass::PushConstant, t.t_u);
-  for (u32 i = 0; i < 16; i++)
-    t.SetSg(i, t.m.Load(t.t_u,
-                        t.m.AccessChain(p_pc_u, pc_var, {t.U32(0), t.U32(i)})));
+  SeedCsUserData(t, pc_var, builtins.group_id, user_sgpr, tgid_enable);
   const Id p_in_u = t.m.TypePointer(spv::StorageClass::Input, t.t_u);
-  const auto group_comp = [&](u32 c) {
-    return t.m.Load(t.t_u, t.m.AccessChain(p_in_u, group_id, {t.U32(c)}));
-  };
-  u32 sg = user_sgpr;
-  if ((tgid_enable & 1) && sg < 106)
-    t.SetSg(sg++, group_comp(0));
-  if ((tgid_enable & 2) && sg < 106)
-    t.SetSg(sg++, group_comp(1));
-  if ((tgid_enable & 4) && sg < 106)
-    t.SetSg(sg++, group_comp(2));
   for (u32 c = 0; c < 3; c++)
-    t.SetVg(c, t.m.Load(t.t_u, t.m.AccessChain(p_in_u, local_id, {t.U32(c)})));
+    t.SetVg(c, t.m.Load(t.t_u, t.m.AccessChain(p_in_u, builtins.local_id,
+                                               {t.U32(c)})));
   if (t.xchg_var) {
     const Id index = t.m.Load(t.t_u, t.xchg_index);
     t.xchg_index = index;
@@ -4364,16 +4214,7 @@ bool TranslateCs(const Program& program,
   EmitCfg(t, program, sc, reachable.data());
   if (sc.cs_unsupported)
     return false;
-  t.m.ReturnVoid();
-  t.m.EndFunction();
-  t.m.EntryPoint(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
-  t.m.ExecMode(
-      main_fn, spv::ExecutionMode::LocalSize,
-      {num_thread_x ? num_thread_x : 1, num_thread_y ? num_thread_y : 1,
-       num_thread_z ? num_thread_z : 1});
-  r.local_size[0] = num_thread_x ? num_thread_x : 1;
-  r.local_size[1] = num_thread_y ? num_thread_y : 1;
-  r.local_size[2] = num_thread_z ? num_thread_z : 1;
+  FinishCs(t, main_fn, iface, num_thread_x, num_thread_y, num_thread_z, r);
   return true;
 }
 
@@ -4403,10 +4244,6 @@ void MaybeDumpByAddr(const char* tag,
   dumped = true;
   BASE_LOGI("shdis", "@{}:", code);
   DumpProgram(tag, program);
-}
-
-bool NoOpt() {
-  return kGpuSpirvNoopt;
 }
 
 base::String PlanSummaryGfx(const Recompiled& r, bool ps) {
@@ -4556,24 +4393,11 @@ base::Vector<u32> EmitRectListGeometry(u32 num_params,
   return m.Assemble();
 }
 
-bool RecompileSpirv(const u32* vs_code,
-                    const u32* ps_code,
-                    const u32* vs_user_data,
-                    const u32* ps_user_data,
-                    u32 ps_input_ena,
-                    const u32* ps_in_cntl,
-                    u32 ps_num_interp,
-                    u32 tex_3d_mask,
-                    u32 tex_1d_mask,
-                    u32 tex_uint_mask,
-                    u32 mrt_uint_mask,
-                    u32 mrt_bound_mask,
-                    bool gl_clip_space,
-                    const GsPipeline* gs,
-                    u64 int_attr_mask,
-                    u32 col_format,
-                    u32 tex_cube_mask,
-                    Recompiled& r) {
+bool RecompileSpirv(const GfxShaderInputs& in, Recompiled& r) {
+  const auto [vs_code, ps_code, vs_user_data, ps_user_data, ps_input_ena,
+              ps_in_cntl, ps_num_interp, tex_3d_mask, tex_1d_mask,
+              tex_uint_mask, mrt_uint_mask, mrt_bound_mask, gl_clip_space, gs,
+              int_attr_mask, col_format, tex_cube_mask] = in;
   if (!vs_code || !vs_user_data || !ps_user_data)
     return false;
   if (gs && (!gs->es_code || !gs->gs_code || !gs->es_user_data))
@@ -4744,41 +4568,23 @@ bool RecompileSpirv(const u32* vs_code,
   if (!gs)
     gs_words = EmitRectListGeometry(r.num_params, flat_params);
   base::String err;
-  if (NoOpt()) {
-    if (!spirv::Validate(vs, &err)) {
-      BASE_LOGI("gcnspv", "VS invalid @{}: {}",
-                static_cast<const void*>(vs_code), err.c_str());
-      return false;
-    }
-    if (!spirv::Validate(ps, &err)) {
-      BASE_LOGI("gcnspv", "PS invalid @{}: {}",
-                static_cast<const void*>(ps_code), err.c_str());
-      return false;
-    }
-    if (!spirv::Validate(gs_words, &err)) {
-      BASE_LOGI("gcnspv", "GS invalid: {}", err.c_str());
-      return false;
-    }
-    r.vs_spirv = vs;
-    r.gs_spirv = gs_words;
-    r.fs_spirv = ps;
-  } else {
+  if (!kGpuSpirvNoopt) {
     spirv::Prefetch(ps);
     spirv::Prefetch(gs_words);
-    if (!spirv::Finalize(vs, &r.vs_spirv, &err)) {
-      BASE_LOGI("gcnspv", "VS invalid @{}: {}",
-                static_cast<const void*>(vs_code), err.c_str());
-      return false;
-    }
-    if (!spirv::Finalize(ps, &r.fs_spirv, &err)) {
-      BASE_LOGI("gcnspv", "PS invalid @{}: {}",
-                static_cast<const void*>(ps_code), err.c_str());
-      return false;
-    }
-    if (!spirv::Finalize(gs_words, &r.gs_spirv, &err)) {
-      BASE_LOGI("gcnspv", "GS invalid: {}", err.c_str());
-      return false;
-    }
+  }
+  if (!spirv::FinalizeOrValidate(vs, &r.vs_spirv, &err)) {
+    BASE_LOGI("gcnspv", "VS invalid @{}: {}", static_cast<const void*>(vs_code),
+              err.c_str());
+    return false;
+  }
+  if (!spirv::FinalizeOrValidate(ps, &r.fs_spirv, &err)) {
+    BASE_LOGI("gcnspv", "PS invalid @{}: {}", static_cast<const void*>(ps_code),
+              err.c_str());
+    return false;
+  }
+  if (!spirv::FinalizeOrValidate(gs_words, &r.gs_spirv, &err)) {
+    BASE_LOGI("gcnspv", "GS invalid: {}", err.c_str());
+    return false;
   }
   r.ok = !r.vs_spirv.empty() && !r.gs_spirv.empty() && !r.fs_spirv.empty();
 
@@ -4814,19 +4620,10 @@ bool RecompileSpirv(const u32* vs_code,
   return r.ok;
 }
 
-bool RecompileComputeSpirv(const u32* cs_code,
-                           u32 num_thread_x,
-                           u32 num_thread_y,
-                           u32 num_thread_z,
-                           u32 user_sgpr,
-                           u32 tgid_enable,
-                           u32 lds_dwords,
-                           u64 native_mask,
-                           u64 uint_mask,
-                           u64 shared_mask,
-                           u64 cube_mask,
-                           const base::Vector<u32>& formats,
-                           RecompiledCs& r) {
+bool RecompileComputeSpirv(const CsShaderInputs& in, RecompiledCs& r) {
+  const auto& [cs_code, num_thread_x, num_thread_y, num_thread_z, user_sgpr,
+               tgid_enable, lds_dwords, native_mask, uint_mask, shared_mask,
+               cube_mask, formats] = in;
   if (!cs_code)
     return false;
   const Program program = DecodeShader(cs_code, 2048);
@@ -4868,14 +4665,7 @@ bool RecompileComputeSpirv(const u32* cs_code,
     return false;
   }
   base::String err;
-  if (NoOpt()) {
-    if (!spirv::Validate(spv_bin, &err)) {
-      BASE_LOGI("gcnspv", "CS invalid @{}: {}",
-                static_cast<const void*>(cs_code), err.c_str());
-      return false;
-    }
-    tmp.spirv = spv_bin;
-  } else if (!spirv::Finalize(spv_bin, &tmp.spirv, &err)) {
+  if (!spirv::FinalizeOrValidate(spv_bin, &tmp.spirv, &err)) {
     BASE_LOGI("gcnspv", "CS invalid @{}: {}", static_cast<const void*>(cs_code),
               err.c_str());
     return false;
@@ -4889,4 +4679,3 @@ bool RecompileComputeSpirv(const u32* cs_code,
 
 }  // namespace gpu::gcn
 
-#endif

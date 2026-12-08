@@ -9,6 +9,7 @@
 #include "gpu/gcn/gcn_detile.h"
 #include "gpu/guest_memory.h"
 #include "gpu/ps5/rdna/rdna_inline.h"
+#include "gpu/gcn/translate_options.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +30,6 @@
 #include "options/options.h"
 
 namespace {
-DELTA_OPTION(bool, kAgcTrace, "DELTA_AGC_TRACE", false);
 DELTA_OPTION(bool, kDbg, "DELTA_AGC_RESTRACE", false);
 DELTA_OPTION(bool, kGpuSwcensus, "DELTA_GPU_SWCENSUS", false);
 DELTA_OPTION(bool, kGpuTexresolve, "DELTA_GPU_TEXRESOLVE", false);
@@ -1491,13 +1491,11 @@ TImage DecodeTImage(const u32* d, bool r128) {
   const bool valid_mips = t.base_mip <= last_level && last_level < max_levels &&
                           t.base_mip + t.view_mips <= t.mip_levels;
   const bool valid_word4 = r128 || !(d[4] & 0xe000c000u);
-  const bool valid_compression = true;
   const bool valid_compact_type =
       !r128 || t.type == 8 || t.type == 9 || t.type == 14;
   t.valid = InGuest(t.base) && t.dfmt && t.width <= 16384 &&
             t.height <= 16384 && t.layers <= 16384 && valid_array &&
-            valid_mips && valid_word4 && valid_compression &&
-            valid_compact_type;
+            valid_mips && valid_word4 && valid_compact_type;
   return t;
 }
 

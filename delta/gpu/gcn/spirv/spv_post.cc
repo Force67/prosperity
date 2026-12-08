@@ -2,13 +2,13 @@
  * PS4Delta : PS4 emulation and research project
  */
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
-
 #include "gpu/gcn/spirv/spv_post.h"
-#include "gpu/gcn/spirv/spv_opt.h"
 #include "base/arch.h"
 #include "gpu/gcn/gcn_translate.h"
+#include "gpu/gcn/spirv/spv_opt.h"
+#include "gpu/gcn/translate_options.h"
 #include "gpu/gpu_perf.h"
+#include "hash/fnv.h"
 #include "memory_debug/memory_debug.h"
 #include "ui/shader_activity.h"
 
@@ -57,6 +57,17 @@ bool Validate(const base::Vector<u32>& spv, base::String* err) {
   return CheckModule(spv, err);
 }
 
+bool FinalizeOrValidate(const base::Vector<u32>& spv,
+                        base::Vector<u32>* out,
+                        base::String* err) {
+  if (!kGpuSpirvNoopt)
+    return Finalize(spv, out, err);
+  if (!Validate(spv, err))
+    return false;
+  *out = spv;
+  return true;
+}
+
 namespace {
 // Validate + Optimize over one parse.
 bool CheckAndOptimize(const base::Vector<u32>& spv,
@@ -86,14 +97,10 @@ constexpr u32 kCacheGeneration = 6;
 
 u64 HashWords(const base::Vector<u32>& w) {
   u64 h = 1469598103934665603ull;
-  for (u32 x : w) {
-    h ^= x;
-    h *= 1099511628211ull;
-  }
-  h ^= kCacheGeneration;
-  h *= 1099511628211ull;
-  h ^= kOptLevel.get();
-  h *= 1099511628211ull;
+  for (u32 x : w)
+    h = hash::Fnv1a64Mix(h, x);
+  h = hash::Fnv1a64Mix(h, kCacheGeneration);
+  h = hash::Fnv1a64Mix(h, kOptLevel.get());
   return h;
 }
 
@@ -410,20 +417,13 @@ bool Finalize(const base::Vector<u32>& spv,
 
 }  // namespace gpu::gcn::spirv
 
-#endif
 
 namespace gpu::gcn {
 void ResetShaderWork() {
-#ifdef DELTA_HAVE_SPIRV_BACKEND
   spirv::ResetPrefetch();
-#endif
 }
 
 void PostShaderWork(base::Function<void()> job) {
-#ifdef DELTA_HAVE_SPIRV_BACKEND
   spirv::PipelinePool().Post(base::move(job));
-#else
-  job();
-#endif
 }
 }  // namespace gpu::gcn

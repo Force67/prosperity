@@ -5,7 +5,6 @@
 
 #include "gpu/gcn/spirv/translate_f64.h"
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 namespace gpu::gcn {
 namespace {
@@ -41,7 +40,6 @@ class Wide {
   Id LOr(Id a, Id b) { return t.m.Emit(Op::OpLogicalOr, t.t_bool, {a, b}); }
   Id LNot(Id a) { return t.m.Emit(Op::OpLogicalNot, t.t_bool, {a}); }
   Id LAnd(Id a, Id b) { return t.LAnd(a, b); }
-  Id Ne(Id a, Id b) { return t.m.Emit(Op::OpINotEqual, t.t_bool, {a, b}); }
   Id Ugt(Id a, Id b) { return t.m.Emit(Op::OpUGreaterThan, t.t_bool, {a, b}); }
   Id Slt(Id a, Id b) {
     return t.m.Emit(Op::OpSLessThan, t.t_bool,
@@ -59,10 +57,6 @@ class Wide {
   Id Clz32(Id v) {
     return Sel(t.IsZero(v), U(32), t.Sub(U(31), Msb(v)));
   }
-
-  // Shifts by any amount (counts of 32 or more shift everything out).
-  Id ShlW(Id x, Id n) { return Sel(t.Uge(n, U(32)), U(0), t.Shl(x, n)); }
-  Id ShrW(Id x, Id n) { return Sel(t.Uge(n, U(32)), U(0), t.Shr(x, n)); }
 
   // --- 64-bit ---
   Bits64 Make(u64 v) {
@@ -1272,4 +1266,3 @@ Id DivFmasF32(Translator& t, Id s0, Id s1, Id s2, Id vcc_flag) {
 
 }  // namespace gpu::gcn
 
-#endif

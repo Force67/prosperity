@@ -10,13 +10,14 @@
 #include "base/math/value_bounds.h"
 #include "base/strings/format.h"
 #include "gpu/gcn/gcn_resource.h"
+#include "gpu/gcn/utility_shaders.h"
 #include "gpu/guest_page_table.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/image/guest_format.h"
-#include "gpu/render/hash.h"
 #include "gpu/render/image/render_target.h"
 #include "gpu/render/image/texture_cache.h"
 #include "guest/session.h"
+#include "hash/fnv.h"
 
 namespace gpu::render {
 
@@ -96,7 +97,8 @@ bool CsSupplyTextureParts(u64 base,
   static Memo memo[256];
   Memo& checked = memo[((base >> 9) ^ (base >> 18) ^ tiled.size) & 255];
   const u64 key =
-      HashWord(HashWord(TileTableKey(tiled, tiled, false, false), w), h);
+      hash::Fnv1a64Mix(
+          hash::Fnv1a64Mix(TileTableKey(tiled, tiled, false, false), w), h);
   const u64 epoch = TextureEpoch();
   if (seq && checked.base == base && checked.layout == key &&
       checked.epoch == epoch && checked.frame == g_frame.num &&
@@ -117,7 +119,7 @@ bool CsSupplyTextureParts(u64 base,
         !e.staged_clean)
       return false;
     cursor = hi;
-    revision = HashWord(HashWord(revision, part), e.write_seq);
+    revision = hash::Fnv1a64Mix(hash::Fnv1a64Mix(revision, part), e.write_seq);
   }
   if (cursor != base + tiled.size)
     return false;
@@ -383,7 +385,6 @@ bool CsSupplyTexture(u64 base,
 
 DELTA_OPTION(bool, kCsBufBridge, "DELTA_GPU_CS_BUF_BRIDGE", true);
 DELTA_OPTION(bool, kCsVtxBridge, "DELTA_GPU_CS_VTX_BRIDGE", true);
-DELTA_OPTION(bool, kBufMemo, "DELTA_GPU_BUFMEMO", true);
 
 }  // namespace gpu::render
 
@@ -401,7 +402,7 @@ CsRange* BufferSource(u64 base, u64 bytes, u64* range_base) {
   static Memo memo[512];
   Memo& m = memo[((base >> 4) ^ (base >> 16) ^ bytes) & 511];
   const u64 epoch = TextureEpoch();
-  if (!kBufMemo || m.epoch != epoch || m.base != base || m.bytes != bytes) {
+  if (m.epoch != epoch || m.base != base || m.bytes != bytes) {
     u64 found_base = 0;
     CsRange* found = BufferSourceUncached(base, bytes, &found_base);
     m = {base, bytes, epoch, found_base, found};
@@ -737,7 +738,7 @@ bool GatherDrawBuffer(u64 base,
   static int frame = -1;
   static const guest::SessionReset reset_gathered([] {
     for (Arena& a : arenas) {
-      if (a.buffer)
+      if (a.buffer && HasDevice())
         Device().Destroy(a.buffer);
       a = {};
     }
@@ -1203,11 +1204,7 @@ bool CsClearPredicate(u64 address,
   }
   if (!p.tried) {
     p.tried = true;
-#ifdef DELTA_HAVE_SPIRV_BACKEND
     const auto code = gcn::BuildClearPredicateShader();
-#else
-    const base::Vector<u32> code;
-#endif
     rhi::BindGroupLayoutDesc set;
     for (u32 i = 0; i < 2; i++)
       set.bindings.push_back(

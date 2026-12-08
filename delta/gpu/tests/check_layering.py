@@ -41,13 +41,14 @@ ALLOWED = {
     # gpu/ps4/pm4.h: AGC command streams are PM4-framed, the packet framing
     # header is shared with the PS4 path.
     'ps5': ('gpu/ps5/', 'gpu/gcn/', 'gpu/ps4/pm4.h', 'gpu/render/', *ROOT_HEADERS),
-    # The guest renderer: API-free, on the rhi. The gcn allowance is the three
+    # The guest renderer: API-free, on the rhi. The gcn allowance is the
     # headers it consumes (recompiled-program types, resource sharps, the
-    # detiler), not the directory. Backends are reachable only through their
+    # detiler, its own utility shaders), not the directory. Backends are reachable only through their
     # factory headers, which backend.cc alone includes.
     'render': ('gpu/render/', 'gpu/rhi/', 'gpu/shaders/', *ROOT_HEADERS,
                'gpu/gcn/gcn_translate.h', 'gpu/gcn/gcn_detile.h',
-               'gpu/gcn/gcn_resource.h', 'gpu/vulkan/vk_rhi.h',
+               'gpu/gcn/gcn_resource.h', 'gpu/gcn/utility_shaders.h', 'gpu/gcn/gcn_abi.h',
+               'gpu/vulkan/vk_rhi.h',
                'gpu/opengl/gl_rhi.h', 'gpu/d3d12/d3d12_rhi.h'),
     # A backend implements the rhi and knows nothing of guests.
     'vulkan': ('gpu/vulkan/', 'gpu/rhi/', *ROOT_HEADERS),

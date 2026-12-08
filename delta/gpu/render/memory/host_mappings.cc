@@ -13,6 +13,7 @@
 #include "base/time/time.h"
 #include "gpu/guest_memory.h"
 #include "guest/session.h"
+#include "hash/fnv.h"
 #include "host_memory/host_memory.h"
 #include "options/options.h"
 
@@ -257,7 +258,7 @@ base::Vector<GuestMemoryRange> GuestMemoryRanges(
   u64 regions_key = 1469598103934665603ull;
   for (const GuestRegion& region : regions)
     for (u64 word : {region.base, region.end})
-      regions_key = (regions_key ^ word) * 1099511628211ull;
+      regions_key = hash::Fnv1a64Mix(regions_key, word);
   if (memo.version != HostMappingsVersion() ||
       memo.host_generation != host_generation || memo.regions != regions_key) {
     memo.version = HostMappingsVersion();
@@ -276,7 +277,7 @@ base::Vector<GuestMemoryRange> GuestMemoryRanges(
                       explicit_maps.end());
   u64 memo_key = 1469598103934665603ull;
   for (u32 i : explicit_maps)
-    memo_key = (memo_key ^ i) * 1099511628211ull;
+    memo_key = hash::Fnv1a64Mix(memo_key, i);
   if (const auto it = memo.results.find(memo_key);
       it != memo.results.end() && it->second.first == explicit_maps)
     return it->second.second;
@@ -303,7 +304,7 @@ base::Vector<GuestMemoryRange> GuestMemoryRanges(
     u64 identity = inode;
     if (identity) {
       for (u64 word : {u64(major), u64(minor), u64(offset - begin)})
-        identity = (identity ^ word) * 1099511628211ull;
+        identity = hash::Fnv1a64Mix(identity, word);
       if (!identity)
         identity = 1;
     }
@@ -318,7 +319,7 @@ base::Vector<GuestMemoryRange> GuestMemoryRanges(
                               : host_memory::MemoryMappingIdentity(
                                     reinterpret_cast<const void*>(lo), hi - lo);
       const u64 key =
-          backing ? ((backing ^ (inode ? 1ull : 2ull)) * 1099511628211ull ^
+          backing ? (hash::Fnv1a64Mix(backing, inode ? 1ull : 2ull) ^
                      u64(writable))
                   : 0;
       result.push_back(

@@ -262,8 +262,13 @@ class GcnExecFlat : public testing::Test {
     const auto previous = gpu::gcn::DefaultIsaMode();
     gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
     gpu::gcn::Recompiled& program = *new gpu::gcn::Recompiled(
-        gpu::gcn::Recompile(vs_code, ps_code, user_data, user_data, 0x2,
-                            input_control, 1));
+        gpu::gcn::Recompile({.vs_code = vs_code,
+                             .ps_code = ps_code,
+                             .vs_user_data = user_data,
+                             .ps_user_data = user_data,
+                             .ps_input_ena = 0x2,
+                             .ps_in_cntl = input_control,
+                             .ps_num_interp = 1}));
     gpu::gcn::SetDefaultIsaMode(previous);
     Buffer out{};
     EXPECT_TRUE(program.ok);

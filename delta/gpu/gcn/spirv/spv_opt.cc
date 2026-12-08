@@ -2,7 +2,6 @@
  * PS4Delta : PS4 emulation and research project
  */
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 #define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp11>
@@ -2610,4 +2609,3 @@ bool CheckModule(const base::Vector<u32>& in, base::String* err) {
 
 }  // namespace gpu::gcn::spirv
 
-#endif

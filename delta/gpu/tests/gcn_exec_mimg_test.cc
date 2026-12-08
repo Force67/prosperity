@@ -192,8 +192,14 @@ bool Execute(ImageRun& r) {
 
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
-  const bool translated =
-      gpu::gcn::RecompileCompute(code, kLanes, 1, 1, 16, 0, 0).ok;
+  const bool translated = gpu::gcn::RecompileCompute({.cs_code = code,
+                                                      .num_thread_x = kLanes,
+                                                      .num_thread_y = 1,
+                                                      .num_thread_z = 1,
+                                                      .user_sgpr = 16,
+                                                      .tgid_enable = 0,
+                                                      .lds_dwords = 0})
+                              .ok;
   if (translated) {
     gpu::Regs regs;
     const u64 pc = reinterpret_cast<u64>(code);
@@ -788,7 +794,10 @@ PixelResult DrawPixel(const u32* body, u32 body_words) {
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
   static gpu::gcn::Recompiled program;
-  program = gpu::gcn::Recompile(vs, ps, user_data, user_data);
+  program = gpu::gcn::Recompile({.vs_code = vs,
+                                 .ps_code = ps,
+                                 .vs_user_data = user_data,
+                                 .ps_user_data = user_data});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   if (!program.ok)
     return out;

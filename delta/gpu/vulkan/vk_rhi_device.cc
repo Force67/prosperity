@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include "hash/fnv.h"
 #include "host_memory/host_memory.h"
 #include "guest/session.h"
 
@@ -277,7 +278,7 @@ void PipeTraceLine(const base::String& line) {
 void PipeTraceModule(const rhi::ShaderCode& code) {
   u64 h = 1469598103934665603ull;
   for (u32 i = 0; i < code.count; i++)
-    h = (h ^ code.words[i]) * 1099511628211ull;
+    h = hash::Fnv1a64Mix(h, code.words[i]);
   char name[32];
   std::snprintf(name, sizeof(name), "%016llx", (unsigned long long)h);
   const base::String path = base::String(PipeTraceDir()) + "/" + name + ".spv";
@@ -1961,8 +1962,7 @@ bool VulkanDevice::CopyAfter(rhi::Buffer* src,
   if (!side_queue_ || !src || !dst || !bytes)
     return false;
   rhi::write_journal::Record(dst, dst_offset, bytes, 'a');
-  while (side_busy_.exchange(true, base::memory_order_acquire)) {
-  }
+  const base::LockGuard<base::Mutex> lock(side_mutex_);
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkResetCommandBuffer(side_cmd_, 0);
@@ -1994,7 +1994,6 @@ bool VulkanDevice::CopyAfter(rhi::Buffer* src,
   VkResult r = vkQueueSubmit(side_queue_, 1, &si, side_fence_);
   if (r == VK_SUCCESS)
     r = vkWaitForFences(native.device, 1, &side_fence_, VK_TRUE, ~0ull);
-  side_busy_.store(false, base::memory_order_release);
   return r == VK_SUCCESS;
 }
 

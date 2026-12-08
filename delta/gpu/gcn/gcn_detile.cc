@@ -21,6 +21,7 @@
 #include "base/threading/lock_guard.h"
 #include "base/threading/mutex.h"
 #include "base/threading/thread.h"
+#include "hash/fnv.h"
 #include "options/options.h"
 
 namespace {
@@ -1556,7 +1557,7 @@ bool BuildSeparableAddressTable(const TextureLayout32& layout,
         u64(layout.mip_levels), layout.size, u64(mip), layout.mips[mip].offset,
         u64(layout.mips[mip].width), u64(layout.mips[mip].height),
         u64(layout.mips[mip].pitch), u64(layout.mips[mip].stored_height)})
-    key = (key ^ v) * 1099511628211ull;
+    key = hash::Fnv1a64Mix(key, v);
   base::LockGuard<base::Mutex> lock(mutex);
   auto it = built.find(key);
   if (it == built.end()) {

@@ -1,6 +1,7 @@
+#include "gpu/gcn/utility_shaders.h"
+
 #include "gpu/gcn/gcn_translate.h"
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 #include <spirv/unified1/GLSL.std.450.h>
 #include <cstdint>
 #include "base/containers/vector.h"
@@ -486,4 +487,3 @@ base::Vector<u32> BuildWordMergeShader() {
 }
 
 }  // namespace gpu::gcn
-#endif

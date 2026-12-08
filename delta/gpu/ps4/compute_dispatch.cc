@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "base/logging.h"
+#include "hash/fnv.h"
 #include "host_memory/host_memory.h"
 #include "options/options.h"
 
@@ -35,8 +36,6 @@
 
 namespace {
 DELTA_OPTION(bool, kNoCs, "DELTA_GPU_NOCS", false);
-DELTA_OPTION(bool, kCsOnRenderThread, "DELTA_GPU_CS_RENDER_THREAD", true);
-DELTA_OPTION(bool, kCsNativeImages, "DELTA_GPU_CS_NATIVE_IMAGES", true);
 }  // namespace
 
 namespace gpu::ps4 {
@@ -84,7 +83,7 @@ u64 ExpandedHtileBase(const render::ComputeInfo& ci,
     return 0;
   u64 hash = 1469598103934665603ull;
   for (u32 i = 0; i < 291; ++i)
-    hash = (hash ^ code[i]) * 1099511628211ull;
+    hash = hash::Fnv1a64Mix(hash, code[i]);
   if (hash != 0xe043b9bd71a7d375ull)
     return 0;
   const gcn::VBuffer dst = gcn::DecodeVBuffer(ci.user_data + 8);
@@ -508,7 +507,7 @@ ComputeShaderState NativeVariant(const ComputeShaderState& shader,
                                  const gcn::RecompiledCs& module,
                                  const u32* user_data,
                                  base::Vector<gcn::TImage>& images) {
-  if (!kCsNativeImages || !module.ok || !module.native_candidates ||
+  if (!module.ok || !module.native_candidates ||
       !render::CsBindsImages())
     return shader;
   const auto cs_program = gcn::CachedProgram(shader.cs_addr, 4096);
@@ -872,7 +871,7 @@ void DispatchCompute(render::Renderer& renderer,
                                            : ci.res[i].size,
                      static_cast<u32>(cs_addr), 8);
   RenderQueue& queue = GuestRenderQueue();
-  if (kCsOnRenderThread && queue.running()) {
+  if (queue.running()) {
     for (u32 i = 0; i < ci.num_res; i++)
       if (ci.res[i].written)
         queue.NotePendingWrite(ci.res[i].base,

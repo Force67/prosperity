@@ -46,7 +46,6 @@ DELTA_OPTION(const char*,
              "<hex addr prefix>,...: never dispatch compute shaders whose "
              "address starts with one of these");
 DELTA_OPTION(bool, kCsAnyMem, "DELTA_PS5_CSANYMEM", false);
-DELTA_OPTION(bool, kCsNativeImages, "DELTA_GPU_CS_NATIVE_IMAGES", true);
 // DELTA_GPU_CS_WATCH=<guest address>: after every dispatch, settle the
 // watched bytes into guest memory and log the dispatch that changed them.
 // Slow (one GPU round trip per dispatch); arms after _AFTER seconds.
@@ -321,9 +320,10 @@ void DispatchCompute(render::Renderer& renderer,
   const u32 rsrc2 = regs[mmCOMPUTE_PGM_RSRC2];
   const u32 user_sgpr = (rsrc2 >> 1) & 0x1F;
 
-  char probe_buf[32];
-  std::snprintf(probe_buf, sizeof(probe_buf), "%llx",
-                (unsigned long long)cs_addr);
+  char probe_buf[32] = {};
+  if (kCsProbe || kCsSkip)
+    std::snprintf(probe_buf, sizeof(probe_buf), "%llx",
+                  (unsigned long long)cs_addr);
   if (kCsProbe && std::strstr(probe_buf, kCsProbe)) {
     base::String line;
     base::FormatTo(
@@ -367,7 +367,10 @@ void DispatchCompute(render::Renderer& renderer,
                       (rsrc2 >> 7) & 0x7, regs.At(mmCOMPUTE_USER_DATA_0)))
     return;
 
+  const u32 code_dwords =
+      rdna::ComputeCodeDwords(reinterpret_cast<const u32*>(cs_addr));
   const ComputeShaderState shader{.cs_addr = cs_addr,
+                                  .code_dwords = code_dwords,
                                   .thread_x = threads[0],
                                   .thread_y = threads[1],
                                   .thread_z = threads[2],
@@ -394,16 +397,15 @@ void DispatchCompute(render::Renderer& renderer,
         roots.push_back(r.image_table_pc);
     }
   const auto resolved = rdna::ResolveBuffers(
-      reinterpret_cast<const u32*>(cs_addr), ud, ud_dwords, 0,
-      rdna::ComputeCodeDwords(reinterpret_cast<const u32*>(cs_addr)), 0,
+      reinterpret_cast<const u32*>(cs_addr), ud, ud_dwords, 0, code_dwords, 0,
       plan.ok && plan.direct_reads ? &roots : nullptr);
   base::Vector<gcn::TImage> images;
   u64 native = 0, uint_mask = 0;
-  if (kCsNativeImages && plan.ok && plan.native_candidates &&
+  if (plan.ok && plan.native_candidates &&
       render::CsBindsImages()) {
     images = rdna::TrackTextures(
         reinterpret_cast<const u32*>(cs_addr), ud, ud_dwords, 0, 0,
-        rdna::ComputeCodeDwords(reinterpret_cast<const u32*>(cs_addr)));
+        code_dwords);
     native = plan.native_candidates;
     for (u32 i = 0; i < images.size() && i < 64; i++)
       if (images[i].nfmt == 4 || images[i].nfmt == 5)

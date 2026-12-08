@@ -66,7 +66,6 @@ target_include_directories(delta_gpu PRIVATE ${CMAKE_SOURCE_DIR}/vendor/bcdec)
 # Direct GCN->SPIR-V backend (gcn/spirv): emits SPIR-V from the GCN bytecode then
 # optimizes and checks it (gcn/spirv/spv_opt).
 target_link_libraries(delta_gpu PRIVATE spirv_headers_iface)
-target_compile_definitions(delta_gpu PRIVATE DELTA_HAVE_SPIRV_BACKEND=1)
 
 file(GLOB _delta_gl_srcs ${CMAKE_CURRENT_SOURCE_DIR}/opengl/*.cc)
 if(DELTA_GPU_OPENGL)

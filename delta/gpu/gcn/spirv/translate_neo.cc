@@ -6,7 +6,6 @@
 #include "gpu/gcn/spirv/translate_f64.h"
 #include "gpu/gcn/spirv/translator.h"
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 namespace gpu::gcn {
 namespace {
@@ -979,4 +978,3 @@ bool EmitNeoVop3p(Translator& t, const Inst& inst) {
 
 }  // namespace gpu::gcn
 
-#endif

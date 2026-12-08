@@ -5,15 +5,15 @@
  */
 
 #include "gpu/ps5/reg_state.h"
+
 #include "base/arch.h"
-
-#include "options/options.h"
-
 #include "base/math/value_bounds.h"
 #include "gpu/guest_memory.h"
 #include "gpu/ps4/pm4.h"
 #include "gpu/ps5/cmd_trace.h"
 #include "gpu/ps5/guest_address.h"
+#include "guest/session.h"
+#include "options/options.h"
 
 namespace {
 DELTA_OPTION(bool, kNoBlendState, "DELTA_AGC_NOBLENDSTATE", false);
@@ -51,6 +51,10 @@ BlendObject ReadBlendObject(Regs& regs,
                             u32 num_pairs) {
   static u64 prev_addr = 0;
   static u32 prev_pairs = 0;
+  static const guest::SessionReset reset_prev([] {
+    prev_addr = 0;
+    prev_pairs = 0;
+  });
 
   BlendObject blend;
   const bool context = !kNoBlendState && base == kContextRegBase;

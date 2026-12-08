@@ -4,8 +4,10 @@
 
 #include "gpu/gcn/gcn_translate.h"
 #include "base/arch.h"
+#include "hash/fnv.h"
 #include "memory_debug/memory_debug.h"
 
+#include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/gcn_decode.h"
 #include "gpu/gcn/gcn_disasm.h"
 #include "gpu/gcn/spirv/gcn_spirv.h"
@@ -46,7 +48,7 @@ u64 NowNs() {
 }
 u32 g_max_gfx_buffers = kMinGfxBuffers;
 
-u32 g_push_budget = 128;
+u32 g_push_budget = kGfxPushBytes;
 
 u32 g_host_subgroup = kGcnWave;
 bool g_host_float64 = false;
@@ -77,7 +79,7 @@ bool IsVsProbeShader(u64 addr) {
     h = 1469598103934665603ull;
     for (u32 i = 0; i < 8192 && gpu::IsReadableRange(addr + i * 4ull, 4); i++) {
       const u32 w = reinterpret_cast<const u32*>(addr)[i];
-      h = (h ^ w) * 1099511628211ull;
+      h = hash::Fnv1a64Mix(h, w);
       if (w == 0xBF810000u)
         break;
     }
@@ -99,7 +101,7 @@ void SetMaxGfxBuffers(u32 n) {
 }
 
 bool PushCodeBase() {
-  return g_push_budget >= 144;
+  return g_push_budget >= kGfxPushBytesWithCodeBase;
 }
 
 void SetPushBudget(u32 bytes) {
@@ -134,61 +136,29 @@ void SetHostInt64Atomics(bool supported) {
   g_host_int64_atomics = supported;
 }
 
-Recompiled Recompile(const u32* vs_code,
-                     const u32* ps_code,
-                     const u32* vs_user_data,
-                     const u32* ps_user_data,
-                     u32 ps_input_ena,
-                     const u32* ps_in_cntl,
-                     u32 ps_num_interp,
-                     u32 tex_3d_mask,
-                     u32 tex_1d_mask,
-                     u32 tex_uint_mask,
-                     u32 mrt_uint_mask,
-                     u32 mrt_bound_mask,
-                     bool gl_clip_space,
-                     const GsPipeline* gs,
-                     u64 int_attr_mask,
-                     u32 col_format,
-                     u32 tex_cube_mask) {
+Recompiled Recompile(const GfxShaderInputs& in) {
   const memory_debug::Scope memory_scope(memory_debug::Bucket::kShaderCache);
   DELTA_ZONE("gcn.recompile");
   const ui::ShaderCompilation compilation;
   Recompiled r;
-  if (!vs_code || !vs_user_data || !ps_user_data)
+  if (!in.vs_code || !in.vs_user_data || !in.ps_user_data)
     return r;
   const u64 t0 = NowNs();
-  RecompileSpirv(vs_code, ps_code, vs_user_data, ps_user_data, ps_input_ena,
-                 ps_in_cntl, ps_num_interp, tex_3d_mask, tex_1d_mask,
-                 tex_uint_mask, mrt_uint_mask, mrt_bound_mask, gl_clip_space,
-                 gs, int_attr_mask, col_format, tex_cube_mask, r);
+  RecompileSpirv(in, r);
   g_stats.ns_recomp += NowNs() - t0;
   g_stats.recomp_n++;
   return r;
 }
 
-RecompiledCs RecompileCompute(const u32* cs_code,
-                              u32 num_thread_x,
-                              u32 num_thread_y,
-                              u32 num_thread_z,
-                              u32 user_sgpr,
-                              u32 tgid_enable,
-                              u32 lds_dwords,
-                              u64 native_mask,
-                              u64 uint_mask,
-                              u64 shared_mask,
-                              u64 cube_mask,
-                              const base::Vector<u32>& formats) {
+RecompiledCs RecompileCompute(const CsShaderInputs& in) {
   const memory_debug::Scope memory_scope(memory_debug::Bucket::kShaderCache);
   DELTA_ZONE("gcn.recompile_cs");
   const ui::ShaderCompilation compilation;
   RecompiledCs r;
-  if (!cs_code)
+  if (!in.cs_code)
     return r;
   const u64 t0 = NowNs();
-  RecompileComputeSpirv(cs_code, num_thread_x, num_thread_y, num_thread_z,
-                        user_sgpr, tgid_enable, lds_dwords, native_mask,
-                        uint_mask, shared_mask, cube_mask, formats, r);
+  RecompileComputeSpirv(in, r);
   g_stats.ns_recomp += NowNs() - t0;
   g_stats.recomp_n++;
   return r;

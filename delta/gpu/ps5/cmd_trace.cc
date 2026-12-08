@@ -29,6 +29,7 @@
 #include "gpu/ps4/pm4.h"
 #include "gpu/ps5/guest_address.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
+#include "gpu/gcn/translate_options.h"
 
 namespace {
 DELTA_OPTION(u64, kBlkFrom, "DELTA_AGC_REGSTAT_FROM", 0);
@@ -51,10 +52,9 @@ DELTA_OPTION(bool, kAgcVdumpps, "DELTA_AGC_VDUMPPS", false);
 DELTA_OPTION(bool, kCsDump, "DELTA_GPU_CSDUMP", false);
 DELTA_OPTION(bool, kGpuDmatrace, "DELTA_GPU_DMATRACE", false);
 DELTA_OPTION(bool, kGpuDrawcensus, "DELTA_GPU_DRAWCENSUS", false);
-DELTA_OPTION(bool, kResTrace, "DELTA_GPU_CSRES", false);
+DELTA_OPTION(u64, kResTrace, "DELTA_GPU_CSRES", 0);
 DELTA_OPTION(u64, kResTraceAt, "DELTA_GPU_CSRES_AT", 0);
 DELTA_OPTION(bool, kRtProbe, "DELTA_AGC_RTPROBE", false);
-DELTA_OPTION(bool, kTrace, "DELTA_AGC_TRACE", false);
 DELTA_OPTION(bool, kOpHist, "DELTA_AGC_OPHIST", false);
 DELTA_OPTION(bool, kWalkStat, "DELTA_AGC_WALKSTAT", false);
 DELTA_OPTION(bool, kOpCensus, "DELTA_AGC_OPCENSUS", false);
@@ -77,7 +77,7 @@ u64 CurrentDraw() {
 
 DELTA_OPTION(u64, kDetailDraws, "DELTA_AGC_DETAIL_DRAWS", 5000);
 bool Detail() {
-  return kTrace && g_detailed <= kDetailDraws;
+  return kAgcTrace && g_detailed <= kDetailDraws;
 }
 
 bool CsReport() {
@@ -187,7 +187,7 @@ void NoteRegisterWrite(const char* source, u32 reg, u32 value) {
                   v.second);
     }
   }
-  if (kTrace && reg >= kShRegBase && (value >> 24) == 0x80) {
+  if (kAgcTrace && reg >= kShRegBase && (value >> 24) == 0x80) {
     static int n = 0;
     if (n++ < 20)
       BASE_LOGI("agc", "  SH pgm? off={:#x} val={:#x} (addr~{:#x}) by {}",
@@ -196,11 +196,11 @@ void NoteRegisterWrite(const char* source, u32 reg, u32 value) {
 }
 
 u64 TraceRegImagePrefixDwords() {
-  return kTrace ? 0x400 : 0;
+  return kAgcTrace ? 0x400 : 0;
 }
 
 void TraceRegImage(u32 base, u64 image, const u32* body, u32 count) {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   const u32* src = reinterpret_cast<const u32*>(image);
   static int s_img_n = 0;
@@ -358,7 +358,7 @@ void TraceColorBaseWrite(u32 reg,
 }
 
 void TraceShaderBind(u64 address, u32 gs_pgm_lo, u32 ps_pgm_lo) {
-  if (!kTrace || (!gs_pgm_lo && !ps_pgm_lo))
+  if (!kAgcTrace || (!gs_pgm_lo && !ps_pgm_lo))
     return;
   static int n = 0;
   if (n++ < 6)
@@ -449,7 +449,7 @@ void NoteDrawDetail() {
 }
 
 void TraceUserData(const u32* gs_user_data, const u32* es_user_data) {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   static int n = 0;
   if (n++ >= 4)
@@ -462,7 +462,7 @@ void TraceVsUserData(u64 vs_addr,
                      const u32* gs_user_data,
                      const u32* es_user_data,
                      bool chose_gs) {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   static int n = 0;
   if (n++ >= 24)
@@ -476,7 +476,7 @@ void TraceVsUserData(u64 vs_addr,
 }
 
 void TraceShaderScan(const u32* found_reg, const u64* found, u32 count) {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   static int s_sc = 0;
   if (s_sc >= 6 || !count)
@@ -489,7 +489,7 @@ void TraceShaderScan(const u32* found_reg, const u64* found, u32 count) {
 }
 
 void TraceUserDataPointers(const u32* vs_user_data, const u32* ps_user_data) {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   static int n = 0;
   if (n++ >= 3)
@@ -507,7 +507,7 @@ void TraceUserDataPointers(const u32* vs_user_data, const u32* ps_user_data) {
 }
 
 void TraceIndexBuffer(u32 op, const render::DrawInfo& d, u64 index_size) {
-  if (!kTrace || !d.index_data)
+  if (!kAgcTrace || !d.index_data)
     return;
   static int n = 0;
   const u64 base = reinterpret_cast<u64>(d.index_data);
@@ -541,7 +541,7 @@ void TraceRtProbe(const Regs& regs, const render::DrawInfo& d) {
 }
 
 void TraceNoRenderTarget(const Regs& regs, u32 target_mask) {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   static int n = 0;
   if (n++ < 12)
@@ -554,7 +554,7 @@ void TraceRenderTarget(const Regs& regs,
                        const render::DrawInfo& d,
                        u64 vs_addr,
                        u64 ps_addr) {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   static int n = 0;
   if (n++ < 12)
@@ -699,7 +699,7 @@ void TraceVertexDump(const render::DrawInfo& d,
                      const u32* vs_user_data,
                      u64 vs_addr,
                      u64 ps_addr) {
-  if (!kTrace || CurrentDraw() < kVdumpFrom)
+  if (!kAgcTrace || CurrentDraw() < kVdumpFrom)
     return;
   if ((kVdumpRt && d.rt_base != kVdumpRt) ||
       (kVdumpIc && d.index_count != kVdumpIc))
@@ -1111,7 +1111,7 @@ void TraceOpcodeBody(u32 op, const u32* body, u32 count) {
 }
 
 void TraceColorBaseSource(u32 op, u32 color0_base) {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   static u32 last = 0, prev_op = 0;
   static int n = 0;
@@ -1171,7 +1171,7 @@ void TraceResync(u32 position, u32 words, u32 hdr, u32 op, u32 count) {
 }
 
 void TraceType0ShaderRegs(u32 first_reg, const u32* values, u32 count) {
-  if (!kTrace || first_reg < kShRegBase || first_reg >= kShRegBase + 0x300)
+  if (!kAgcTrace || first_reg < kShRegBase || first_reg >= kShRegBase + 0x300)
     return;
   static int n = 0;
   if (n++ < 20)
@@ -1197,7 +1197,7 @@ bool NonEmpty(const void* dcb, u32 words) {
 
 bool TraceSubmit(const void* dcb, u32 size_bytes, u32 words, u64 submission) {
   static int dumped = 0;
-  if (!kTrace || dumped >= 6 || !NonEmpty(dcb, words))
+  if (!kAgcTrace || dumped >= 6 || !NonEmpty(dcb, words))
     return false;
   dumped++;
   const u32* w = static_cast<const u32*>(dcb);
@@ -1212,7 +1212,7 @@ bool TraceSubmit(const void* dcb, u32 size_bytes, u32 words, u64 submission) {
 }
 
 void TraceOpcodeCensus(const void* dcb, u32 words, u64 submission) {
-  if ((!kTrace && !kOpHist) || !NonEmpty(dcb, words) ||
+  if ((!kAgcTrace && !kOpHist) || !NonEmpty(dcb, words) ||
       (submission % 2000) != 0)
     return;
   BASE_LOGI("agc", "=== global opcode census @submit {} ===", submission);
@@ -1225,7 +1225,7 @@ void TraceWalkDone() {
 }
 
 void TraceRegShadowScan() {
-  if (!kTrace)
+  if (!kAgcTrace)
     return;
   static u64 submits = 0;
   constexpr u64 kShadowAddress = 0x8002860000ull;

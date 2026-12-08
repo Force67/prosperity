@@ -45,14 +45,13 @@
 #include "base/strings/format.h"
 #include "base/strings/xstring.h"
 #include "base/time/time.h"
+#include "hash/fnv.h"
 #include "host_memory/host_memory.h"
 #include "options/options.h"
 #include "profile/profile.h"
 #include "write_watch/write_watch.h"
 
 namespace {
-DELTA_OPTION(bool, kVbufRecordBound, "DELTA_GPU_VBUF_RECORD_BOUND", true);
-DELTA_OPTION(bool, kNoWipe, "DELTA_GPU_NOWIPE", true);
 DELTA_OPTION(bool, kLazyClear2, "DELTA_GPU_LAZYCLEAR", true);
 DELTA_OPTION(int, kTexBindFrame, "DELTA_GPU_TEXBIND", -1);
 DELTA_OPTION(int, kSeqN, "DELTA_GPU_DRAWSEQ", 0);
@@ -128,10 +127,9 @@ struct StageCacheKeyHash {
   }
 };
 
-DELTA_OPTION(bool, kRingTrack, "DELTA_GPU_RING_TRACK", true);
 
 bool TrackingGuestWrites() {
-  return kRingTrack && gpu::GuestWriteTracker().enabled();
+  return gpu::GuestWriteTracker().enabled();
 }
 
 bool ArmForCache(u64 base, u64 bytes) {
@@ -245,9 +243,9 @@ struct BufferBindingKeyHash {
   mem_size operator()(const BufferBindingKey& key) const {
     u64 h = 1469598103934665603ull ^ key.count ^ (u64(key.written_mask) << 32);
     for (u32 i = 0; i < key.count; i++) {
-      h = (h ^ reinterpret_cast<u64>(key.buffers[i])) * 1099511628211ull;
-      h = (h ^ key.offsets[i]) * 1099511628211ull;
-      h = (h ^ key.bytes[i]) * 1099511628211ull;
+      h = hash::Fnv1a64Mix(h, reinterpret_cast<u64>(key.buffers[i]));
+      h = hash::Fnv1a64Mix(h, key.offsets[i]);
+      h = hash::Fnv1a64Mix(h, key.bytes[i]);
     }
     return static_cast<mem_size>(h);
   }
@@ -1111,7 +1109,7 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
       // the records, so robust access turns such fetches into zeros instead
       // of whatever memory follows (SotC indexes a shared vertex stream past
       // its mesh streams for some triangles).
-      if (kVbufRecordBound && !descriptor_bounds && d.vbufs[j].num_records &&
+      if (!descriptor_bounds && d.vbufs[j].num_records &&
           d.vbufs[j].num_records < records)
         records = d.vbufs[j].num_records;
       bind_size[j] = (u64)records * d.vbufs[j].stride;
@@ -1171,7 +1169,7 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
         d.vattrs[a].nfmt == 7 && (df == 4 || df == 11 || df == 13 || df == 14);
     break;
   }
-  if (kNoWipe && float_pos && d.vertex_data && d.num_vattrs &&
+  if (float_pos && d.vertex_data && d.num_vattrs &&
       d.recomp->ps_texs.empty() && (!indexed || index_scanned) && nv <= 8) {
     u32 cdst = (d.blend_control >> 8) & 0x1F, csrc = d.blend_control & 0x1F;
     bool replace = d.blend_enable && csrc == 1 && cdst == 0;

@@ -65,7 +65,6 @@ DELTA_OPTION(int, kWantW, "DELTA_GPU_PRESENT_RTW", 0);
 DELTA_OPTION(int, kWantH, "DELTA_GPU_PRESENT_RTH", 0);
 DELTA_OPTION(u64, kWantAddr, "DELTA_GPU_PRESENT_ADDR", 0);
 DELTA_OPTION(int, kFlipMode, "DELTA_GPU_FLIP", 0);
-DELTA_OPTION(bool, kCsLazyFlush, "DELTA_GPU_CS_LAZY_FLUSH", true);
 DELTA_OPTION(int, kSnapAt, "DELTA_GPU_SNAP", 0);
 DELTA_OPTION(u32, kLdsDump, "DELTA_GPU_LDSDUMP", 0);
 constexpr u32 kLdsPoison = 0xCDCDCDCD;
@@ -120,6 +119,10 @@ rhi::CommandList* AcquireList() {
 
 rhi::Device& Device() {
   return *g_backend.device;
+}
+
+bool HasDevice() {
+  return g_backend.device != nullptr;
 }
 
 rhi::CommandList* BeginImmediate() {
@@ -1010,7 +1013,6 @@ void BeginFrame(Renderer& renderer) {
   g_region.busiest_rt = 0;
   g_region.busiest_rt_draws = 0;
   g_frame.had_room = false;
-  g_frame.room_bake = false;
   for (auto& kv : g_rts) {
     kv.second.used_this_frame = false;
     kv.second.draws = 0;
@@ -1099,7 +1101,7 @@ void EndFrame(Renderer& renderer, u64 scanout_base) {
   phases.Mark(1);
   if (!renderer.available() || !g_frame.recording)
     return;
-  if (!FlushCsWritesFrameEnd(renderer, !kCsLazyFlush) &&
+  if (!FlushCsWritesFrameEnd(renderer) &&
       !renderer.available()) {
     g_frame.recording = false;
     return;

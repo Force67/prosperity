@@ -2,19 +2,17 @@
  * PS4Delta : PS4/PS5 emulation and research project
  */
 
+#include "gpu/render/compute/dispatch_args.h"
 #include "gpu/render/compute/internal.h"
-#include "gpu/render/draw/mesh_args.h"
-
-#include <cstdlib>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "base/algorithm.h"
 #include "base/logging.h"
 #include "base/math/value_bounds.h"
 #include "base/memory/move.h"
-#include "base/strings/to_string.h"
 #include "base/threading/lock_guard.h"
 #include "base/time/time.h"
 #include "gpu/gcn/gcn_resource.h"
@@ -31,16 +29,18 @@
 #include "gpu/rhi/write_journal.h"
 #include "gpu/write_tracker.h"
 #include "guest/session.h"
+#include "hash/fnv.h"
 #include "profile/profile.h"
 
 namespace gpu::render {
 
 bool CsDeclined(const ComputeInfo& ci, const char* why) {
-  static base::HashSet<base::String> reported;
+  // `why` is always a literal, so its address identifies the exit.
+  static base::HashSet<u64> reported;
   static const guest::SessionReset reset_reported(
       [] { guest::ResetResource(reported); });
-  base::String key = base::ToString(ci.cs_addr) + why;
-  if (reported.size() < 512 && reported.insert(key).second)
+  if (reported.size() < 512 &&
+      reported.insert(hash::Fnv1a64Mix(ci.cs_addr, reinterpret_cast<uintptr_t>(why))).second)
     BASE_LOGI("csgpu", "CS @{:#x} declined at exit {}", ci.cs_addr, why);
   return false;
 }
@@ -140,20 +140,18 @@ void WidenMipChains(ComputeInfo& ci) {
 }
 
 void MergeSameBase(ComputeInfo& ci) {
-  if (kCsMergeOverlap) {
-    bool overlap = false;
-    for (u32 i = 0; i < ci.num_res && !overlap; i++)
-      for (u32 j = 0; j < i && !overlap; j++) {
-        const auto& a = ci.res[i];
-        const auto& b = ci.res[j];
-        overlap = !a.zero_fill && !b.zero_fill && !a.image_staging &&
-                  !b.image_staging && a.base != b.base &&
-                  a.base < b.base + base::Max(b.size, b.guest_size) &&
-                  b.base < a.base + base::Max(a.size, a.guest_size);
-      }
-    if (overlap)
-      MergeOverlapping(ci);
-  }
+  bool overlap = false;
+  for (u32 i = 0; i < ci.num_res && !overlap; i++)
+    for (u32 j = 0; j < i && !overlap; j++) {
+      const auto& a = ci.res[i];
+      const auto& b = ci.res[j];
+      overlap = !a.zero_fill && !b.zero_fill && !a.image_staging &&
+                !b.image_staging && a.base != b.base &&
+                a.base < b.base + base::Max(b.size, b.guest_size) &&
+                b.base < a.base + base::Max(a.size, a.guest_size);
+    }
+  if (overlap)
+    MergeOverlapping(ci);
   for (u32 i = 0; i < ci.num_res; i++)
     for (u32 j = 0; j < i; j++) {
       auto& a = ci.res[i];
@@ -996,7 +994,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
           folds[fold_count++] = dirty;
           continue;
         }
-        if (kCsKeepOverlap && s.gpu_dirty && !ci.res[i].read &&
+        if (s.gpu_dirty && !ci.res[i].read &&
             !ci.res[i].image_staging && !truth_i && !s.image_staging &&
             !s.truth) {
           g_cs_stats.NoteWriteback("overlap-kept");
@@ -1145,7 +1143,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
       e.last_validated_frame = -1;
       g_cs_stats.NoteWriteback("rt-superseded");
     }
-    const bool rt_stale = kCsRtCache && e.rt_sourced && e.last_rt_frame >= 0 &&
+    const bool rt_stale = e.rt_sourced && e.last_rt_frame >= 0 &&
                           AliasedImageRenderSerial(base) <= e.rt_serial;
     const bool rt_attempt = rt_backed && !e.gpu_dirty && !rt_stale &&
                             !g_cs.rt_unbridgeable.count(RtShapeKey(ci.res[i]));

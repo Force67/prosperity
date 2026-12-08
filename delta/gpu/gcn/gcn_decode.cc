@@ -15,6 +15,7 @@
 #include "base/containers/map.h"
 #include "base/containers/vector.h"
 #include "base/memory/shared_pointer.h"
+#include "hash/fnv.h"
 
 namespace gpu::gcn {
 namespace {
@@ -175,7 +176,7 @@ bool HasTrailingLiteral(const Inst& inst, u32 w) {
 u64 HashCode(const u32* code, u32 dwords) {
   u64 h = 0xcbf29ce484222325ull;
   for (u32 i = 0; i < dwords; i++)
-    h = (h ^ code[i]) * 0x100000001b3ull;
+    h = hash::Fnv1a64Mix(h, code[i]);
   return h;
 }
 
@@ -439,16 +440,17 @@ base::SharedPointer<const Program> CachedProgram(u64 addr, u32 max_dwords) {
   if (it != cache.end() && it->second.generation == g_prog_cache_generation &&
       it->second.mode == mode)
     return it->second.program;
+  // A new generation only asks whether the code changed: the same words up to
+  // the known end are the same program, without re-finding the end.
+  if (it != cache.end() && it->second.mode == mode &&
+      it->second.hash == HashCode(code, it->second.hashed_dwords)) {
+    it->second.generation = g_prog_cache_generation;
+    return it->second.program;
+  }
 
   const u32 len = CodeLength(code, max_dwords);
   const u32 hashed = len ? len : (max_dwords < 64 ? max_dwords : 64);
   const u64 hash = HashCode(code, hashed);
-
-  if (it != cache.end() && it->second.mode == mode && it->second.hash == hash &&
-      it->second.hashed_dwords == hashed) {
-    it->second.generation = g_prog_cache_generation;
-    return it->second.program;
-  }
 
   static u64 swept = 0;
   if (cache.size() > 4096 && swept != g_prog_cache_generation) {
@@ -470,17 +472,24 @@ u64 CachedCodeHash(u64 addr, u32 max_dwords) {
     return 0;
   struct Entry {
     u64 hash = 0;
+    u32 len = 0;
     u64 generation = 0;
   };
   static base::HashMap<u64, Entry> cache;
   static const guest::SessionReset reset_cache(
       [] { guest::ResetResource(cache); });
 
+  const auto* code = reinterpret_cast<const u32*>(addr);
   auto it = cache.find(addr);
   if (it != cache.end() && it->second.generation == g_prog_cache_generation)
     return it->second.hash;
+  // A new generation only asks whether the code changed: the same words up to
+  // the known end are the same program, without re-finding the end.
+  if (it != cache.end() && it->second.hash == HashCode(code, it->second.len)) {
+    it->second.generation = g_prog_cache_generation;
+    return it->second.hash;
+  }
 
-  const auto* code = reinterpret_cast<const u32*>(addr);
   u32 len = CodeLength(code, max_dwords);
   if (!len) {
     const auto program = CachedProgram(addr, max_dwords);
@@ -498,7 +507,7 @@ u64 CachedCodeHash(u64 addr, u32 max_dwords) {
   const u64 hash = HashCode(code, len);
   if (cache.size() > 4096)
     cache.clear();
-  cache[addr] = {hash, g_prog_cache_generation};
+  cache[addr] = {hash, len, g_prog_cache_generation};
   return hash;
 }
 

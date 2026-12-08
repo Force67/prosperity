@@ -69,10 +69,21 @@ class RdnaGlobal : public testing::Test {
     user_data_[1] = src >> 32;
     user_data_[2] = dst;
     user_data_[3] = dst >> 32;
-    const auto cs = gpu::rdna::RecompileCompute(
-        code.data(), threads, 1, 1, user_sgprs_, tgid_enable_, lds_size_,
-        false, (initiator_ & (1u << 15)) != 0, 0, 0, false, {},
-        user_data_.data());
+    const auto cs =
+        gpu::rdna::RecompileCompute({.cs_code = code.data(),
+                                     .num_thread_x = threads,
+                                     .num_thread_y = 1,
+                                     .num_thread_z = 1,
+                                     .user_sgpr = user_sgprs_,
+                                     .tgid_enable = tgid_enable_,
+                                     .lds_dwords = lds_size_,
+                                     .trap_present = false,
+                                     .wave32 = (initiator_ & (1u << 15)) != 0,
+                                     .native_mask = 0,
+                                     .uint_mask = 0,
+                                     .plan_only = false,
+                                     .formats = {},
+                                     .user_data = user_data_.data()});
     ASSERT_TRUE(cs.ok);
     gpu::ps5::Regs regs;
     const u64 address = reinterpret_cast<u64>(code.data());

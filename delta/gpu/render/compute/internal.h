@@ -15,6 +15,7 @@
 #include "base/threading/condition_variable.h"
 #include "base/threading/mutex.h"
 #include "gpu/gcn/gcn_detile.h"
+#include "gpu/gcn/utility_shaders.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gpu_perf.h"
 #include "gpu/render/compute/compute.h"
@@ -38,7 +39,6 @@ extern base::Option<int> kCsHist;
 extern base::Option<bool> kCsRtTrace;
 extern base::Option<bool> kCsRename;
 
-extern base::Option<bool> kCsRtCache;
 extern base::Option<bool> kCsSubset;
 
 extern base::Option<bool> kCsSkipUpload;
@@ -47,14 +47,11 @@ extern u64 g_cs_skip_n;
 extern base::Option<bool> kCsVram;
 
 extern base::Option<bool> kCsTexBridge;
-extern base::Option<bool> kCsInFrame;
 extern bool g_cs_in_frame;
 
 extern base::Option<bool> kCsImageLazyWb;
 
 extern base::Option<bool> kCsTruth;
-extern base::Option<bool> kCsMergeOverlap;
-extern base::Option<bool> kCsKeepOverlap;
 extern base::Option<u32> kCsBatchCap;
 extern base::Option<bool> kCsTexBridgeTrace;
 extern base::Option<u64> kCsFlushTrace;
@@ -378,9 +375,7 @@ struct CsScratch {
   u64 view_seq = 0;
 };
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 rhi::Buffer* AcquireScratch(u64 bytes);
-#endif
 
 }  // namespace gpu::render::cs
 

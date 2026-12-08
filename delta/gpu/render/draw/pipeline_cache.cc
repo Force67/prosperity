@@ -5,15 +5,16 @@
 #include "gpu/render/draw/pipeline_cache.h"
 #include "base/arch.h"
 #include "guest/session.h"
+#include "hash/fnv.h"
 #include "memory_debug/memory_debug.h"
 
+#include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gpu_perf.h"
 #include "gpu/render/image/bindless.h"
 #include "gpu/render/device.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/image/guest_format.h"
-#include "gpu/render/hash.h"
 #include "gpu/render/debug/labels.h"
 #include "gpu/render/draw/mesh_args.h"
 #include "gpu/render/image/render_target.h"
@@ -36,7 +37,6 @@
 namespace {
 DELTA_OPTION(bool, kDoCull, "DELTA_GPU_CULL", false);
 DELTA_OPTION(bool, kDepthClamp, "DELTA_GPU_DEPTHCLAMP", false);
-DELTA_OPTION(bool, kDepthBias, "DELTA_GPU_DEPTHBIAS", true);
 DELTA_OPTION(u64, kGpuPipetrace, "DELTA_GPU_PIPETRACE", 0);
 DELTA_OPTION(bool, kNoMaskDiag, "DELTA_GPU_NOMASK", false);
 DELTA_OPTION(bool, kNoRectGs, "DELTA_GPU_NORECTGS", false);
@@ -197,40 +197,50 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
             ((u64)(d.blend_enable ? (d.blend_control & 0x7FFFFFFFu) : 0) << 1) ^
             ((u64)d.vertex_stride << 33) ^ ((u64)mrt_n << 60) ^
             ((u64)dstate * 0x100000001b3ull);
-  key = HashWord(key, reinterpret_cast<u64>(d.recomp));
-  key = HashWord(key, d.ps4_neo ? 1 : 0);
-  key = HashWord(key, d.stencil_enable ? d.depth_control : 0);
-  key = HashWord(key, d.stencil_enable ? d.stencil_control : 0);
-  key = HashWord(key, d.stencil_enable ? d.stencil_refmask : 0);
-  key = HashWord(key, d.stencil_enable && d.stencil_backface_enable
+  key = hash::Fnv1a64Mix(key, reinterpret_cast<u64>(d.recomp));
+  key = hash::Fnv1a64Mix(key, d.ps4_neo ? 1 : 0);
+  key = hash::Fnv1a64Mix(key, d.stencil_enable ? d.depth_control : 0);
+  key = hash::Fnv1a64Mix(key, d.stencil_enable ? d.stencil_control : 0);
+  key = hash::Fnv1a64Mix(key, d.stencil_enable ? d.stencil_refmask : 0);
+  key = hash::Fnv1a64Mix(key, d.stencil_enable && d.stencil_backface_enable
                           ? d.stencil_refmask_bf
                           : 0);
-  key = HashWord(key, d.num_vattrs);
+  key = hash::Fnv1a64Mix(key, d.num_vattrs);
   if (d.depth_base) {
     u32 bias[3];
     std::memcpy(bias, &d.depth_bias_constant, 4);
     std::memcpy(bias + 1, &d.depth_bias_slope, 4);
     std::memcpy(bias + 2, &d.depth_bias_clamp, 4);
-    key = HashWord(key, bias[0] | u64(bias[1]) << 32);
-    key = HashWord(key, bias[2]);
+    key = hash::Fnv1a64Mix(key, bias[0] | u64(bias[1]) << 32);
+    key = hash::Fnv1a64Mix(key, bias[2]);
   }
   for (u32 i = 0; i < d.num_texs && i < kMaxTex; i++)
-    key = HashWord(key, (d.texs[i].is_3d ? 1u : 0u) | (d.texs[i].is_1d ? 2u : 0u));
-  key = HashWord(key, d.target_mask);
-  key = HashWord(key, d.shader_mask);
+    key = hash::Fnv1a64Mix(
+        key, (d.texs[i].is_3d ? 1u : 0u) | (d.texs[i].is_1d ? 2u : 0u));
+  key = hash::Fnv1a64Mix(key, d.target_mask);
+  key = hash::Fnv1a64Mix(key, d.shader_mask);
   for (u32 i = 0; i < mrt_n; i++)
-    key = HashWord(key, static_cast<u64>(ColorTargetFormat(d.mrt_info[i])));
-  key = HashWord(key, d.num_vbufs);
+    key = hash::Fnv1a64Mix(key,
+                           static_cast<u64>(ColorTargetFormat(d.mrt_info[i])));
+  // Blend of targets 1-7 (target 0 is in the seed), and which way the relaxed
+  // EQUAL depth compare leans: both pick pipeline state.
+  for (u32 i = 1; i < mrt_n; i++)
+    key = hash::Fnv1a64Mix(
+        key, (d.mrt_blend_mask >> i) & 1u ? d.mrt_blend[i] | 1ull << 32 : 0);
+  if (kRelaxDepthEqual && !d.depth_write_enable &&
+      static_cast<rhi::CompareOp>(d.depth_func & 7) == rhi::CompareOp::kEqual)
+    key = hash::Fnv1a64Mix(key, d.depth_clear <= 0.5f ? 1 : 2);
+  key = hash::Fnv1a64Mix(key, d.num_vbufs);
   for (u32 j = 0; j < d.num_vbufs; j++)
-    key = HashWord(
+    key = hash::Fnv1a64Mix(
         key, d.vbufs[j].stride | (d.vbufs[j].per_instance ? 1ull << 32 : 0));
   for (u32 i = 0; i < d.num_vattrs; i++) {
-    key = HashWord(key, d.vattrs[i].location);
-    key = HashWord(key, d.vattrs[i].binding);
-    key = HashWord(key, d.vattrs[i].offset);
-    key = HashWord(key, d.vattrs[i].num_comps);
-    key = HashWord(key, d.vattrs[i].dfmt);
-    key = HashWord(key, d.vattrs[i].nfmt);
+    key = hash::Fnv1a64Mix(key, d.vattrs[i].location);
+    key = hash::Fnv1a64Mix(key, d.vattrs[i].binding);
+    key = hash::Fnv1a64Mix(key, d.vattrs[i].offset);
+    key = hash::Fnv1a64Mix(key, d.vattrs[i].num_comps);
+    key = hash::Fnv1a64Mix(key, d.vattrs[i].dfmt);
+    key = hash::Fnv1a64Mix(key, d.vattrs[i].nfmt);
   }
   if (RecompPipe* pipeline = g_recomp_cache.Find(key)) {
     AdoptBuilt(*pipeline);
@@ -328,7 +338,9 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
   if (rp.shared_lds || mesh)
     layout.groups.push_back(mesh ? MeshArgsLayout() : g_ring.lds_layout);
   const bool pc_base = gpu::gcn::PushCodeBase();
-  layout.push_constant_bytes = mesh ? 160u : pc_base ? 144u : 128u;
+  layout.push_constant_bytes = mesh      ? 160u
+                               : pc_base ? gcn::kGfxPushBytesWithCodeBase
+                                         : gcn::kGfxPushBytes;
   layout.push_constant_stages = vertex_stage | rhi::kStageFragment;
   rp.layout = Device().CreatePipelineLayout(layout);
   if (!rp.layout)
@@ -365,7 +377,7 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
                 : rhi::CullMode::kNone;
   pd.front_ccw = d.front_ccw;
   pd.depth_clamp = kDepthClamp;
-  if (d.depth_base && kDepthBias) {
+  if (d.depth_base) {
     pd.depth_bias_constant = d.depth_bias_constant;
     pd.depth_bias_slope = d.depth_bias_slope;
     pd.depth_bias_clamp = d.depth_bias_clamp;

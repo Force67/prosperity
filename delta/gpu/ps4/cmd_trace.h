@@ -11,8 +11,13 @@
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/ps4/liverpool.h"
 #include "gpu/render/command.h"
+#include "options/options.h"
 
 namespace gpu::ps4 {
+
+// DELTA_GPU_WAITTRACE=<seconds>: trace memory WAIT_REG_MEMs and the label
+// writes behind them, starting that many seconds into the session.
+DELTA_OPTION_INLINE(u32, kWaitTraceFrom, "DELTA_GPU_WAITTRACE", 0);
 
 enum class RecompStatus {
   kOk,

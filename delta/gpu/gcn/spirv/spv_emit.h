@@ -7,6 +7,7 @@
 #include "base/arch.h"
 
 #include <spirv/unified1/spirv.hpp11>
+#include <initializer_list>
 #include "base/containers/hash_map.h"
 #include "base/containers/map.h"
 #include "base/containers/pair.h"
@@ -17,6 +18,37 @@
 namespace gpu::gcn::spirv {
 
 using Id = u32;
+
+// Operand ids borrowed for one call: a braced list `{a, b}` or any container
+// with data() and size(). Emitting copies the words straight into the module,
+// so a call site never builds a temporary vector. Use it as a parameter type
+// only: a braced list lives until the end of the call, not longer.
+class Ids {
+ public:
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winit-list-lifetime"
+#endif
+  Ids(std::initializer_list<Id> ids) : data_(ids.begin()), size_(ids.size()) {}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+  Ids(const Id* data, size_t size) : data_(data), size_(size) {}
+  template <class C, class = decltype(static_cast<const Id*>(
+                         static_cast<const C*>(nullptr)->data()))>
+  Ids(const C& c) : data_(c.data()), size_(c.size()) {}  // NOLINT
+
+  const Id* data() const { return data_; }
+  const Id* begin() const { return data_; }
+  const Id* end() const { return data_ + size_; }
+  size_t size() const { return size_; }
+  bool empty() const { return size_ == 0; }
+  Id operator[](size_t i) const { return data_[i]; }
+
+ private:
+  const Id* data_;
+  size_t size_;
+};
 
 class Module {
  public:
@@ -56,13 +88,11 @@ class Module {
   Id ConstNull(Id type);
 
   Id Variable(Id ptr_type, spv::StorageClass sc, Id init = 0);
-  void Decorate(Id target,
-                spv::Decoration dec,
-                const base::Vector<u32>& operands = {});
+  void Decorate(Id target, spv::Decoration dec, Ids operands = {});
   void MemberDecorate(Id struct_type,
                       u32 member,
                       spv::Decoration dec,
-                      const base::Vector<u32>& operands = {});
+                      Ids operands = {});
   void Name(Id target, const base::String& n);
 
   Id String(const base::String& s);
@@ -73,9 +103,7 @@ class Module {
                   Id fn,
                   const base::String& name,
                   const base::Vector<Id>& interface);
-  void ExecMode(Id fn,
-                spv::ExecutionMode mode,
-                const base::Vector<u32>& operands = {});
+  void ExecMode(Id fn, spv::ExecutionMode mode, Ids operands = {});
   void Capability(spv::Capability cap);
   void Extension(const base::String& name);
   void PhysicalStorageBuffers();
@@ -91,16 +119,16 @@ class Module {
   Id CurrentBlock() const { return cur_block_; }
   void EndFunction();
 
-  Id Emit(spv::Op op, Id result_type, const base::Vector<Id>& operands);
-  void EmitVoid(spv::Op op, const base::Vector<Id>& operands);
-  Id ExtInst(Id result_type, u32 glsl_op, const base::Vector<Id>& operands);
+  Id Emit(spv::Op op, Id result_type, Ids operands);
+  void EmitVoid(spv::Op op, Ids operands);
+  Id ExtInst(Id result_type, u32 glsl_op, Ids operands);
 
   Id Load(Id type, Id ptr);
   void Store(Id ptr, Id value);
-  Id AccessChain(Id ptr_type, Id base, const base::Vector<Id>& indices);
+  Id AccessChain(Id ptr_type, Id base, Ids indices);
   Id Bitcast(Id type, Id value);
   Id CompositeExtract(Id type, Id composite, u32 index);
-  Id CompositeConstruct(Id type, const base::Vector<Id>& parts);
+  Id CompositeConstruct(Id type, Ids parts);
 
   void SelectionMerge(Id merge_block);
   void LoopMerge(Id merge_block, Id continue_block);
@@ -144,7 +172,9 @@ class Module {
     return true;
   }
 
-  void Instr(base::Vector<u32>& sec, spv::Op op, const base::Vector<u32>& ops);
+  void Instr(base::Vector<u32>& sec, spv::Op op, Ids ops);
+  // `head` then `tail` as one instruction, without joining them first.
+  void Instr(base::Vector<u32>& sec, spv::Op op, Ids head, Ids tail);
   void PutString(base::Vector<u32>& sec, const base::String& s);
 
   void NoteType(Id id, Id type) {
@@ -167,7 +197,7 @@ class Module {
   Id Reuse(const u32 (&head)[2], const u32* rest, size_t count, u64* key) const;
   void Remember(u64 key, Id id, u32 offset);
   Id t_u32_ = 0, t_i32_ = 0, t_bool_ = 0;
-  Id Fold(spv::Op op, Id result_type, const base::Vector<Id>& operands);
+  Id Fold(spv::Op op, Id result_type, Ids operands);
   base::HashSet<u64> decorated_;
 
   u32 bound_ = 1;

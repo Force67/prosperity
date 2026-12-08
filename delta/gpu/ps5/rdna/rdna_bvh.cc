@@ -2,7 +2,6 @@
  * PS4Delta : PS4/PS5 emulation and research project
  */
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 #include <limits>
 
 #include "base/containers/array.h"
@@ -251,4 +250,3 @@ void EmitBvh(Translator& t,
   t.m.OpenBlock(done);
 }
 }  // namespace gpu::rdna
-#endif

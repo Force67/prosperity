@@ -16,6 +16,7 @@
 #include "gpu/gcn/spirv/spv_post.h"
 #include "gpu/ps4/cmd_trace.h"
 #include "gpu/render/renderer.h"
+#include "hash/fnv.h"
 
 namespace gpu::ps4 {
 namespace {
@@ -107,10 +108,27 @@ bool UsesGetPc(const gcn::Program& program) {
   return false;
 }
 
+// Memoized by code hash and ISA mode (which decides the decode): the scan
+// otherwise runs on every draw.
+bool UsesGetPc(u64 code_hash, u64 addr) {
+  static base::HashMap<u64, bool> memo;
+  static const guest::SessionReset reset_memo(
+      [] { guest::ResetResource(memo); });
+  if (memo.size() > 16384)
+    memo.clear();
+  const bool neo = gcn::DefaultIsaMode() == gcn::IsaMode::kNeo;
+  auto [it, inserted] = memo.try_emplace(hash::Fnv1a64Mix(code_hash, neo), false);
+  if (inserted)
+    it->second = UsesGetPc(*gcn::CachedProgram(addr, 4096));
+  return it->second;
+}
+
+// The bits the translator reads: the attribute offset and default (0x3F) and
+// FLAT_SHADE (0x400), which switches the interpolation to passthrough.
 u32 PsInputCntlHash(const u32* ps_in_cntl, u32 num_interp) {
   u32 hash = 2166136261u;
   for (u32 i = 0; i < 32; i++)
-    hash = (hash ^ (ps_in_cntl[i] & 0x3F)) * 16777619u;
+    hash = (hash ^ (ps_in_cntl[i] & 0x43F)) * 16777619u;
   return (hash ^ (num_interp & 0x3F)) * 16777619u;
 }
 
@@ -120,9 +138,8 @@ GraphicsKey GraphicsKeyOf(const GraphicsShaderState& state) {
   key.vs = gcn::CachedCodeHash(state.vs_addr, 4096);
   key.ps = state.ps_addr ? gcn::CachedCodeHash(state.ps_addr, 4096) : 0;
   if (!gcn::PushCodeBase() &&
-      (UsesGetPc(*gcn::CachedProgram(state.vs_addr, 4096)) ||
-       (state.ps_addr &&
-        UsesGetPc(*gcn::CachedProgram(state.ps_addr, 4096))))) {
+      (UsesGetPc(key.vs, state.vs_addr) ||
+       (state.ps_addr && UsesGetPc(key.ps, state.ps_addr)))) {
     key.vs = state.vs_addr;
     key.ps = state.ps_addr;
   }
@@ -160,14 +177,23 @@ base::HashMap<GraphicsKey, gcn::Recompiled, GraphicsKeyHash>& GraphicsCache() {
 gcn::Recompiled RecompileGraphics(const Regs& regs,
                                   const GraphicsShaderState& state) {
   return gcn::Recompile(
-      reinterpret_cast<const u32*>(state.vs_addr),
-      reinterpret_cast<const u32*>(state.ps_addr),
-      regs.At(mmSPI_SHADER_USER_DATA_VS_0),
-      regs.At(mmSPI_SHADER_USER_DATA_PS_0), state.ps_input_ena,
-      state.honour_ps_in_cntl ? state.ps_in_cntl : nullptr, state.ps_num_interp,
-      state.tex_3d_mask, state.tex_1d_mask, state.tex_uint_mask,
-      state.mrt_uint_mask, state.mrt_bound_mask, state.gl_clip, state.gs,
-      state.int_attr_mask, state.col_format, state.tex_cube_mask);
+      {.vs_code = reinterpret_cast<const u32*>(state.vs_addr),
+       .ps_code = reinterpret_cast<const u32*>(state.ps_addr),
+       .vs_user_data = regs.At(mmSPI_SHADER_USER_DATA_VS_0),
+       .ps_user_data = regs.At(mmSPI_SHADER_USER_DATA_PS_0),
+       .ps_input_ena = state.ps_input_ena,
+       .ps_in_cntl = state.honour_ps_in_cntl ? state.ps_in_cntl : nullptr,
+       .ps_num_interp = state.ps_num_interp,
+       .tex_3d_mask = state.tex_3d_mask,
+       .tex_1d_mask = state.tex_1d_mask,
+       .tex_uint_mask = state.tex_uint_mask,
+       .mrt_uint_mask = state.mrt_uint_mask,
+       .mrt_bound_mask = state.mrt_bound_mask,
+       .gl_clip_space = state.gl_clip,
+       .gs = state.gs,
+       .int_attr_mask = state.int_attr_mask,
+       .col_format = state.col_format,
+       .tex_cube_mask = state.tex_cube_mask});
 }
 
 }  // namespace
@@ -195,10 +221,8 @@ void PrefetchGraphicsShader(const Regs& regs,
   const GraphicsKey key = GraphicsKeyOf(state);
   if (GraphicsCache().count(key) || !started.insert(key).second)
     return;
-#ifdef DELTA_HAVE_SPIRV_BACKEND
   gcn::spirv::PrefetchScope prefetch;
   RecompileGraphics(regs, state);
-#endif
 }
 
 namespace {
@@ -220,10 +244,18 @@ base::HashMap<ComputeKey, gcn::RecompiledCs, ComputeKeyHash>& ComputeCache() {
 
 gcn::RecompiledCs RecompileCompute(const ComputeShaderState& state) {
   return gcn::RecompileCompute(
-      reinterpret_cast<const u32*>(state.cs_addr), state.thread_x,
-      state.thread_y, state.thread_z, state.user_sgpr, state.tgid_enable,
-      state.lds_dwords, state.native_mask, state.uint_mask, state.shared_mask,
-      state.cube_mask, state.formats);
+      {.cs_code = reinterpret_cast<const u32*>(state.cs_addr),
+       .num_thread_x = state.thread_x,
+       .num_thread_y = state.thread_y,
+       .num_thread_z = state.thread_z,
+       .user_sgpr = state.user_sgpr,
+       .tgid_enable = state.tgid_enable,
+       .lds_dwords = state.lds_dwords,
+       .native_mask = state.native_mask,
+       .uint_mask = state.uint_mask,
+       .shared_mask = state.shared_mask,
+       .cube_mask = state.cube_mask,
+       .formats = state.formats});
 }
 }  // namespace
 
@@ -249,7 +281,6 @@ void PrefetchComputeShader(
     guest::ResetResource(plans);
   });
   const ComputeKey key = ComputeKeyOf(state);
-#ifdef DELTA_HAVE_SPIRV_BACKEND
   auto it = plans.find(key);
   if (it == plans.end()) {
     gcn::spirv::PrefetchScope prefetch;
@@ -276,7 +307,6 @@ void PrefetchComputeShader(
          textures = rc.textures](const base::Vector<u32>& spv) {
           render::PrebuildComputePipeline(spv, n, guest, textures);
         });
-#endif
 }
 
 }  // namespace gpu::ps4

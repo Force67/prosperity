@@ -6,6 +6,7 @@
 
 #include "base/math/value_bounds.h"
 #include "gpu/gcn/gcn_translate.h"
+#include "gpu/gcn/utility_shaders.h"
 #include "gpu/render/compute/internal.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/draw/index_upload.h"
@@ -42,11 +43,7 @@ bool ConvertGuestIndices(Renderer& renderer,
   Pipe& p = pipes[static_cast<u32>(mode)][quads][index_type];
   if (!p.tried) {
     p.tried = true;
-#ifdef DELTA_HAVE_SPIRV_BACKEND
     const auto code = gcn::BuildIndexConversionShader(index_type, quads, mode);
-#else
-    const base::Vector<u32> code;
-#endif
     rhi::BindGroupLayoutDesc set;
     for (u32 i = 0; i < (indirect ? 3u : 2u); i++)
       set.bindings.push_back(

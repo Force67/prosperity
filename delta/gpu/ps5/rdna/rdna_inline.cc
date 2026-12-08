@@ -9,6 +9,7 @@
 #include "base/algorithm.h"
 #include "base/containers/hash_map.h"
 #include "base/logging.h"
+#include "hash/fnv.h"
 #include "options/options.h"
 #include "base/strings/xstring.h"
 #include "gpu/ps5/rdna/rdna_compute.h"
@@ -32,10 +33,6 @@ constexpr u32 kMaxDepth = 4;
 constexpr u32 kMaxDwords = 0x1800;
 constexpr u32 kNone = ~0u;
 constexpr u64 kHashSeed = 1469598103934665603ull;
-
-void Mix(u64& h, u64 v) {
-  h = (h ^ v) * 1099511628211ull;
-}
 
 bool IsSop1(const Inst& inst, u32 op) {
   return inst.enc == Enc::kSop1 && inst.opcode == op;
@@ -73,7 +70,7 @@ u32 BranchTarget(const Inst& inst) {
 u64 HashDwords(const u32* code, u32 dwords) {
   u64 h = kHashSeed;
   for (u32 i = 0; i < dwords; i++)
-    Mix(h, code[i]);
+    h = hash::Fnv1a64Mix(h, code[i]);
   return h;
 }
 
@@ -117,8 +114,8 @@ class Inliner {
       return Fail("callee decode");
     const u32 length = callee.back().pc + callee.back().size;
     const u64 hash = HashDwords(code, length);
-    Mix(out_->hash, address);
-    Mix(out_->hash, hash);
+    out_->hash = hash::Fnv1a64Mix(out_->hash, address);
+    out_->hash = hash::Fnv1a64Mix(out_->hash, hash);
     out_->callees.push_back({code, length, hash});
     static base::HashSet<u64> dumped;
     if (kDumpCallees && dumped.insert(address).second && dumped.size() <= 8) {
@@ -353,9 +350,9 @@ base::SharedPointer<const Program> CachedInlinedProgram(const u32* code,
   const u32 count = base::Min(user_sgprs, 32u);
   const auto key_of = [&] {
     u64 key = kHashSeed;
-    Mix(key, u64{count} << 32 | user_sgpr_base);
+    key = hash::Fnv1a64Mix(key, u64{count} << 32 | user_sgpr_base);
     for (u32 source : entry.sources)
-      Mix(key, source < count ? user_data[source] : 0);
+      key = hash::Fnv1a64Mix(key, source < count ? user_data[source] : 0);
     return key;
   };
   const u64 generation = ProgramGeneration();

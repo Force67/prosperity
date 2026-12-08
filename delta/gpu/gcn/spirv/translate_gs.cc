@@ -1,7 +1,6 @@
 /*
  * PS4Delta : PS4 emulation and research project
  */
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 #include "base/containers/array.h"
 #include "base/containers/hash_map.h"
@@ -284,4 +283,3 @@ void EmitGsMessage(Translator& t, const Inst& inst, StageContext& sc) {
 }
 
 }  // namespace gpu::gcn
-#endif

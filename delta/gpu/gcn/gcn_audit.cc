@@ -19,6 +19,7 @@
 #include "base/memory/move.h"
 #include "base/strings/xstring.h"
 #include "gpu/gcn/gcn_disasm.h"
+#include "hash/fnv.h"
 #include "options/options.h"
 
 namespace {
@@ -36,14 +37,6 @@ const char* DumpDir() {
 
 const char* AuditEnv() {
   return kShAudit;
-}
-
-u64 Fnv1a(const void* data, size_t bytes) {
-  const auto* p = static_cast<const u8*>(data);
-  u64 h = 0xcbf29ce484222325ull;
-  for (size_t i = 0; i < bytes; i++)
-    h = (h ^ p[i]) * 0x100000001b3ull;
-  return h;
 }
 
 bool ExpectedSilent(const Inst& inst) {
@@ -330,8 +323,8 @@ void AuditEnd(const base::Vector<u32>* spirv) {
   }
   const u32 dwords =
       program.empty() ? 0 : program.back().pc + program.back().size;
-  const u64 hash = Fnv1a(a.code, dwords * 4ull);
-  const u64 key = hash ^ Fnv1a(a.stage, std::strlen(a.stage));
+  const u64 hash = hash::Fnv1a64(a.code, dwords * 4ull);
+  const u64 key = hash ^ hash::Fnv1a64(a.stage, std::strlen(a.stage));
   auto it = g_by_key.find(key);
   if (it != g_by_key.end()) {
     g_records[it->second].recompiles++;

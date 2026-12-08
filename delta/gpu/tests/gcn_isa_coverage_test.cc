@@ -141,27 +141,60 @@ Outcome Run(const Case& c, Stage stage, const TexVariant& tex = kPlain2d) {
   };
   switch (stage) {
     case kVs:
-      ok = keep(gpu::gcn::Recompile(code.data(), nullptr, user_data, user_data,
-                                    0, nullptr, 0, tex.is_3d, tex.is_1d,
-                                    tex.is_uint, 0, 0xFF, false, nullptr, 0,
-                                    gpu::gcn::kColFormatUnknown, tex.is_cube));
+      ok = keep(gpu::gcn::Recompile({.vs_code = code.data(),
+                                     .ps_code = nullptr,
+                                     .vs_user_data = user_data,
+                                     .ps_user_data = user_data,
+                                     .ps_input_ena = 0,
+                                     .ps_in_cntl = nullptr,
+                                     .ps_num_interp = 0,
+                                     .tex_3d_mask = tex.is_3d,
+                                     .tex_1d_mask = tex.is_1d,
+                                     .tex_uint_mask = tex.is_uint,
+                                     .mrt_uint_mask = 0,
+                                     .mrt_bound_mask = 0xFF,
+                                     .gl_clip_space = false,
+                                     .gs = nullptr,
+                                     .int_attr_mask = 0,
+                                     .col_format = gpu::gcn::kColFormatUnknown,
+                                     .tex_cube_mask = tex.is_cube}));
       break;
     case kPs: {
       base::Vector<u32> vs(kTrivialVs, kTrivialVs + 3);
       vs.resize(4096);
       // Inputs 0..3 enabled, interpolated via the PS_INPUT_CNTL default.
       const u32 in_cntl[32] = {0, 1, 2, 3};
-      ok = keep(gpu::gcn::Recompile(vs.data(), code.data(), user_data,
-                                    user_data, /*ps_input_ena=*/0x2, in_cntl,
-                                    /*ps_num_interp=*/4, tex.is_3d, tex.is_1d,
-                                    tex.is_uint, 0, 0xFF, false, nullptr, 0,
-                                    gpu::gcn::kColFormatUnknown, tex.is_cube));
+      ok = keep(gpu::gcn::Recompile({.vs_code = vs.data(),
+                                     .ps_code = code.data(),
+                                     .vs_user_data = user_data,
+                                     .ps_user_data = user_data,
+                                     .ps_input_ena = 0x2,
+                                     .ps_in_cntl = in_cntl,
+                                     .ps_num_interp = 4,
+                                     .tex_3d_mask = tex.is_3d,
+                                     .tex_1d_mask = tex.is_1d,
+                                     .tex_uint_mask = tex.is_uint,
+                                     .mrt_uint_mask = 0,
+                                     .mrt_bound_mask = 0xFF,
+                                     .gl_clip_space = false,
+                                     .gs = nullptr,
+                                     .int_attr_mask = 0,
+                                     .col_format = gpu::gcn::kColFormatUnknown,
+                                     .tex_cube_mask = tex.is_cube}));
       break;
     }
     case kCs: {
-      const auto r = gpu::gcn::RecompileCompute(code.data(), 64, 1, 1, 16, 0x1,
-                                                1024, 0, tex.is_uint, 0,
-                                                tex.is_cube);
+      const auto r = gpu::gcn::RecompileCompute({.cs_code = code.data(),
+                                                 .num_thread_x = 64,
+                                                 .num_thread_y = 1,
+                                                 .num_thread_z = 1,
+                                                 .user_sgpr = 16,
+                                                 .tgid_enable = 0x1,
+                                                 .lds_dwords = 1024,
+                                                 .native_mask = 0,
+                                                 .uint_mask = tex.is_uint,
+                                                 .shared_mask = 0,
+                                                 .cube_mask = tex.is_cube});
       if (!r.spirv.empty())
         o.modules.push_back(r.spirv);
       ok = r.ok;

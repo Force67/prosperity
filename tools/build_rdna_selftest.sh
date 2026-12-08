@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 
 B=${BUILD:-build}
 OUT=/tmp/rdna_selftest
-c++ -std=c++20 -DDELTA_HAVE_SPIRV_BACKEND=1 \
+c++ -std=c++20 \
   -Ivendor/SPIRV-Headers/include \
   -Idelta -Ishared -Ivendor/equilibrium \
   tools/rdna_selftest.cc \

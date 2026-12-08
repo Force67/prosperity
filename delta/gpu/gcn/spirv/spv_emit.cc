@@ -2,7 +2,6 @@
  * PS4Delta : PS4 emulation and research project
  */
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 #include "gpu/gcn/spirv/spv_emit.h"
 #include "base/arch.h"
@@ -12,6 +11,7 @@
 #include "base/containers/vector.h"
 #include "base/memory/move.h"
 #include "base/strings/xstring.h"
+#include "hash/fnv.h"
 
 namespace gpu::gcn::spirv {
 
@@ -33,12 +33,16 @@ void Module::PutString(base::Vector<u32>& sec, const base::String& s) {
     sec.push_back(w);
 }
 
-void Module::Instr(base::Vector<u32>& sec,
-                   spv::Op op,
-                   const base::Vector<u32>& ops) {
+void Module::Instr(base::Vector<u32>& sec, spv::Op op, Ids ops) {
   const u32 wc = 1 + static_cast<u32>(ops.size());
   sec.push_back((wc << 16) | static_cast<u32>(op));
   sec.insert(sec.end(), ops.begin(), ops.end());
+}
+void Module::Instr(base::Vector<u32>& sec, spv::Op op, Ids head, Ids tail) {
+  const u32 wc = 1 + static_cast<u32>(head.size() + tail.size());
+  sec.push_back((wc << 16) | static_cast<u32>(op));
+  sec.insert(sec.end(), head.begin(), head.end());
+  sec.insert(sec.end(), tail.begin(), tail.end());
 }
 
 Module::Module() {
@@ -260,25 +264,20 @@ Id Module::Variable(Id ptr_type, spv::StorageClass sc, Id init) {
   globals_.push_back(id);
   return id;
 }
-void Module::Decorate(Id target,
-                      spv::Decoration dec,
-                      const base::Vector<u32>& operands) {
+void Module::Decorate(Id target, spv::Decoration dec, Ids operands) {
   if (operands.empty() &&
       !decorated_
            .insert((static_cast<u64>(target) << 32) | static_cast<u32>(dec))
            .second)
     return;
-  base::Vector<u32> ops{target, static_cast<u32>(dec)};
-  ops.insert(ops.end(), operands.begin(), operands.end());
-  Instr(decos_, spv::Op::OpDecorate, ops);
+  Instr(decos_, spv::Op::OpDecorate, {target, static_cast<u32>(dec)}, operands);
 }
 void Module::MemberDecorate(Id struct_type,
                             u32 member,
                             spv::Decoration dec,
-                            const base::Vector<u32>& operands) {
-  base::Vector<u32> ops{struct_type, member, static_cast<u32>(dec)};
-  ops.insert(ops.end(), operands.begin(), operands.end());
-  Instr(decos_, spv::Op::OpMemberDecorate, ops);
+                            Ids operands) {
+  Instr(decos_, spv::Op::OpMemberDecorate,
+        {struct_type, member, static_cast<u32>(dec)}, operands);
 }
 void Module::Name(Id target, const base::String& n) {
   base::Vector<u32> ops{target};
@@ -308,12 +307,9 @@ void Module::EntryPoint(spv::ExecutionModel model,
   ops.insert(ops.end(), globals_.begin(), globals_.end());
   Instr(entries_, spv::Op::OpEntryPoint, ops);
 }
-void Module::ExecMode(Id fn,
-                      spv::ExecutionMode mode,
-                      const base::Vector<u32>& operands) {
-  base::Vector<u32> ops{fn, static_cast<u32>(mode)};
-  ops.insert(ops.end(), operands.begin(), operands.end());
-  Instr(exec_modes_, spv::Op::OpExecutionMode, ops);
+void Module::ExecMode(Id fn, spv::ExecutionMode mode, Ids operands) {
+  Instr(exec_modes_, spv::Op::OpExecutionMode, {fn, static_cast<u32>(mode)},
+        operands);
 }
 void Module::Capability(spv::Capability cap) {
   for (size_t i = 0; i + 1 < caps_.size(); i += 2)
@@ -463,10 +459,10 @@ Id Module::Reuse(const u32 (&head)[2],
                  size_t count,
                  u64* key) const {
   u64 h = 1469598103934665603ull;
-  h = (h ^ head[0]) * 1099511628211ull;
-  h = (h ^ head[1]) * 1099511628211ull;
+  h = hash::Fnv1a64Mix(h, head[0]);
+  h = hash::Fnv1a64Mix(h, head[1]);
   for (size_t i = 0; i < count; i++)
-    h = (h ^ rest[i]) * 1099511628211ull;
+    h = hash::Fnv1a64Mix(h, rest[i]);
   *key = h;
   const auto it = computed_.find(h);
   if (it == computed_.end() || it->second.block != cur_block_)
@@ -489,7 +485,7 @@ void Module::Remember(u64 key, Id id, u32 offset) {
   computed_[key] = {cur_block_, id, offset};
 }
 
-Id Module::Fold(spv::Op op, Id result_type, const base::Vector<Id>& operands) {
+Id Module::Fold(spv::Op op, Id result_type, Ids operands) {
   switch (op) {
     case spv::Op::OpSelect:
       if (operands.size() != 3)
@@ -619,7 +615,7 @@ Id Module::Fold(spv::Op op, Id result_type, const base::Vector<Id>& operands) {
   }
 }
 
-Id Module::Emit(spv::Op op, Id result_type, const base::Vector<Id>& operands) {
+Id Module::Emit(spv::Op op, Id result_type, Ids operands) {
   if (const Id folded = Fold(op, result_type, operands))
     return folded;
   const bool pure = cur_block_ && IsPure(op);
@@ -640,25 +636,35 @@ Id Module::Emit(spv::Op op, Id result_type, const base::Vector<Id>& operands) {
     Remember(key, id, offset);
   return id;
 }
-void Module::EmitVoid(spv::Op op, const base::Vector<Id>& operands) {
+void Module::EmitVoid(spv::Op op, Ids operands) {
   Instr(fn_body_, op, operands);
 }
-Id Module::ExtInst(Id result_type,
-                   u32 glsl_op,
-                   const base::Vector<Id>& operands) {
+Id Module::ExtInst(Id result_type, u32 glsl_op, Ids operands) {
   const bool pure =
       cur_block_ && glsl_op != 35 && glsl_op != 51 && glsl_op < 76;
-  base::Vector<u32> ops{result_type, 0, glsl_ext_, glsl_op};
-  ops.insert(ops.end(), operands.begin(), operands.end());
+  const size_t n = 4 + operands.size();
+  u32 local[8];
+  base::Vector<u32> heap;
+  u32* ops = local;
+  if (n > 8) {
+    heap.resize(n);
+    ops = heap.data();
+  }
+  ops[0] = result_type;
+  ops[1] = 0;
+  ops[2] = glsl_ext_;
+  ops[3] = glsl_op;
+  for (size_t i = 4; i < n; i++)
+    ops[i] = operands[i - 4];
   u64 key = 0;
   if (pure)
     if (const Id id = Reuse({static_cast<u32>(spv::Op::OpExtInst), result_type},
-                            ops.data() + 2, ops.size() - 2, &key))
+                            ops + 2, n - 2, &key))
       return id;
   const Id id = Alloc();
   ops[1] = id;
   const u32 offset = static_cast<u32>(fn_body_.size());
-  Instr(fn_body_, spv::Op::OpExtInst, ops);
+  Instr(fn_body_, spv::Op::OpExtInst, Ids(ops, n));
   NoteType(id, result_type);
   if (pure)
     Remember(key, id, offset);
@@ -671,10 +677,19 @@ Id Module::Load(Id type, Id ptr) {
 void Module::Store(Id ptr, Id value) {
   EmitVoid(spv::Op::OpStore, {ptr, value});
 }
-Id Module::AccessChain(Id ptr_type, Id base, const base::Vector<Id>& indices) {
-  base::Vector<Id> ops{base};
-  ops.insert(ops.end(), indices.begin(), indices.end());
-  return Emit(spv::Op::OpAccessChain, ptr_type, ops);
+Id Module::AccessChain(Id ptr_type, Id root, Ids indices) {
+  const size_t n = 1 + indices.size();
+  Id local[16];
+  base::Vector<Id> heap;
+  Id* ops = local;
+  if (n > 16) {
+    heap.resize(n);
+    ops = heap.data();
+  }
+  ops[0] = root;
+  for (size_t i = 1; i < n; i++)
+    ops[i] = indices[i - 1];
+  return Emit(spv::Op::OpAccessChain, ptr_type, Ids(ops, n));
 }
 Id Module::Bitcast(Id type, Id value) {
   if (TypeOf(value) == type)
@@ -716,7 +731,7 @@ Id Module::CompositeExtract(Id type, Id composite, u32 index) {
     Remember(key, id, offset);
   return id;
 }
-Id Module::CompositeConstruct(Id type, const base::Vector<Id>& parts) {
+Id Module::CompositeConstruct(Id type, Ids parts) {
   return Emit(spv::Op::OpCompositeConstruct, type, parts);
 }
 
@@ -782,4 +797,3 @@ base::Vector<u32> Module::Assemble() const {
 
 }  // namespace gpu::gcn::spirv
 
-#endif

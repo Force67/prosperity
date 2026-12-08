@@ -56,7 +56,7 @@ bool FlushCsWritesForGpu(Renderer& renderer,
                          const char* why);
 bool SettleGuestWrites(u64 base, u64 bytes, const char* why);
 bool SpeculateGuestRead(u64 base, u64 bytes);
-bool FlushCsWritesFrameEnd(Renderer& renderer, bool writeback);
+bool FlushCsWritesFrameEnd(Renderer& renderer);
 bool CsTracksGuestWrites();
 
 bool ReadGds(Renderer& renderer, u32 offset, void* data, u32 bytes);

@@ -135,6 +135,9 @@ void RunGraphics();
 u64 EnqueueGraphics(GraphicsJob job);
 
 constexpr u32 kMaxIbDepth = 8;
+// Chains do not nest, so they are bounded by hops instead: a chain that loops
+// back on itself would otherwise hang the CP thread.
+constexpr u32 kMaxIbChain = 1u << 16;
 
 bool IsLabelAddress(u64 address) {
   return IsGuestAddress(address);
@@ -271,8 +274,9 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
   if (MemWatchHit(dst, bytes))
     BASE_LOGI("memwatch", "DMA_DATA control={:#x} src={:#x} dst={:#x} bytes={}",
               control, (unsigned long)src, (unsigned long)dst, bytes);
-  const auto addressable = [](u64 address) {
-    return address >= 0x1000000ull && address < 0x20000000000ull;
+  const auto addressable = [](u64 address, u64 bytes) {
+    return address >= 0x1000000ull && address < kGuestEnd &&
+           bytes <= kGuestEnd - address;
   };
   bool copied = false;
   if (!kNoCopy && bytes && (src_sel == 1 || dst_sel == 1)) {
@@ -283,9 +287,8 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
   }
   constexpr u32 kLabelBytes = 64;
   if (!kNoCopy && src_is_memory && dst_is_memory && bytes &&
-      bytes <= 0x1000000u && src != dst && addressable(src) &&
-      addressable(src + bytes) && addressable(dst) &&
-      addressable(dst + bytes)) {
+      bytes <= 0x1000000u && src != dst && addressable(src, bytes) &&
+      addressable(dst, bytes)) {
     if (bytes <= kLabelBytes) {
       render::FlushCsWritesRange(renderer, src, bytes, "dma");
       render::FlushCsWritesRange(renderer, dst, bytes, "dma");
@@ -315,7 +318,7 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
     }
   }
   if (!kNoCopy && src_sel == 2 && dst_is_memory && bytes &&
-      bytes <= 0x8000000u && addressable(dst) && addressable(dst + bytes)) {
+      bytes <= 0x8000000u && addressable(dst, bytes)) {
     const u32 fill = body[1];
     if (bytes <= kLabelBytes) {
       u32 filled[kLabelBytes / 4];
@@ -1011,6 +1014,7 @@ u32 Walk(render::Renderer& renderer,
   u32 predicate_end = 0;
   const u32* chain_to = nullptr;
   u32 chain_words = 0;
+  u32 hops = 0;
   const auto stalled_at = [&](u32 at) {
     g_queue->stall.resume[base::Min(depth, 9u)] = p + at;
     g_queue->stall.resume_end[base::Min(depth, 9u)] = p + words;
@@ -1098,7 +1102,7 @@ u32 Walk(render::Renderer& renderer,
         // how command buffers link their chunks; nesting each hop would run
         // into the depth limit and drop the rest of the stream.
         const bool chain = ((body[2] >> 20) & 1) && depth > 0;
-        if (follow && chain) {
+        if (follow && chain && hops++ < kMaxIbChain) {
           render::FlushCsWritesRange(
               renderer, ib, static_cast<u64>(ib_words) * sizeof(u32), "ib");
           chain_to = reinterpret_cast<const u32*>(ib);

@@ -2,7 +2,6 @@
  * PS4Delta : PS4 emulation and research project
  */
 
-#ifdef DELTA_HAVE_SPIRV_BACKEND
 
 #include "base/arch.h"
 #include "base/containers/hash_map.h"
@@ -2438,4 +2437,3 @@ bool EmitVop3Sad(Translator& t,
 
 }  // namespace gpu::gcn
 
-#endif

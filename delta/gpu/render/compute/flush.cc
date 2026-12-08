@@ -120,7 +120,7 @@ static bool FlushCsWritesImpl(Renderer& renderer,
   return all_current;
 }
 
-bool FlushCsWritesFrameEnd(Renderer& renderer, bool writeback) {
+bool FlushCsWritesFrameEnd(Renderer& renderer) {
   DELTA_ZONE("gpu.cs_flush_frame_end");
   ReportGpuMemory();
   const WaitReaderScope reader("frame-end");
@@ -130,37 +130,6 @@ bool FlushCsWritesFrameEnd(Renderer& renderer, bool writeback) {
     return false;
   }
   const u64 t0 = NowNs();
-  bool all_current = true;
-  if (writeback) {
-    auto stays = [](u64 base, CsRange& e) {
-      if (CsLazyKept(base, e))
-        return true;
-      return kCsImageLazyWb && e.truth && e.gpu_dirty && !e.imported &&
-             (e.rt_seq == e.write_seq || CsRefreshRtInFrame(base, e));
-    };
-    for (u64 base : DirtyBases(/*ordered=*/true)) {
-      auto it = g_cs.ranges.find(base);
-      if (it == g_cs.ranges.end() || !it->second.gpu_dirty)
-        continue;
-      if (stays(it->first, it->second)) {
-        g_cs_stats.lazy_kept_n++;
-        g_cs_stats.lazy_kept_bytes += it->second.size;
-        continue;
-      }
-      const CsRange& fe = it->second;
-      g_cs_stats.NoteWriteback("frame-end", (fe.truth           ? "/img"
-                                             : fe.image_staging ? "/lin"
-                                                                : "/buf"));
-      g_cs_stats.wb_why_bytes += fe.size;
-      if (!CsRangeFlushOne(it->first, it->second)) {
-        if (g_cs.failed) {
-          renderer.state = nullptr;
-          return false;
-        }
-        all_current = false;
-      }
-    }
-  }
   if (kCsAged && g_frame.num % 120 == 0) {
     u32 logged = 0;
     for (const auto& [base, e] : g_cs.ranges) {
@@ -186,9 +155,8 @@ bool FlushCsWritesFrameEnd(Renderer& renderer, bool writeback) {
       auto it = g_cs.evict_next++;
       CsRange& e = it->second;
       if (e.pending_batch || CsFrameReferenced(e) ||
-          e.last_used_frame + 60 >= g_frame.num || (writeback && e.gpu_dirty)) {
+          e.last_used_frame + 60 >= g_frame.num)
         continue;
-      }
       if (e.gpu_dirty) {
         g_cs_stats.NoteWriteback("idle");
         g_cs_stats.wb_why_bytes += e.size;
@@ -208,7 +176,7 @@ bool FlushCsWritesFrameEnd(Renderer& renderer, bool writeback) {
     return false;
   }
   g_stats.ns_cs_out += NowNs() - t0;
-  return all_current;
+  return true;
 }
 
 bool FlushCsWritesAt(Renderer& renderer, u64 base, const char* why) {
@@ -232,13 +200,6 @@ static bool FlushDirtyRanges(Renderer& renderer,
                              u64 bytes,
                              const char* why);
 
-DELTA_OPTION(bool, kSpeculateReads, "DELTA_GPU_SPECULATE_READS", true);
-DELTA_OPTION(bool,
-             kSrtSpans,
-             "DELTA_GPU_SRT_SPANS",
-             true,
-             "Descriptor replay reads of GPU-written buffers publish only the "
-             "pages they read");
 struct SpeculatedRead {
   u64 base, bytes, batch;
   u8 seen[64];
@@ -265,7 +226,7 @@ bool SpecVolatile(u64 base) {
 }
 
 bool SpeculateGuestRead(u64 base, u64 bytes) {
-  if (!kSpeculateReads || !bytes || bytes > sizeof(SpeculatedRead::seen) ||
+  if (!bytes || bytes > sizeof(SpeculatedRead::seen) ||
       g_speculated.size() >= 4096 || SpecVolatile(base) ||
       CsRangeDirtyOverlapping(base, bytes))
     return false;
@@ -431,7 +392,7 @@ static bool FlushDirtyRanges(Renderer& renderer,
     // A descriptor read needs a few words, not the whole range.
     constexpr u64 kSpanPage = 4096;
     if (found != g_cs.ranges.end() && found->second.gpu_dirty &&
-        kSrtSpans && !std::strcmp(why, "srt") && bytes <= 16 * kSpanPage &&
+        !std::strcmp(why, "srt") && bytes <= 16 * kSpanPage &&
         GpuWriteBackSpan(dirty, found->second, base & ~(kSpanPage - 1),
                          (base + bytes + kSpanPage - 1) & ~(kSpanPage - 1))) {
       g_cs_stats.NoteWriteback("srt-span");

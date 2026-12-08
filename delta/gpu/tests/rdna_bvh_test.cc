@@ -135,8 +135,14 @@ class RdnaBvh : public testing::Test {
     }
     code[pc++] = 0xbf810000;
     gpu::rdna::NextProgramGeneration();
-    const auto compiled = gpu::rdna::RecompileCompute(code.data(), 1, 1, 1,
-                                                      indirect ? 10 : 8, 0, 0);
+    const auto compiled =
+        gpu::rdna::RecompileCompute({.cs_code = code.data(),
+                                     .num_thread_x = 1,
+                                     .num_thread_y = 1,
+                                     .num_thread_z = 1,
+                                     .user_sgpr = indirect ? 10 : 8,
+                                     .tgid_enable = 0,
+                                     .lds_dwords = 0});
     EXPECT_TRUE(compiled.ok) << "BVH at " << bvh_pc;
     if (!compiled.ok)
       return {};
@@ -275,8 +281,13 @@ TEST_F(RdnaBvh, DynamicRawBuffersAndScalarPointersWithoutBvh) {
     code[pc++] = 0x80010000;
     code[pc++] = 0xbf810000;
     gpu::rdna::NextProgramGeneration();
-    const auto compiled =
-        gpu::rdna::RecompileCompute(code.data(), 1, 1, 1, 10, 0, 0);
+    const auto compiled = gpu::rdna::RecompileCompute({.cs_code = code.data(),
+                                                       .num_thread_x = 1,
+                                                       .num_thread_y = 1,
+                                                       .num_thread_z = 1,
+                                                       .user_sgpr = 10,
+                                                       .tgid_enable = 0,
+                                                       .lds_dwords = 0});
     ASSERT_TRUE(compiled.ok);
     ASSERT_EQ(compiled.resources.size(), 2);
     EXPECT_TRUE(compiled.resources[0].runtime_address);
@@ -396,18 +407,37 @@ TEST(RdnaBvhCompile, RejectsUnsupportedControlFields) {
                                               0x80010000, 0xbf810000};
   for (u32 bit : {3u, 8u, 12u, 15u, 16u, 17u}) {
     code[0] = 0xf1989f01 ^ (1u << bit);
-    EXPECT_FALSE(gpu::rdna::RecompileCompute(code.data(), 1, 1, 1, 8, 0, 0).ok);
+    EXPECT_FALSE(gpu::rdna::RecompileCompute({.cs_code = code.data(),
+                                              .num_thread_x = 1,
+                                              .num_thread_y = 1,
+                                              .num_thread_z = 1,
+                                              .user_sgpr = 8,
+                                              .tgid_enable = 0,
+                                              .lds_dwords = 0})
+                     .ok);
   }
   code[0] = 0xf1989f01;
   code[1] = 1u << 31;
-  EXPECT_FALSE(gpu::rdna::RecompileCompute(code.data(), 1, 1, 1, 8, 0, 0).ok);
+  EXPECT_FALSE(gpu::rdna::RecompileCompute({.cs_code = code.data(),
+                                            .num_thread_x = 1,
+                                            .num_thread_y = 1,
+                                            .num_thread_z = 1,
+                                            .user_sgpr = 8,
+                                            .tgid_enable = 0,
+                                            .lds_dwords = 0})
+                   .ok);
 }
 
 TEST(RdnaBvhCompile, LaneDependentBvhDescriptorRequiresRuntimeBinding) {
   alignas(256) static base::Array<u32, 4096> code = {
       0x7e000500, 0xf1989f01, 0, 0xe0780000, 0x80010000, 0xbf810000};
-  const auto compiled =
-      gpu::rdna::RecompileCompute(code.data(), 1, 1, 1, 8, 0, 0);
+  const auto compiled = gpu::rdna::RecompileCompute({.cs_code = code.data(),
+                                                     .num_thread_x = 1,
+                                                     .num_thread_y = 1,
+                                                     .num_thread_z = 1,
+                                                     .user_sgpr = 8,
+                                                     .tgid_enable = 0,
+                                                     .lds_dwords = 0});
   ASSERT_TRUE(compiled.ok);
   ASSERT_EQ(compiled.resources.size(), 2);
   EXPECT_TRUE(compiled.resources[0].runtime_address);

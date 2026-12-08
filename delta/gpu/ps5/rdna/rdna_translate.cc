@@ -12,38 +12,9 @@
 
 #include "gpu/ps5/rdna/rdna_translate.h"
 #include "base/arch.h"
+#include "hash/fnv.h"
 #include "memory_debug/memory_debug.h"
 
-#ifndef DELTA_HAVE_SPIRV_BACKEND
-namespace gpu::rdna {
-bool HasNggTransfer(const u32*) {
-  return false;
-}
-bool HasNggPrimitiveExports(const u32*) {
-  return false;
-}
-gpu::gcn::Recompiled Recompile(const u32*,
-                               const u32*,
-                               const u32*,
-                               const u32*,
-                               u32,
-                               bool,
-                               u32,
-                               u32,
-                               const u32*,
-                               u32,
-                               const NggConfig*) {
-  const memory_debug::Scope memory_scope(memory_debug::Bucket::kShaderCache);
-  return {};
-}
-u64 FetchPlanHash(u64) {
-  return 0;
-}
-u64 MeshProbeShader() {
-  return 0;
-}
-}  // namespace gpu::rdna
-#else
 
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +33,7 @@ u64 MeshProbeShader() {
 #include "base/strings/format.h"
 #include "base/strings/to_string.h"
 #include "base/strings/xstring.h"
+#include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/gcn_audit.h"
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/spirv/spv_post.h"
@@ -70,27 +42,23 @@ u64 MeshProbeShader() {
 #include "gpu/ps5/rdna/rdna_decode.h"
 #include "gpu/ps5/rdna/rdna_emit.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
+#include "gpu/gcn/translate_options.h"
 #include "options/options.h"
 
 namespace {
 DELTA_OPTION(bool, kExpTrace, "DELTA_GPU_EXPTRACE", false);
-DELTA_OPTION(u32, kCfgMaxIter, "DELTA_GPU_CFG_MAXITER", 16384);
 DELTA_OPTION(bool, kLoopTrace, "DELTA_GPU_LOOPTRACE", false);
 DELTA_OPTION(bool, kAllowNan, "DELTA_GPU_ALLOWNAN", false);
 DELTA_OPTION(const char*, kDbgPos, "DELTA_GPU_DBGPOS", nullptr);
 DELTA_OPTION(float, kRawPos, "DELTA_GPU_RAWPOS", 0.f);
 DELTA_OPTION(bool, kDrawCensus, "DELTA_GPU_DRAWCENSUS", false);
 DELTA_OPTION(u64, kNullPs, "DELTA_GPU_NULL_PS", 0);
-DELTA_OPTION(const char*, kSpvDump, "DELTA_GPU_SPVDUMP", nullptr);
-DELTA_OPTION(bool, kAgcTrace, "DELTA_AGC_TRACE", false);
 DELTA_OPTION(bool, kGpuDebugalpha, "DELTA_GPU_DEBUGALPHA", false);
 DELTA_OPTION(bool, kGpuForcecolor, "DELTA_GPU_FORCECOLOR", false);
-DELTA_OPTION(u32, kGpuPsVgpr, "DELTA_GPU_PSVGPR", 0);
 DELTA_OPTION(u32, kGpuPsVgprBlock, "DELTA_GPU_PSVGPR_BLOCK", 0);
 DELTA_OPTION(u64, kGpuPsVgprPs, "DELTA_GPU_PSVGPR_PS", 0);
 DELTA_OPTION(u32, kNggWaveInfo, "DELTA_PS5_WAVEINFO", 0x0101);
 DELTA_OPTION(bool, kGpuForcequad, "DELTA_GPU_FORCEQUAD", false);
-DELTA_OPTION(bool, kGpuNokill, "DELTA_GPU_NOKILL", false);
 DELTA_OPTION(bool, kShift64, "DELTA_GPU_RDNA_SHIFT64", true);
 DELTA_OPTION(bool, kDirectGraphics, "DELTA_GPU_DIRECT_GRAPHICS", true);
 DELTA_OPTION(bool, kGpuPosprobe, "DELTA_GPU_POSPROBE", false);
@@ -102,12 +70,9 @@ DELTA_OPTION(bool,
              "shader's GS_ALLOC_REQ counts (tells culled from unrasterised)");
 DELTA_OPTION(bool, kGpuPosunset, "DELTA_GPU_POSUNSET", false);
 DELTA_OPTION(bool, kLdsMark, "DELTA_GPU_LDSMARK", false);
-DELTA_OPTION(int, kGpuPstex, "DELTA_GPU_PSTEX", 0);
 DELTA_OPTION(bool, kWaveMasks, "DELTA_PS5_WAVEMASK", true);
 DELTA_OPTION(bool, kGpuPsuv, "DELTA_GPU_PSUV", false);
 DELTA_OPTION(u32, kGpuPsuvAttr, "DELTA_GPU_PSUV_ATTR", 0);
-DELTA_OPTION(bool, kGpuShtrace, "DELTA_GPU_SHTRACE", false);
-DELTA_OPTION(bool, kGpuSpirvCfg, "DELTA_GPU_SPIRV_CFG", false);
 }  // namespace
 
 namespace gpu::rdna {
@@ -1639,7 +1604,11 @@ DppLane RdnaDppLane(Translator& t, Id subid, u32 ctrl) {
     r.lane = t.Or(base, t.Sub(t.U32(lane_mask), in));
     return r;
   }
-  if (ctrl >= 0x160 && ctrl <= 0x16F) {
+  if (ctrl >= 0x150 && ctrl <= 0x15F) {  // row_share: one lane to the row
+    r.lane = t.Or(row, t.U32(amount));
+    return r;
+  }
+  if (ctrl >= 0x160 && ctrl <= 0x16F) {  // row_xmask
     r.lane = t.Xor(subid, t.U32(amount));
     return r;
   }
@@ -3151,38 +3120,13 @@ u64 FetchPlanHash(u64 fetch_addr) {
   for (const FetchAttr& a : attrs)
     for (u32 field : {a.semantic, a.num_comps, a.dest_vgpr, a.table_sgpr,
                       a.dword_off, a.inst_format, a.inst_offset})
-      h = (h ^ field) * 1099511628211ull;
+      h = hash::Fnv1a64Mix(h, field);
   return h;
 }
 
 namespace {
 
 thread_local u64 g_vs_addr = 0;
-
-Id DeclareUserData(Translator& t) {
-  const Id words = t.m.TypeArray(t.t_u, 16);
-  t.m.Decorate(words, spv::Decoration::ArrayStride, {4});
-  const bool code_base = gpu::gcn::PushCodeBase();
-  const Id block = code_base ? t.m.TypeStruct({words, t.t_u, t.t_u})
-                             : t.m.TypeStruct({words});
-  t.m.Decorate(block, spv::Decoration::Block);
-  t.m.MemberDecorate(block, 0, spv::Decoration::Offset,
-                     {t.user_data_slot * 64});
-  if (code_base) {
-    t.m.MemberDecorate(block, 1, spv::Decoration::Offset,
-                       {128 + t.user_data_slot * 8});
-    t.m.MemberDecorate(block, 2, spv::Decoration::Offset,
-                       {132 + t.user_data_slot * 8});
-  }
-  const Id v =
-      t.m.Variable(t.m.TypePointer(spv::StorageClass::PushConstant, block),
-                   spv::StorageClass::PushConstant);
-  if (code_base) {
-    t.pc_base_var = v;
-    t.pc_base_member = 1;
-  }
-  return v;
-}
 
 void SeedUserData(Translator& t, Id user_data, u32 sgpr_base, u32 count) {
   const Id p_u = t.m.TypePointer(spv::StorageClass::PushConstant, t.t_u);
@@ -3260,7 +3204,7 @@ bool TranslateVs(const Program& program,
                {static_cast<u32>(spv::BuiltIn::PointSize)});
   iface.push_back(point_out);
 
-  const Id user_data = DeclareUserData(t);
+  const Id user_data = gpu::gcn::DeclareUserData(t, t.user_data_slot);
   StageContext direct_decl;
   if (r.direct_vs)
     gpu::gcn::DeclareDirectMemory(t, direct_decl);
@@ -3941,7 +3885,7 @@ bool TranslatePs(const Program& program,
                          mimg_plan.binding_storage[i],
                          ((sc.tex_3d_mask >> i) & 1u) != 0});
 
-  const Id user_data = DeclareUserData(t);
+  const Id user_data = gpu::gcn::DeclareUserData(t, t.user_data_slot);
   if (sc.direct)
     gpu::gcn::DeclareDirectMemory(t, sc);
   sc.main_fn = t.m.BeginFunction(t.t_void, t.t_fn);
@@ -4015,15 +3959,6 @@ bool TranslatePs(const Program& program,
   return true;
 }
 
-bool TranslateDepthOnlyPs(Translator& t) {
-  const Id main_fn = t.m.BeginFunction(t.t_void, t.t_fn);
-  t.m.ReturnVoid();
-  t.m.EndFunction();
-  t.m.EntryPoint(spv::ExecutionModel::Fragment, main_fn, "main", {});
-  t.m.ExecMode(main_fn, spv::ExecutionMode::OriginUpperLeft);
-  return true;
-}
-
 }  // namespace
 
 bool HasNggTransfer(const u32* code) {
@@ -4066,7 +4001,6 @@ u32 LdsAccess(const Inst& inst) {
   return atomic_rtn ? 3 : read ? 1 : 2;
 }
 
-DELTA_OPTION(bool, kStructuredCfg, "DELTA_GPU_STRUCTURED_CFG", true);
 DELTA_OPTION(bool, kCfgTrace, "DELTA_GPU_CFGTRACE", false);
 
 namespace {
@@ -4743,17 +4677,10 @@ void EmitCfg(Translator& t, const Program& program, StageContext& sc) {
   t.block_active = 0;
 }
 
-Recompiled Recompile(const u32* vs_code,
-                     const u32* ps_code,
-                     const u32* vs_user_data,
-                     const u32* ps_user_data,
-                     u32 ps_input_ena,
-                     bool gl_clip_space,
-                     u32 vs_user_sgprs,
-                     u32 ps_user_sgprs,
-                     const u32* ps_in_cntl,
-                     u32 ps_num_interp,
-                     const NggConfig* ngg) {
+Recompiled Recompile(const GfxShaderInputs& in) {
+  const auto [vs_code, ps_code, vs_user_data, ps_user_data, ps_input_ena,
+              gl_clip_space, vs_user_sgprs, ps_user_sgprs, ps_in_cntl,
+              ps_num_interp, ngg] = in;
   const memory_debug::Scope memory_scope(memory_debug::Bucket::kShaderCache);
   Recompiled r;
   if (!vs_code || !vs_user_data || !ps_user_data)
@@ -4833,7 +4760,7 @@ Recompiled Recompile(const u32* vs_code,
   if (ps_code ? !TranslatePs(ps_program, flat_attrs, ps_input_ena, r, tp,
                              ps_user_sgprs, ps_in_cntl, ps_num_interp,
                              &vs_exported_params)
-              : !TranslateDepthOnlyPs(tp))
+              : !gpu::gcn::TranslateDepthOnlyPs(tp))
     return r;
   if (gpu::gcn::HadUnsupported()) {
     if (ShDbg() || kDrawCensus)
@@ -4849,13 +4776,14 @@ Recompiled Recompile(const u32* vs_code,
       gpu::gcn::EmitRectListGeometry(r.num_params, flat_attrs);
   base::String err;
   base::Vector<u32> vs_spirv, fs_spirv;
-  gpu::gcn::spirv::Prefetch(ps);
-  if (!gpu::gcn::spirv::Finalize(vs, &vs_spirv, &err)) {
+  if (!kGpuSpirvNoopt)
+    gpu::gcn::spirv::Prefetch(ps);
+  if (!gpu::gcn::spirv::FinalizeOrValidate(vs, &vs_spirv, &err)) {
     if (gpu::gcn::TraceEnabled() || kDrawCensus)
       BASE_LOGI("rdna", "VS invalid: {}", err.c_str());
     return r;
   }
-  if (!gpu::gcn::spirv::Finalize(ps, &fs_spirv, &err)) {
+  if (!gpu::gcn::spirv::FinalizeOrValidate(ps, &fs_spirv, &err)) {
     if (gpu::gcn::TraceEnabled() || kDrawCensus)
       BASE_LOGI("rdna", "PS invalid: {}", err.c_str());
     return r;
@@ -4891,4 +4819,3 @@ Recompiled Recompile(const u32* vs_code,
 
 }  // namespace gpu::rdna
 
-#endif

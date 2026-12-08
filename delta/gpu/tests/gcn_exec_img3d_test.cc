@@ -159,8 +159,14 @@ PixelResult DrawPixel(Slot& s, const base::Vector<u32>& body) {
   const auto previous_isa = gpu::gcn::DefaultIsaMode();
   gpu::gcn::SetDefaultIsaMode(gpu::gcn::IsaMode::kBase);
   static gpu::gcn::Recompiled program;
-  program = gpu::gcn::Recompile(vs, ps, user_data, user_data, 0, nullptr, 0,
-                                /*tex_3d_mask=*/1);
+  program = gpu::gcn::Recompile({.vs_code = vs,
+                                 .ps_code = ps,
+                                 .vs_user_data = user_data,
+                                 .ps_user_data = user_data,
+                                 .ps_input_ena = 0,
+                                 .ps_in_cntl = nullptr,
+                                 .ps_num_interp = 0,
+                                 .tex_3d_mask = 1});
   gpu::gcn::SetDefaultIsaMode(previous_isa);
   EXPECT_TRUE(program.ok);
   if (!program.ok || program.ps_texs.size() != 1)

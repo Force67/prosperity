@@ -30,7 +30,6 @@
 namespace {
 DELTA_OPTION(bool, kNoDepth, "DELTA_GPU_NODEPTH", false);
 DELTA_OPTION(bool, kNoStickyRt, "DELTA_GPU_NOSTICKYRT", false);
-DELTA_OPTION(bool, kRecompOn, "DELTA_PS5_RECOMP", true);
 DELTA_OPTION(u64, kSkipVs, "DELTA_PS5_SKIPVS", 0);
 DELTA_OPTION(u32, kUdBase, "DELTA_PS5_UDBASE", 8);
 DELTA_OPTION(bool, kGsIsVs, "DELTA_PS5_GSVS", false);
@@ -42,7 +41,7 @@ namespace gpu::ps5 {
 namespace {
 
 constexpr u64 kMaxShaderBytes = 4096 * sizeof(u32);
-constexpr u32 kMaxAttrs = 8;
+constexpr u32 kMaxAttrs = render::DrawInfo::kMaxVertexAttrs;
 
 using ResolvedBuffers = base::HashMap<u32, rdna::BufferResource>;
 
@@ -215,6 +214,10 @@ void ResolveRenderTargets(const Regs& regs, render::DrawInfo& d) {
 
   static u64 last_base = 0;
   static u32 last_info = 0, last_w = 0, last_h = 0;
+  static const guest::SessionReset reset_last([] {
+    last_base = 0;
+    last_info = last_w = last_h = 0;
+  });
   if (d.mrt_count) {
     last_base = d.mrt_base[0];
     last_info = d.mrt_info[0];
@@ -389,8 +392,11 @@ void BindVertexAttributes(const gcn::Recompiled& rc,
       }
     }
     if (sel < 0) {
-      if (d.num_vbufs >= 8)
+      // Out of bindings: the attributes from here on stay unbound.
+      if (d.num_vbufs >= 8) {
+        attr_n = i;
         break;
+      }
       sel = static_cast<int>(d.num_vbufs);
       d.vbufs[d.num_vbufs++] = {reinterpret_cast<const void*>(vb.base),
                                 vb.stride, vb.num_records};
@@ -403,7 +409,7 @@ void BindVertexAttributes(const gcn::Recompiled& rc,
     attr_binding[i] = static_cast<u32>(sel);
   }
 
-  for (u32 i = 0; i < attr_n && d.num_vattrs < 8; i++) {
+  for (u32 i = 0; i < attr_n && d.num_vattrs < kMaxAttrs; i++) {
     const rdna::VBuffer& vb = attr_vbs[i];
     const u32 b = attr_binding[i];
     if (b >= d.num_vbufs)
@@ -670,7 +676,7 @@ void ResolveRecompiledShaders(const Regs& regs,
           : 0;
 
   NoteDrawDetail();
-  if (!kRecompOn || !IsGuestAddress(binding.vs_addr) ||
+  if (!IsGuestAddress(binding.vs_addr) ||
       (binding.ps_addr && !IsGuestAddress(binding.ps_addr)))
     return;
   if (!gpu::IsReadableRangeCached(binding.vs_addr, kMaxShaderBytes) ||

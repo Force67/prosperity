@@ -31,16 +31,6 @@ namespace gpu::render {
 namespace {
 DELTA_OPTION(bool, kDirect, "DELTA_GPU_DIRECT", true);
 DELTA_OPTION(bool, kDirectStats, "DELTA_GPU_DIRECT_STATS", false);
-DELTA_OPTION(bool,
-             kDirectPrefill,
-             "DELTA_GPU_DIRECT_PREFILL",
-             true,
-             "Fill the direct table for pointers in a draw's user data");
-DELTA_OPTION(bool,
-             kDirectMirrorCache,
-             "DELTA_GPU_DIRECT_MIRROR_CACHE",
-             true,
-             "Serve filled direct-table blocks from a VRAM mirror copy");
 
 constexpr u64 kBlocks = kDirectBlocks;
 constexpr u64 kFlatBlocks = gcn::kDirectFlatBlocks;
@@ -636,7 +626,7 @@ void Fill(u64 address) {
           (host &&
            WritableMapping(*host, block, block + (1ull << kDirectBlockShift)));
       const u64 cached =
-          cacheable && kDirectMirrorCache ? MirrorCacheBlock(block) : 0;
+          cacheable ? MirrorCacheBlock(block) : 0;
       if (cached)
         DirectRedirect(block, cached);
       else
@@ -861,7 +851,7 @@ void SyncGuestDirect() {
 }
 
 void PrefillGuestDirect(const u32* words, u32 count) {
-  if (!gcn::g_direct_table || !kDirectPrefill)
+  if (!gcn::g_direct_table)
     return;
   for (u32 i = 0; i + 1 < count; i++) {
     const u64 address = words[i] | (u64{words[i + 1]} << 32);
