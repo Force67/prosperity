@@ -942,15 +942,6 @@ Id BindlessSampledImage(Translator& t,
   return sampled;
 }
 
-bool MimgNamesItsLod(u32 op) {
-  if (op == 0x00 || op == 0x01)
-    return true;
-  const u32 lod_mode = op & 0x7;
-  if (op >= 0x40 && op <= 0x5f)
-    return lod_mode == 7;
-  return op >= 0x20 && op <= 0x3f && (lod_mode == 4 || lod_mode == 7);
-}
-
 namespace {
 
 // Bits per channel, R first, of the GFX7 image data formats. AMD names packed

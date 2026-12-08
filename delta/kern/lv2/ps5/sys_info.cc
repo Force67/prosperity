@@ -41,14 +41,9 @@ int PS4ABI Ps5CpusetGetaffinity(int /*level*/,
                                 i64 /*id*/,
                                 size_t cpusetsize,
                                 void* mask) {
-  if (!mask || !cpusetsize)
-    return 0;
-  std::memset(mask, 0, cpusetsize);
   // DELTA_PS5_CORES overrides the mask so a title whose job system derives
   // worker ordinals from it can be swept without a rebuild.
-  const u64 bits = kPs5Cores ? kPs5Cores : 0x7Full;  // cores 0..6
-  std::memcpy(mask, &bits,
-              cpusetsize < sizeof(bits) ? cpusetsize : sizeof(bits));
+  WriteCoreMask(mask, cpusetsize, kPs5Cores ? kPs5Cores : 0x7Full);
   return 0;
 }
 

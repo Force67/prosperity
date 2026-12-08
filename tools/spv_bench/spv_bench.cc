@@ -12,6 +12,7 @@
 #include "base/containers/vector.h"
 #include "base/strings/xstring.h"
 #include "gpu/gcn/spirv/spv_opt.h"
+#include "hash/fnv.h"
 
 namespace {
 double Now() {
@@ -84,7 +85,7 @@ int main(int argc, char** argv) {
       in_words += m.size();
       out_words += out.size();
       for (u32 w : out)
-        hash = (hash ^ w) * 1099511628211ull;
+        hash = hash::Fnv1a64Mix(hash, w);
     }
   }
   std::printf("%zu modules x%d: finalize %.3f s, %zu -> %zu "

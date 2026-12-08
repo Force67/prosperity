@@ -13,7 +13,7 @@ TEST(DmaDevice, Ps5MainAllocationsUseTheReportedPool) {
 
   u64 total = 0;
   ASSERT_EQ(device.Ioctl(0x4008800A, &total), 0);
-  ASSERT_EQ(total, 0x320000000ull);
+  ASSERT_EQ(total, 0x370000000ull);
 
   struct stat backing {};
   ASSERT_EQ(fstat(kern::DmemBackingFd(), &backing), 0);

@@ -45,18 +45,6 @@ static u64 NowNs() {
 static u64 VblankCount() {
   return guest::display::VblankCount();
 }
-// A TSC value in the same domain/rate as the guest's rdtsc, so
-// flip/vblank-status tsc fields stay comparable with rdtsc the title reads
-// itself. On native that's the raw host TSC; on FEX use the 1.6 GHz wall clock
-// the emulated rdtsc matches.
-static u64 GuestTsc() {
-#if defined(DELTA_BACKEND_NATIVE)
-  return __builtin_ia32_rdtsc();
-#else
-  return NowNs() * 16 / 10;  // ns -> 1.6 GHz ticks
-#endif
-}
-
 // Submitted targets drive GC presentation; completed targets drive status.
 static base::Atomic<u32> g_dce_current_buffer{UINT32_MAX};
 static base::Atomic<i64> g_dce_flip_arg{0};
@@ -83,10 +71,6 @@ bool DceActive() {
 
 u32 DceSubmittedBuffer() {
   return g_dce_submitted_buffer.load();
-}
-
-i64 DceSubmittedFlipArg() {
-  return g_dce_submitted_arg.load();
 }
 
 u64 DceScanoutBuffer(u32 index) {

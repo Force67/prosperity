@@ -61,13 +61,6 @@ void SetRdoffFix(uintptr_t addr);
 void SetSkipFn(uintptr_t addr);
 void MarkManifestFd(u32 fd, bool v);
 
-// DELTA_PS5_GLYPHGUARD: skip a guest CALL that blocks (a render-context getter
-// vtable dispatch that never returns in our env). Plants an int3 at `addr`;
-// when hit, sets rax=`raxVal` and advances rip past the `insnLen`-byte call, so
-// the caller continues with the injected return value instead of blocking
-// forever.
-void SetCallSkip(uintptr_t addr, long rax_val, int insn_len);
-
 // DELTA_PS5_DCBWATCH call-order trace: int3 at an engine entry (push rbp); on
 // each hit log "[order] <label> <- caller" with a timestamp, emulate the push,
 // and resume. Used to dump the actual call order of the renderer/DCB-creation

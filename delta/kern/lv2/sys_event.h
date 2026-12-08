@@ -73,9 +73,6 @@ class Equeue : public Object {
   // flip/vblank-event APIs, which add the equeue entry on the game's behalf.
   void AddEvent(u64 ident, i16 filter, void* udata);
 
-  // Remove a knote by (ident,filter). Returns true if one was removed.
-  bool RemoveEvent(u64 ident, i16 filter);
-
   // What this queue is registered for, for the report a long wait triggers:
   // the event that never arrived is the one nothing here is active on.
   void ReportRegistrations(int fd);

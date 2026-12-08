@@ -5,7 +5,6 @@
  * (negative, from clock_getcpuclockid2) that it refuses a PS4 process.
  */
 
-#include <cstring>
 #include <ctime>
 #include "base/arch.h"
 #include "guest_abi.h"
@@ -94,23 +93,6 @@ int PS4ABI Ps5ClockGetcpuclockid2(i64 id, int which, int* clock_id) {
     return -SysError::eFAULT;
   *clock_id = static_cast<int>(out);
   return 0;
-}
-
-// The guest runs in UTC: no offset and no daylight saving, so the 16-byte
-// zone record and the dst flag are all zero.
-int PS4ABI Ps5UtcToLocaltime(i64 time, i64* local, void* tz, int* dst) {
-  if (local)
-    *local = time;
-  if (tz)
-    std::memset(tz, 0, 16);
-  if (dst)
-    *dst = 0;
-  return 0;
-}
-
-int PS4ABI
-Ps5LocaltimeToUtc(i64 time, int /*type*/, i64* utc, void* tz, int* dst) {
-  return Ps5UtcToLocaltime(time, utc, tz, dst);
 }
 
 }  // namespace kern

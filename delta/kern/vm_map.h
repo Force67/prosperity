@@ -108,7 +108,6 @@ class VmMap {
   u32 Timestamp() const { return timestamp_.load(base::memory_order_relaxed); }
 
   u8* MapMemory(u8* preference, size_t size, host_memory::PageProtection);
-  void UnmapRtMemory(u8*);
 
  private:
   void PunchHoleLocked(u8* ptr, size_t size);

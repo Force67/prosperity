@@ -40,7 +40,7 @@
 // ms): draws whose T#/V# live in tables async compute rewrites every frame.
 // SpeculateGuestRead declines them as volatile (their values change each
 // frame). Removing that wait means resolving those descriptors on the GPU.
-// DELTA_SOTC_7CORE=1 (a 7th job worker) measured no gain.
+// DELTA_PS4_CORES=0x7F (a 7th job worker) measured no gain.
 //
 // MIP-PREFIX TEXTURE BRIDGE (2026-10-28). Post-process chains are written by
 // compute with 9 mips and sampled as 2-4 mip textures; the bridge declined
@@ -150,7 +150,7 @@
 
 // Job-system research knobs from the pre-fix era, off by default. The loader
 // thread and job system work now, so these are unlikely to be what you want.
-// +DELTA_SOTC_7CORE=1
+// +DELTA_PS4_CORES=0x7F
 // +DELTA_SOTC_JOBFIX=1
 // +DELTA_SOTC_JOBMOVE=1
 // +DELTA_SOTC_FORCE_WORLDDONE=1

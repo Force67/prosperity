@@ -11,6 +11,7 @@
 #include "base/logging.h"
 #include "base/math/alignment.h"
 #include "guest/session.h"
+#include "hash/fnv.h"
 #include "host_memory/host_memory.h"
 #include "io/file.h"
 
@@ -560,7 +561,7 @@ void Module::StartModuleWatch() {
         u64 h = 1469598103934665603ull;
         const auto& r = (*ranges)[i];
         for (size_t k = 0; k < r.size; k += 64)
-          h = (h ^ r.addr[k]) * 1099511628211ull;
+          h = hash::Fnv1a64Mix(h, r.addr[k]);
         if (first) {
           BASE_LOGI("modcheck", "{} seg{} {:p}+{:#x} digest={:#x}",
                     name.c_str(), i, (const void*)r.addr, r.size,
@@ -1154,23 +1155,6 @@ uintptr_t Module::GetSymbolFullName(const char* name) {
   return 0;
 }
 
-uintptr_t Module::GetSymbol2(const char* name) {
-  for (u32 i = 0; i < num_symbols_; i++) {
-    const auto* s = &symbols_[i];
-
-    if (!s->st_value)
-      continue;
-
-    const char* sname = &strtab_.ptr[s->st_name];
-
-    if (std::strcmp(sname, name) == 0) {
-      return GetAddressNptr<uintptr_t>(s->st_value);
-    }
-  }
-
-  return 0;
-}
-
 uintptr_t Module::GetSymbolByNid(const char* nid) {
   for (u32 i = 0; i < num_symbols_; i++) {
     const auto* s = &symbols_[i];
@@ -1282,64 +1266,6 @@ void Module::InstallEhFrame() {
   info_.eh_frameheader_addr = data_buffer;
   info_.eh_frameheader_size = static_cast<u32>(
       (terminated ? data_buffer_end : image_end) - data_buffer);
-}
-
-void Module::LogDbgInfo() {
-  for (u16 i = 0; i < elf_->phnum; i++) {
-    auto s = &segments_[i];
-    switch (s->type) {
-      case PT_SCE_COMMENT: {
-        // this is similar to the windows pdb path
-        auto* comment = GetOffset<SCEComment>(s->offset);
-
-        base::String name;
-        name.resize(comment->pathLength);
-        memcpy(name.data(), GetOffset<void>(s->offset + sizeof(SCEComment)),
-               comment->pathLength);
-
-        LOG_INFO("Starting: {}", name.c_str());
-        break;
-      }
-#if 0
-			case PT_SCE_LIBVERSION:
-			{
-				u8* sec = GetOffset<u8>(s->offset);
-
-				// count entries
-				i32 index = 0;
-				while (index <= s->filesz) {
-
-					i8 cb = sec[index];
-
-					// skip control byte
-					index++;
-
-					for (int i = index; i < (index + cb); i++)
-					{
-						if (sec[i] == 0x3A) {
-
-							size_t length = i - index;
-
-							base::String name;
-							name.resize(length);
-							memcpy(name.data(), &sec[index], length);
-
-							u32 version = *(u32*)& sec[i + 1];
-							u8* vptr = (u8*)& version;
-
-							std::printf("lib <%s>, version %x.%x.%x.%x\n", name.c_str(), vptr[0], vptr[1], vptr[2], vptr[3]);
-							break;
-						}
-					}
-
-					// skip forward
-					index += cb;
-				}
-				break;
-			}
-#endif
-    }
-  }
 }
 
 namespace {

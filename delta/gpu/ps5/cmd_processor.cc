@@ -1445,10 +1445,6 @@ void SubmitDcb(const void* dcb, u32 size_bytes, u32 tag) {
   EnqueueGraphics(base::move(job));
 }
 
-void SubmitCcb(const void* ccb, u32 size_bytes) {
-  SubmitDcb(ccb, size_bytes);
-}
-
 static void FinishGraphicsFlip(u64 scanout_base) {
   rdna::NextProgramGeneration();
   gpu::FrameMemoryGeneration();

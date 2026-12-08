@@ -6,6 +6,7 @@
  * in the root of the source tree.
  */
 
+#include "hash/fnv.h"
 #include "host_memory/host_memory.h"
 
 #include <sys/mman.h>
@@ -120,7 +121,7 @@ u64 MemoryMappingIdentity(const void* addr, size_t len) {
   while (base < end) {
     if (it == mappings.end() || it->first > base || it->second.end <= base)
       return 0;
-    hash = (hash ^ it->second.identity) * 1099511628211ull;
+    hash = hash::Fnv1a64Mix(hash, it->second.identity);
     base = it->second.end;
     ++it;
   }
@@ -347,12 +348,6 @@ void ForgetPinned(const void* addr, size_t len) {
     TrimDeferredLocked(lo, hi);
     DiscardUnpinnedLocked(lo, hi);
   }
-}
-
-void DiscardUnpinned(void* addr, size_t len) {
-  const auto at = reinterpret_cast<uintptr_t>(addr);
-  base::LockGuard<base::Mutex> lock(g_pinned_lock);
-  DiscardUnpinnedLocked(at, at + len);
 }
 
 void DiscardWhenUnpinned(void* addr, size_t len) {

@@ -13,6 +13,8 @@
 
 namespace kern {
 int PS4ABI sys_is_in_sandbox();
+// Clears the guest cpuset and writes the low bytes of `bits` into it.
+void WriteCoreMask(void* mask, size_t size, u64 bits);
 int PS4ABI sys_cpuset_getaffinity(int level,
                                   int which,
                                   i64 id,

@@ -45,10 +45,6 @@ void Object::Retain() {
   ref_count_++;
 }
 
-void Object::RetainHandle() {
-  objects_.Keep(handle_collection_[0]);
-}
-
 void Object::ReleaseHandle() {
   objects_.Release(handle_collection_[0]);
 }

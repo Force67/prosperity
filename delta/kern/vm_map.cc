@@ -272,12 +272,4 @@ u8* VmMap::MapMemory(u8* preference,
   return nullptr;
 }
 
-void VmMap::UnmapRtMemory(u8* ptr) {
-  base::LockGuard lock(vmlock_);
-  auto iter =
-      base::FindIf(rt_pages_.begin(), rt_pages_.end(),
-                   [&ptr](const auto& page) { return page.ptr == ptr; });
-
-  rt_pages_.erase(iter);
-}
 }  // namespace kern

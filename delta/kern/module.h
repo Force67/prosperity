@@ -136,7 +136,6 @@ class Module {
   // Indexed export lookup by NID for the PS5 global-NID resolver.
   uintptr_t GetExport(u64 nid);
   uintptr_t GetSymbolFullName(const char* name);
-  uintptr_t GetSymbol2(const char* name);
   // Resolve an exported symbol by its 11-char NID prefix (export strtab names
   // are "<nid>#<libid>#<modid>"; dlsym only knows the NID, not the inner ids).
   uintptr_t GetSymbolByNid(const char* nid);
@@ -176,7 +175,6 @@ class Module {
   // PS5 modules drop PT_SCE_DYNLIBDATA and use standard ELF dynamic tags;
   // parsed on this separate path so PS4 handling stays byte-identical.
   void DigestDynamicPs5(const ELFPgHeader* dyn_s);
-  void LogDbgInfo();
   void InstallEhFrame();
   bool SetupTls();
   bool MapImage();

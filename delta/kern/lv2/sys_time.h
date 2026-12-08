@@ -4,7 +4,6 @@
 
 #include "base/arch.h"
 #include "guest_abi.h"
-#include "kern/lv2/sys_time.h"
 
 namespace kern {
 struct sce_timespec {  // NOLINT(readability-identifier-naming): guest ABI name
@@ -16,6 +15,9 @@ int PS4ABI sys_clock_gettime(u32 clock_id, sce_timespec* tp);
 // The guest submitted a flip (see DELTA_PROCTIME_FRAME_CAP_MS).
 void NoteProcTimeFlip();
 int PS4ABI sys_nanosleep(const sce_timespec* rqtp, sce_timespec* rmtp);
+// A TSC value at the rate the guest's own rdtsc advances: the host TSC on
+// native, the 1.6 GHz wall clock FEX emulates rdtsc with otherwise.
+u64 GuestTsc();
 }  // namespace kern
 
 namespace kern {

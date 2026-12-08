@@ -31,6 +31,5 @@ void OverlayVkSetSwapchain(const base::Vector<VkImage>& images,
 // skips its own transition); false if nothing was drawn.
 bool OverlayVkRender(VkCommandBuffer cmd, u32 image_index);
 void OverlayVkShutdown();
-bool OverlayVkReady();
 
 }  // namespace ui

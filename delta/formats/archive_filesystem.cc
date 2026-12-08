@@ -28,6 +28,7 @@
 #include "base/strings/xstring.h"
 #include "base/threading/lock_guard.h"
 #include "base/threading/mutex.h"
+#include "hash/fnv.h"
 #include "io/file.h"
 #include "options/options.h"
 
@@ -58,12 +59,7 @@ constexpr char kIndexMagic[8] = {'D', 'A', 'R', 'I', 'D', 'X', '0', '1'};
 // index cache file; an archive edited in place without changing size would go
 // stale, which is not a case a read-only game dump hits.
 u64 HashPath(const char* s) {
-  u64 h = 0xcbf29ce484222325ull;
-  for (; *s; ++s) {
-    h ^= static_cast<u8>(*s);
-    h *= 0x100000001b3ull;
-  }
-  return h;
+  return hash::Fnv1a64(s, std::strlen(s));
 }
 
 base::String IndexCachePath(const char* archive_path, u64 archive_size) {

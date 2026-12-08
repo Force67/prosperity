@@ -362,13 +362,6 @@ static const char* g_ret_labels[8];
 static RetTraceInstruction g_ret_instructions[8];
 static int g_ret_count = 0;
 
-// DELTA_PS5_GLYPHGUARD call-skip (see crash.h): int3 planted over a blocking
-// vtable-dispatch call; on hit, inject rax and step past the whole call insn.
-static uintptr_t g_call_skip_addrs[8];
-static long g_call_skip_vals[8];
-static int g_call_skip_lens[8];
-static int g_call_skip_count = 0;
-
 // DELTA_FNWATCH hit counter (see crash.h).
 static constexpr int kFnWatchMax = 16;
 static uintptr_t g_fn_watch_addrs[kFnWatchMax];
@@ -822,29 +815,6 @@ bool OnSignal(int sig, siginfo_t* si, void* ucv) {
       return true;
     }
   }
-  if (sig == SIGTRAP && g_call_skip_count && ucv) {
-    auto* uc = static_cast<ucontext_t*>(ucv);
-    auto* gr = uc->uc_mcontext.gregs;
-    for (int i = 0; i < g_call_skip_count; i++) {
-      if ((uintptr_t)gr[REG_RIP] != g_call_skip_addrs[i] + 1)
-        continue;
-      static bool s_seen[8] = {};
-      if (!s_seen[i]) {
-        s_seen[i] = true;
-        char m[64];
-        int n = std::snprintf(m, sizeof(m), "[callskip] #%d fired -> rax=%ld\n",
-                              i, g_call_skip_vals[i]);
-        if (n > 0) {
-          ssize_t w = write(2, m, (size_t)n);
-          (void)w;
-        }
-      }
-      gr[REG_RAX] = g_call_skip_vals[i];  // inject the blocked call's return
-      gr[REG_RIP] =
-          g_call_skip_addrs[i] + g_call_skip_lens[i];  // step past the call
-      return true;
-    }
-  }
   if (sig == SIGTRAP && g_order_count && ucv) {
     auto* uc = static_cast<ucontext_t*>(ucv);
     auto* gr = uc->uc_mcontext.gregs;
@@ -1247,20 +1217,6 @@ void SetRdoffFix(uintptr_t addr) {
 void SetSkipFn(uintptr_t addr) {
   if (g_skip_fn_count < 8)
     g_skip_fn_addrs[g_skip_fn_count++] = addr;
-}
-void SetCallSkip(uintptr_t addr, long rax_val, int insn_len) {
-#if defined(__x86_64__)
-  if (g_call_skip_count >= 8)
-    return;
-  g_call_skip_addrs[g_call_skip_count] = addr;
-  g_call_skip_vals[g_call_skip_count] = rax_val;
-  g_call_skip_lens[g_call_skip_count] = insn_len;
-  g_call_skip_count++;
-#else
-  (void)addr;
-  (void)rax_val;
-  (void)insn_len;
-#endif
 }
 void SetOrderTrace(uintptr_t addr, const char* label) {
   if (g_order_count >= kOrderMax)
@@ -1680,7 +1636,6 @@ const guest::SessionReset g_session_reset([] {
   guest::ResetResource(g_skip_fn_count);
   guest::ResetResource(g_order_count);
   guest::ResetResource(g_ret_count);
-  guest::ResetResource(g_call_skip_count);
   guest::ResetResource(g_fn_watch_count);
   guest::ResetResource(g_fn_args_count);
   guest::ResetResource(g_wprot_base);

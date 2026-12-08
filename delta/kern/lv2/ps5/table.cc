@@ -27,6 +27,7 @@
 #include "kern/lv2/sys_dynlib.h"
 #include "kern/lv2/sys_info.h"
 #include "kern/lv2/sys_signal.h"
+#include "kern/lv2/sys_time.h"
 #include "kern/lv2/sys_vfs.h"
 #include "kern/module.h"
 #include "kern/process.h"
@@ -238,8 +239,8 @@ static const Ps5Row kPs5Rows[] = {
     {634, "thr_get_ucontext", H(&sys_thr_get_ucontext)},
     {635, "thr_set_ucontext", H(&Ps5Nosys)},
     {637, "set_phys_fmem_limit", H(&Ps5SetPhysFmemLimit)},
-    {638, "utc_to_localtime", H(&Ps5UtcToLocaltime)},
-    {639, "localtime_to_utc", H(&Ps5LocaltimeToUtc)},
+    {638, "utc_to_localtime", H(&sys_utc_to_localtime)},
+    {639, "localtime_to_utc", H(&sys_localtime_to_utc)},
     {641, "get_cpu_usage_proc", H(&Ps5Nosys)},
     {642, "get_map_statistics", H(&Ps5Eperm)},
     {646, "get_kernel_mem_statistics", H(&Ps5Eperm)},

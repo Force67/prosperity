@@ -13,6 +13,7 @@
 #include "kern/lv2/error_table.h"
 #include "kern/lv2/sys_event.h"
 #include "kern/lv2/sys_mem.h"
+#include "kern/lv2/sys_time.h"
 #include "options/options.h"
 
 extern "C" void prosperity_agc_flip(u64 scanout_base);
@@ -59,13 +60,6 @@ struct PendingFlip {
   bool ready = false;
 };
 std::deque<PendingFlip> g_pending_flips;
-u64 GuestTsc() {
-#if defined(DELTA_BACKEND_NATIVE)
-  return __builtin_ia32_rdtsc();
-#else
-  return static_cast<u64>(base::TickClock::NowNs()) * 16 / 10;
-#endif
-}
 std::mutex g_mutex;
 Port g_port;
 const guest::SessionReset g_reset([] {

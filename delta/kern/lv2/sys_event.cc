@@ -470,16 +470,6 @@ void Equeue::AddEvent(u64 ident, i16 filter, void* udata) {
     StartVblankPump();
 }
 
-bool Equeue::RemoveEvent(u64 ident, i16 filter) {
-  base::LockGuard<base::Mutex> lk(m_);
-  for (size_t j = 0; j < notes_.size(); j++)
-    if (notes_[j].ev.ident == ident && notes_[j].ev.filter == filter) {
-      notes_.erase(notes_.begin() + j);
-      return true;
-    }
-  return false;
-}
-
 // The Gnm half of filter -14: every knote registered under a small ident gets
 // its own event id. sceGnmGetEqEventType reads data whole and GetEqTimeStamp
 // reads data >> 16, so the id must survive in the low bits.

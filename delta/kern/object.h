@@ -43,7 +43,6 @@ class Object {
 
   void Retain();
   void Release();
-  void RetainHandle();
   void ReleaseHandle();
 
   Type type() const { return otype_; }
@@ -67,10 +66,4 @@ class Object {
   base::Atomic<i32> ref_count_;
 };
 
-template <typename T>
-kern::ObjectRef<T> RetainObject(T* ptr) {
-  if (ptr)
-    ptr->retain();
-  return kern::ObjectRef<T>(ptr);
-}
 }  // namespace kern

@@ -14,8 +14,6 @@ u32 SubmitDcbRing(const void* dcb,
                   u32 queue,
                   u64 visible_ns = 0);
 
-void SubmitCcb(const void* ccb, u32 size_bytes);
-
 void EndFrame(u64 scanout_base);
 
 }  // namespace gpu::ps5

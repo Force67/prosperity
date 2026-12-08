@@ -568,8 +568,4 @@ void OverlayVkShutdown() {
   g_vk = {};
 }
 
-bool OverlayVkReady() {
-  return g_vk.ready && !g_vk.fbs.empty();
-}
-
 }  // namespace ui

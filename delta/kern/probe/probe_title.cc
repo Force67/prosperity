@@ -1253,28 +1253,45 @@ void InvestigateDcbGate(Module& m) {
 // 0x1e7e09 find). Hand it a zeroed 0x20*0x20-byte bucket array up front, point
 // the registry at it, and NOP the ctor's null-write (offsets from the decrypted
 // rebirth.elf).
-void BringUpRebirthSurfaceRegistry(Module& m) {
-  u8* base = m.GetInfo().base;
-  constexpr u32 kRegistryOff = 0x687a90;  // bucket-array base pointer
-  constexpr u32 kCtorZeroOff =
-      0x1e9bcd;  // `mov qword [registry], 0` (11 bytes)
+namespace {
+// Rebirth's registry constructors zero a bucket-array pointer that the HLE'd
+// path never fills; point it at empty buckets and NOP the zeroing store so the
+// registry starts out usable. Guarded on the exact store
+// (`mov qword [rip+disp], 0`), so another build or title is left alone.
+bool InstallEmptyRegistry(Module& m,
+                          const char* tag,
+                          u32 registry_off,
+                          u32 ctor_off) {
+  constexpr size_t kStoreLen = 11;
   constexpr size_t kBucketBytes = 0x20 * 0x20;  // N buckets * stride
+  u8* base = m.GetInfo().base;
+  u8* ctor = base + ctor_off;
+  const u32 disp = registry_off - (ctor_off + kStoreLen);
+  u8 store[kStoreLen] = {0x48, 0xc7, 0x05};
+  std::memcpy(store + 3, &disp, sizeof(disp));
+  if (std::memcmp(ctor, store, kStoreLen) != 0)
+    return false;
 
   u8* buckets = AllocLowGuest(kBucketBytes);
   if (!buckets) {
-    LOG_ERROR("rebirth surface-registry: bucket alloc failed");
-    return;
+    LOG_ERROR("rebirth {}: bucket alloc failed", tag);
+    return false;
   }
-  *reinterpret_cast<u64*>(base + kRegistryOff) = reinterpret_cast<u64>(buckets);
-
-  u8* ctor = base + kCtorZeroOff;
+  *reinterpret_cast<u64*>(base + registry_off) = reinterpret_cast<u64>(buckets);
   host_memory::ProtectMem(
       reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ctor) & ~0xFFFull),
       0x1000, host_memory::PageProtection::kRwx);
-  std::memset(ctor, 0x90, 11);  // NOP the ctor's null-write
+  std::memset(ctor, 0x90, kStoreLen);
+  LOG_INFO("rebirth {}: installed empty buckets@{} -> [+{:#x}]", tag,
+           (void*)buckets, registry_off);
+  return true;
+}
+}  // namespace
 
-  LOG_INFO("rebirth surface-registry: installed empty buckets@{} -> [+{:#x}]",
-           (void*)buckets, kRegistryOff);
+void BringUpRebirthSurfaceRegistry(Module& m) {
+  if (!InstallEmptyRegistry(m, "surface-registry", 0x687a90, 0x1e9bcd))
+    return;
+  u8* base = m.GetInfo().base;
 
   // DIAGNOSTIC (DELTA_GFXCTX_WATCH): poll the rebirth GfxContext singleton's
   // command-buffer pointer (rebirth+0x687b30, field +0x38). The both-LLE render
@@ -1304,33 +1321,7 @@ void BringUpRebirthSurfaceRegistry(Module& m) {
 // + NOP the ctor write, guarded by exact ctor bytes so another PS5 title's
 // eboot is untouched. (Offsets from the decrypted eboot.)
 void BringUpRebirthEbootRegistry(Module& m) {
-  u8* base = m.GetInfo().base;
-  constexpr u32 kRegistryOff = 0x985458;  // bucket-array base pointer
-  constexpr u32 kCtorZeroOff =
-      0x56a5e7;  // `mov qword [registry], 0` (11 bytes)
-  constexpr size_t kBucketBytes = 0x20 * 0x20;  // N buckets * stride
-
-  // `mov qword [rip+0x41ae66], 0` -> eboot+0x985458. Only this build has it.
-  static const u8 kCtorBytes[] = {0x48, 0xc7, 0x05, 0x66, 0xae, 0x41,
-                                  0x00, 0x00, 0x00, 0x00, 0x00};
-  if (std::memcmp(base + kCtorZeroOff, kCtorBytes, sizeof(kCtorBytes)) != 0)
-    return;  // not this title's eboot; nothing to bring up
-
-  u8* buckets = AllocLowGuest(kBucketBytes);
-  if (!buckets) {
-    LOG_ERROR("rebirth eboot-registry: bucket alloc failed");
-    return;
-  }
-  *reinterpret_cast<u64*>(base + kRegistryOff) = reinterpret_cast<u64>(buckets);
-
-  u8* ctor = base + kCtorZeroOff;
-  host_memory::ProtectMem(
-      reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ctor) & ~0xFFFull),
-      0x1000, host_memory::PageProtection::kRwx);
-  std::memset(ctor, 0x90, 11);  // NOP the ctor's null-write
-
-  LOG_INFO("rebirth eboot-registry: installed empty buckets@{} -> [+{:#x}]",
-           (void*)buckets, kRegistryOff);
+  InstallEmptyRegistry(m, "eboot-registry", 0x985458, 0x56a5e7);
 }
 
 // DELTA_VO_PATCH replaces video setup return values (open: 1, others: 0).

@@ -55,11 +55,9 @@ bool DiscardMem(void* addr, size_t len);
 // memory). Discarding them would leave that holder on the old pages.
 void NotePinned(const void* addr, size_t len);
 void ForgetPinned(const void* addr, size_t len);
-// Discards [addr, addr+len) except the parts NotePinned covers; those are
-// discarded when their last pin goes, unless CancelDiscard maps them again.
-void DiscardUnpinned(void* addr, size_t len);
-// DiscardUnpinned, and again whenever a pin over the range goes later, until
-// CancelDiscard: for ranges the guest gave up, which imports may still span.
+// Discards [addr, addr+len) except the parts NotePinned covers, and again
+// whenever a pin over the range goes later, until CancelDiscard: for ranges
+// the guest gave up, which imports may still span.
 void DiscardWhenUnpinned(void* addr, size_t len);
 void CancelDiscard(const void* addr, size_t len);
 bool IsMemoryRangeMapped(const void* addr, size_t len);

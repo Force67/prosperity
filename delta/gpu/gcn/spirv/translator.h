@@ -1209,7 +1209,6 @@ bool PlanCbufs(const Program& program,
 void EmitCbufSmrd(Translator& t,
                   const Inst& inst,
                   const base::HashMap<u32, u32>& bindings);
-bool MimgNamesItsLod(u32 op);
 bool DsGraphicsSupported(u32 op);
 u32 GraphicsLdsDwords(const Program& program, const u8* reachable);
 base::HashSet<u32> PlanDsOwnLane(const Program& program, const u8* reachable);

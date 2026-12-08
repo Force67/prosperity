@@ -11,6 +11,8 @@
 #include <cstdint>
 
 #include "base/arch.h"
+#include "base/functional/function_ref.h"
+#include "base/strings/xstring.h"
 #include "guest_abi.h"
 
 namespace kern {
@@ -71,10 +73,20 @@ size_t ShmFstatSize(u32 fd);
 // Copies exclude resize/unlink; callers still synchronize with guest writers.
 int ShmCreate(const char* name, size_t size);
 u64 ShmIdentity(const char* name);
-int ShmRead(const char* name, size_t offset, void* data, size_t size,
+int ShmRead(const char* name,
+            size_t offset,
+            void* data,
+            size_t size,
             u64 identity = 0);
-int ShmWrite(const char* name, size_t offset, const void* data, size_t size,
+int ShmWrite(const char* name,
+             size_t offset,
+             const void* data,
+             size_t size,
              u64 identity = 0);
+// Visits every named shm with a backing, under the shm lock: name, base,
+// ftruncate'd size and mapped size.
+void ForEachShm(
+    base::FunctionRef<void(const base::String&, u8*, size_t, size_t)> visit);
 
 /*direct memory access*/
 int PS4ABI sys_dmem_container(u32 op);
@@ -85,7 +97,6 @@ namespace kern {
  * no-op since the host reclaims everything at process exit) */
 int PS4ABI sys_munmap(void* addr, size_t len);
 i64 PS4ABI sys_obreak(void* addr);
-i64 PS4ABI sys_sbrk(intptr_t incr);
 int PS4ABI sys_msync(void* addr, size_t len, int flags);
 int PS4ABI sys_madvise(void* addr, size_t len, int behav);
 int PS4ABI sys_mincore(void* addr, size_t len, char* vec);

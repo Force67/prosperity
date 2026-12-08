@@ -43,7 +43,9 @@
 // DELTA_BACKEND_NATIVE, leaving the FEX/ARM build uses without declarations.
 namespace {
 DELTA_OPTION(bool, kArndZero, "DELTA_ARND_ZERO", false);
-DELTA_OPTION(bool, kSotc7core, "DELTA_SOTC_7CORE", false);
+// The PS4 core mask, 0 for the six cores a title gets. A job system that pins
+// work to core 6 (SotC's "Resource Loading" thread) needs 0x7F.
+DELTA_OPTION(u64, kPs4Cores, "DELTA_PS4_CORES", 0);
 // libkernel's sceKernelHasTrinityMode is (socid & ~0x1f) == 0x840fc0. Titles
 // then take their Pro path, whose shaders target a newer GPU than RDNA2.
 DELTA_OPTION(bool,
@@ -110,30 +112,21 @@ int PS4ABI sys_is_in_sandbox() {
   return 0;
 }
 
+void WriteCoreMask(void* mask, size_t size, u64 bits) {
+  if (!mask || !size)
+    return;
+  std::memset(mask, 0, size);
+  std::memcpy(mask, &bits, size < sizeof(bits) ? size : sizeof(bits));
+}
+
+// A PS4 title may run on six of the eight cores; engines size their worker pool
+// from the set bits.
 int PS4ABI sys_cpuset_getaffinity(int /*level*/,
                                   int /*which*/,
                                   i64 /*id*/,
                                   size_t cpusetsize,
                                   void* mask) {
-  // Report the CPUs the title may run on. Base PS4 grants 6 cores (OS keeps
-  // 6/7). Doom64's KEX engine sizes its worker pool from the set-bit count; the
-  // old no-op gave 0 cores and ran every job serially on the main thread. Fill
-  // the low 6 bits.
-  if (mask && cpusetsize) {
-    std::memset(mask, 0, cpusetsize);
-    u64 bits = 0x3F;  // cores 0..5
-    // DELTA_SOTC_7CORE: also grant core 6. SotC pins its "Resource Loading"
-    // thread to core 6 (mask 0x40) and sizes its JobSystem workers from the
-    // set-bit count; a job pinned to core 6 is UNCLAIMABLE by workers 0..5, so
-    // the workers hot-spin on the scheduler umutex and the world-load finalize
-    // never dispatches. Granting core 6 spawns the 7th worker (ordinal 6, bit
-    // 0x40) that makes it claimable. Off by default (Isaac/Doom64 keep 6
-    // cores).
-    if (kSotc7core)
-      bits = 0x7F;  // cores 0..6
-    std::memcpy(mask, &bits,
-                cpusetsize < sizeof(bits) ? cpusetsize : sizeof(bits));
-  }
+  WriteCoreMask(mask, cpusetsize, kPs4Cores ? kPs4Cores : 0x3Full);
   return 0;
 }
 

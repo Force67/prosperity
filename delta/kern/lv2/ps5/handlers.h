@@ -25,8 +25,6 @@ int PS4ABI Ps5Eopnotsupp();
 int PS4ABI Ps5ClockGettime(int clock_id, void* tp);
 int PS4ABI Ps5ClockGetres(int clock_id, void* res);
 int PS4ABI Ps5ClockGetcpuclockid2(i64 id, int which, int* clock_id);
-int PS4ABI Ps5UtcToLocaltime(i64 time, i64* local, void* tz, int* dst);
-int PS4ABI Ps5LocaltimeToUtc(i64 time, int type, i64* utc, void* tz, int* dst);
 
 // memory
 int PS4ABI Ps5Mtypeprotect(u8* addr, size_t len, int mtype, int prot);

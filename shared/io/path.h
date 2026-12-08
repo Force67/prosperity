@@ -11,6 +11,5 @@
 #include "base/strings/xstring.h"
 
 namespace io {
-base::StringW MakeAbsPath(const base::StringW& relative);
 base::String MakeAbsPath(const base::String& relative);
 }  // namespace io

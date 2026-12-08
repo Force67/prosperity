@@ -30,26 +30,6 @@ DELTA_OPTION(const char*, kDataDir, "DELTA_DATA_DIR", nullptr);
 namespace io {
 
 #ifdef _WIN32
-base::StringW MakeAbsPath(const base::StringW& rel) {
-  static base::StringW filePath;
-  if (filePath.empty()) {
-    wchar_t buf[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    wchar_t* dirPtr = std::wcsrchr(buf, L'\\');
-    if (dirPtr)
-      dirPtr[1] = L'\0';
-    filePath = base::StringW(buf);
-  }
-
-  base::StringW out = filePath;
-  out += rel;
-
-  // backslashes everywhere
-  for (auto& c : out)
-    if (c == L'/')
-      c = L'\\';
-  return out;
-}
 
 base::String MakeAbsPath(const base::String& rel) {
   static base::String filePath;
@@ -102,16 +82,6 @@ static const base::String& ExeDir() {
 
 base::String MakeAbsPath(const base::String& rel) {
   base::String out = ExeDir();
-  out += rel;
-  return out;
-}
-
-base::StringW MakeAbsPath(const base::StringW& rel) {
-  const auto& dir = ExeDir();
-  base::StringW out;
-  out.reserve(static_cast<base::StringW::size_type>(dir.size() + rel.size()));
-  for (const char* p = dir.c_str(); *p; ++p)
-    out.push_back(static_cast<wchar_t>(*p));
   out += rel;
   return out;
 }

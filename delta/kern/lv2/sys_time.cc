@@ -163,6 +163,15 @@ int PS4ABI sys_nanosleep(const sce_timespec* rqtp, sce_timespec* rmtp) {
     }
   }
 }
+
+u64 GuestTsc() {
+#if defined(DELTA_BACKEND_NATIVE)
+  return __builtin_ia32_rdtsc();
+#else
+  return static_cast<u64>(base::TickClock::NowNs()) * 16 / 10;
+#endif
+}
+
 }  // namespace kern
 
 namespace {

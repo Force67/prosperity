@@ -10,7 +10,6 @@ class Process;
 
 bool DceActive();
 u32 DceSubmittedBuffer();
-i64 DceSubmittedFlipArg();
 u64 DceScanoutBuffer(u32 index);
 bool DceSubmitFlip(int index, int mode, i64 arg, bool wait_for_gpu = false);
 bool DceCompleteGpuFlips();

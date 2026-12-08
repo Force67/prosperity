@@ -1,3 +1,4 @@
+#include "hash/fnv.h"
 #include "main/recent_games.h"
 
 #include <sys/stat.h>
@@ -70,12 +71,8 @@ bool Decode(const base::String& text, base::String* result) {
 base::String ImagePath(const base::String& directory,
                        const base::String& path,
                        const char* kind) {
-  u64 hash = 14695981039346656037ull;
-  for (unsigned char byte : path) {
-    hash ^= byte;
-    hash *= 1099511628211ull;
-  }
-  return base::Format("{}/covers/{:016x}-{}.png", directory, hash, kind);
+  const u64 digest = hash::Fnv1a64(path.data(), path.size());
+  return base::Format("{}/covers/{:016x}-{}.png", directory, digest, kind);
 }
 
 base::Vector<u8> ReadBytes(const base::String& path, u64 limit) {
