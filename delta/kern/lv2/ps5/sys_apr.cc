@@ -189,17 +189,31 @@ int ReadFile(u32 id, u64 dst, u64 len, u64 off) {
   // EFAULT: the stream comes back short and the title gets a buffer with a
   // hole in it. Keep going until every byte is in.
   u64 got = 0;
-  for (int stalls = 0; got < n && stalls < 8;) {
+  for (int stalls = 0; got < n && stalls < 2;) {
     host_memory::BeforeHostWrite(p + got, n - got);
     f->file.Seek(static_cast<i64>(off + got), io::SeekMode::kSeekSet);
-    const u64 r = f->file.Read(p + got, n - got);
-    got += r;
-    if (got < n) {
+    got += f->file.Read(p + got, n - got);
+    if (got < n)
       ++stalls;
-      static base::Atomic<int> logged{0};
-      if (logged.fetch_add(1) < 20)
-        BASE_LOGW("apr", "short read {} off={:#x} got {:#x} of {:#x}: errno {}",
-                  f->path.c_str(), off, got, n, errno);
+  }
+  // Pages the GPU owns stay protected against the host kernel; copying from a
+  // bounce buffer faults them back like a guest store would.
+  if (got < n) {
+    constexpr u64 kChunk = 1 << 20;
+    base::Vector<u8> bounce(base::Min<u64>(n - got, kChunk));
+    while (got < n) {
+      f->file.Seek(static_cast<i64>(off + got), io::SeekMode::kSeekSet);
+      const u64 r =
+          f->file.Read(bounce.data(), base::Min<u64>(n - got, bounce.size()));
+      if (!r) {
+        static base::Atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20)
+          BASE_LOGW("apr", "short read {} off={:#x} got {:#x} of {:#x}",
+                    f->path.c_str(), off, got, n);
+        break;
+      }
+      std::memcpy(p + got, bounce.data(), r);
+      got += r;
     }
   }
   if (probe::ReadWatching())
