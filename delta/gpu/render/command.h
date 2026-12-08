@@ -113,7 +113,7 @@ struct DrawInfo {
     u32 swizzle = 0;
     u64 src = 0;
   };
-  static constexpr u32 kMaxDrawTextures = 64;
+  static constexpr u32 kMaxDrawTextures = 128;
   u32 num_texs = 0;
 
   u32 blend_control = 0;
@@ -198,13 +198,15 @@ struct GuestMemoryRange {
 };
 
 struct ComputeInfo {
-  static constexpr u32 kMaxResources = 176;
+  static constexpr u32 kMaxResources = 480;
 
   u64 cs_addr = 0;
   u64 expanded_htile_base = 0;
   u32 groups[3] = {1, 1, 1};
   u32 group_base[3] = {};
   u64 indirect_args = 0;
+  // Indirect sizes are in threads of a group this large (1 = in groups).
+  u32 indirect_divisor[3] = {1, 1, 1};
   const gcn::RecompiledCs* recomp = nullptr;
   u32 user_data[16] = {};
   struct Res {

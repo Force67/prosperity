@@ -188,7 +188,10 @@ struct ScalarReplayPlan {
     u32 target;
     u32 source;
   };
+  // In instruction order.
   base::Vector<Write> writes;
+  // Indices into `writes` of those that may write each register.
+  base::Vector<base::Vector<u32>> reg_writes;
   base::Vector<BackEdge> back_edges;
   base::Vector<u32> targets;
   bool indirect = false;
@@ -196,6 +199,7 @@ struct ScalarReplayPlan {
   base::Vector<u32> block_of;
   base::Vector<u32> idom;
   bool Dominates(u32 write_index, u32 use_index) const;
+  const Write* FirstWriteAt(u32 index) const;
 
   Loss LossAt(u32 sgpr, u32 dwords, u32 use_index) const;
   bool Covers(u32 sgpr, u32 dwords, u32 use_index) const {
@@ -237,6 +241,7 @@ base::HashMap<u32, BufferResource> ResolveBuffers(
     u32 user_sgprs,
     u32 user_sgpr_base = 0,
     u32 max_dwords = 4096,
-    u64 system_user_data_addr = 0);
+    u64 system_user_data_addr = 0,
+    const base::Vector<u32>* roots = nullptr);
 
 }  // namespace gpu::rdna

@@ -3,9 +3,11 @@
  */
 
 #include "gpu/ps5/compute_dispatch.h"
+#include "gpu/render/memory/guest_direct.h"
 #include "base/arch.h"
 #include "guest/session.h"
 
+#include <chrono>
 #include <cstring>
 
 #include "base/logging.h"
@@ -45,6 +47,12 @@ DELTA_OPTION(const char*,
              "address starts with one of these");
 DELTA_OPTION(bool, kCsAnyMem, "DELTA_PS5_CSANYMEM", false);
 DELTA_OPTION(bool, kCsNativeImages, "DELTA_GPU_CS_NATIVE_IMAGES", true);
+// DELTA_GPU_CS_WATCH=<guest address>: after every dispatch, settle the
+// watched bytes into guest memory and log the dispatch that changed them.
+// Slow (one GPU round trip per dispatch); arms after _AFTER seconds.
+DELTA_OPTION(u64, kCsWatch, "DELTA_GPU_CS_WATCH", 0);
+DELTA_OPTION(u32, kCsWatchBytes, "DELTA_GPU_CS_WATCH_BYTES", 16);
+DELTA_OPTION(float, kCsWatchAfter, "DELTA_GPU_CS_WATCH_AFTER", 0.f);
 }  // namespace
 
 namespace gpu::ps5 {
@@ -166,12 +174,11 @@ ResourceRange ResolveBufferResource(const gcn::CsResource& res,
         GpuPoolRange(out.base, pool_base, pool_end)) {
       out.size = base::Min<u64>(pool_end - out.base, kMaxWindow);
     } else if (res.runtime_address && out.base) {
-      for (const HostMapping& m : HostMappings())
-        if (out.base >= m.begin && out.base < m.end) {
-          out.size = base::Max<u64>(
-              out.size, base::Min<u64>(m.end - out.base, kMaxWindow));
-          break;
-        }
+      const base::Vector<HostMapping>& mappings = HostMappings();
+      const u32 at = FindHostMapping(mappings, out.base);
+      if (at < mappings.size())
+        out.size = base::Max<u64>(
+            out.size, base::Min<u64>(mappings[at].end - out.base, kMaxWindow));
     }
     return out;
   }
@@ -181,6 +188,11 @@ ResourceRange ResolveBufferResource(const gcn::CsResource& res,
       v.stride ? static_cast<u64>(v.stride) * v.num_records : v.num_records;
   out.size = base::Max<u64>(out.size, res.min_bytes);
   return out;
+}
+
+// COMPUTE_TMPRING_SIZE.WAVESIZE, read as 1 KiB units of scratch per wave.
+u32 ScratchLaneBytes(u32 tmpring, bool wave32) {
+  return ((tmpring >> 12) & 0x1FFF) * 1024 / (wave32 ? 32 : 64);
 }
 
 const u32* ResolveUniformImageTable(
@@ -246,6 +258,37 @@ bool ApplyFillKernel(render::Renderer& renderer,
   return true;
 }
 
+void WatchAfterDispatch(render::Renderer& renderer,
+                        u64 cs_addr,
+                        const u32 groups[3]) {
+  static const auto start = std::chrono::steady_clock::now();
+  const float elapsed = std::chrono::duration<float>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+  const u64 base = kCsWatch;
+  const u32 bytes = base::Min(kCsWatchBytes.get(), 64u) & ~3u;
+  if (elapsed < kCsWatchAfter || !bytes ||
+      !gpu::IsReadableRangeCached(base, bytes) ||
+      !render::FlushCsWritesRange(renderer, base, bytes, "cs-watch"))
+    return;
+  static u32 last[16];
+  static bool seeded = false;
+  const auto* now = reinterpret_cast<const volatile u32*>(base);
+  bool changed = !seeded;
+  for (u32 i = 0; i < bytes / 4; i++)
+    changed |= now[i] != last[i];
+  if (!changed)
+    return;
+  base::String line;
+  for (u32 i = 0; i < bytes / 4; i++) {
+    base::FormatTo(line, " {:08x}->{:08x}", last[i], now[i]);
+    last[i] = now[i];
+  }
+  seeded = true;
+  BASE_LOGI("cswatch", "t={:.1f} cs={:#x} groups=[{} {} {}]:{}", elapsed,
+            cs_addr, groups[0], groups[1], groups[2], line.c_str());
+}
+
 void DispatchCompute(render::Renderer& renderer,
                      const Regs& regs,
                      const u32* body,
@@ -255,20 +298,26 @@ void DispatchCompute(render::Renderer& renderer,
   u32 groups[3] = {count >= 1 ? body[0] : 0, count >= 2 ? body[1] : 0,
                    count >= 3 ? body[2] : 0};
   const u32 initiator = count >= 4 ? body[3] : 5;
-  u32 group_base[3] = {};
-  if (!(initiator & 4))
-    for (u32 axis = 0; axis < 3; ++axis) {
-      group_base[axis] = regs[mmCOMPUTE_START_X + axis];
-      if (groups[axis] <= group_base[axis])
-        return;
-      groups[axis] -= group_base[axis];
-    }
-  const u64 cs_addr = (static_cast<u64>(regs[mmCOMPUTE_PGM_HI] & 0xFF) << 32 |
-                       regs[mmCOMPUTE_PGM_LO])
-                      << 8;
   const u32 threads[3] = {regs[mmCOMPUTE_NUM_THREAD_X] & 0xFFFF,
                           regs[mmCOMPUTE_NUM_THREAD_Y] & 0xFFFF,
                           regs[mmCOMPUTE_NUM_THREAD_Z] & 0xFFFF};
+  // USE_THREAD_DIMENSIONS: the sizes and start are in threads, not groups.
+  const bool in_threads = (initiator & 0x20) != 0 && !indirect_args;
+  u32 group_base[3] = {};
+  for (u32 axis = 0; axis < 3; ++axis) {
+    const u32 start = initiator & 4 ? 0 : regs[mmCOMPUTE_START_X + axis];
+    if (groups[axis] <= start)
+      return;
+    groups[axis] -= start;
+    group_base[axis] = start;
+    if (in_threads && threads[axis]) {
+      groups[axis] = (groups[axis] + threads[axis] - 1) / threads[axis];
+      group_base[axis] = start / threads[axis];
+    }
+  }
+  const u64 cs_addr = (static_cast<u64>(regs[mmCOMPUTE_PGM_HI] & 0xFF) << 32 |
+                       regs[mmCOMPUTE_PGM_LO])
+                      << 8;
   const u32 rsrc2 = regs[mmCOMPUTE_PGM_RSRC2];
   const u32 user_sgpr = (rsrc2 >> 1) & 0x1F;
 
@@ -326,13 +375,28 @@ void DispatchCompute(render::Renderer& renderer,
                                   .tgid_enable = (rsrc2 >> 7) & 0x7,
                                   .lds_dwords = (rsrc2 >> 15) & 0x1FF,
                                   .trap_present = (rsrc2 & 0x40) != 0,
-                                  .wave32 = (initiator & (1u << 15)) != 0};
-  const u32* ud = regs.At(mmCOMPUTE_USER_DATA_0);
+                                  .wave32 = (initiator & (1u << 15)) != 0,
+                                  .user_data = regs.At(mmCOMPUTE_USER_DATA_0),
+                                  .scratch_lane_bytes = ScratchLaneBytes(
+                                      regs[mmCOMPUTE_TMPRING_SIZE],
+                                      (initiator & (1u << 15)) != 0)};
+  const u32* ud = shader.user_data;
   const u32 ud_dwords = base::Min(user_sgpr, 16u);
   const gcn::RecompiledCs& plan = GetComputeShader(shader, 0, 0, true);
+  if (plan.ok && plan.direct_reads)
+    render::PrefillGuestDirect(ud, ud_dwords);
+  base::Vector<u32> roots;
+  if (plan.ok && plan.direct_reads)
+    for (const gcn::CsResource& r : plan.resources) {
+      if (!r.direct)
+        roots.push_back(r.use_pc);
+      if (r.image_table_pc != ~0u)
+        roots.push_back(r.image_table_pc);
+    }
   const auto resolved = rdna::ResolveBuffers(
       reinterpret_cast<const u32*>(cs_addr), ud, ud_dwords, 0,
-      rdna::ComputeCodeDwords(reinterpret_cast<const u32*>(cs_addr)));
+      rdna::ComputeCodeDwords(reinterpret_cast<const u32*>(cs_addr)), 0,
+      plan.ok && plan.direct_reads ? &roots : nullptr);
   base::Vector<gcn::TImage> images;
   u64 native = 0, uint_mask = 0;
   if (kCsNativeImages && plan.ok && plan.native_candidates &&
@@ -443,7 +507,7 @@ void DispatchCompute(render::Renderer& renderer,
     const bool sampled = r.binding < 64 && ((native >> r.binding) & 1);
     const u32* desc = nullptr;
     base::Array<u32, 8> table_descriptor;
-    if (sampled) {
+    if (sampled || r.direct) {
     } else if (const auto it = resolved.find(r.use_pc);
                it != resolved.end() && it->second.descriptor_valid &&
                it->second.descriptor_dwords >= dwords) {
@@ -458,7 +522,7 @@ void DispatchCompute(render::Renderer& renderer,
     }
 
     ResourceRange range;
-    if (sampled) {
+    if (sampled || r.direct) {
       range.zero_fill = true;
       range.size = 16;
     } else if (base::AllOf(desc, desc + dwords, [](u32 w) { return w == 0; })) {
@@ -568,9 +632,14 @@ void DispatchCompute(render::Renderer& renderer,
       }
     }
   ci.gds_binding = rc.gds_binding;
+  if (indirect_args && (initiator & 0x20))
+    for (u32 axis = 0; axis < 3; axis++)
+      ci.indirect_divisor[axis] = base::Max(threads[axis], 1u);
   if (!ci.num_res)
     return;
   const bool dispatched = render::Dispatch(renderer, ci);
+  if (kCsWatch)
+    WatchAfterDispatch(renderer, cs_addr, groups);
   if (kCsProbe && std::strstr(probe_buf, kCsProbe))
     BASE_LOGI("csprobe", "cs={:#x} dispatch {} ({} resources)", cs_addr,
               dispatched ? "executed" : "failed", ci.num_res);

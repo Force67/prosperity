@@ -15,6 +15,7 @@
 #include "gpu/ps5/cmd_trace.h"
 #include "gpu/ps5/rdna/rdna_compute.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
+#include "gpu/ps5/rdna/rdna_inline.h"
 #include "gpu/ps5/rdna/rdna_translate.h"
 
 #include "base/containers/array.h"
@@ -22,6 +23,7 @@
 #include "base/containers/map.h"
 #include "base/hashing/hash.h"
 #include "base/logging.h"
+#include "base/strings/xstring.h"
 #include "options/options.h"
 
 namespace gpu::ps5 {
@@ -44,6 +46,7 @@ struct GraphicsKey {
   u64 gs = 0;
   base::Array<u32, 6> ngg{};
   u64 direct_table = 0;
+  u64 code_base = 0;
 
   bool operator==(const GraphicsKey& other) const = default;
 };
@@ -54,6 +57,7 @@ struct GraphicsKeyHash {
     MixHash(h, k.fetch);
     MixHash(h, k.gs);
     MixHash(h, k.direct_table);
+    MixHash(h, k.code_base);
     for (u32 value : k.ngg)
       MixHash(h, value);
     MixHash(h, k.vs_user_sgprs);
@@ -76,6 +80,8 @@ struct ComputeKey {
   u64 native_mask = 0, uint_mask = 0;
   bool plan_only = false;
   base::Vector<u32> formats;
+  u64 calls = 0;
+  u32 scratch_lane_bytes = 0;
 
   bool operator==(const ComputeKey& other) const = default;
 };
@@ -96,6 +102,8 @@ struct ComputeKeyHash {
     MixHash(h, key.plan_only);
     for (u32 f : key.formats)
       MixHash(h, f);
+    MixHash(h, key.calls);
+    MixHash(h, key.scratch_lane_bytes);
     return static_cast<size_t>(h);
   }
 };
@@ -137,6 +145,49 @@ void ReportMiss(const GraphicsKey& key,
       BASE_LOGI("shmiss", "  input[{}]={:#x}", i, state.ps_in_cntl[i]);
 }
 
+DELTA_OPTION(bool, kCsMiss, "DELTA_GPU_CSMISS", false);
+
+// Which key fields set a compute miss apart from cached modules of the same
+// code.
+template <typename Cache>
+void ReportComputeMiss(const ComputeKey& key,
+                       const ComputeShaderState& state,
+                       const Cache& cache) {
+  if (!kCsMiss)
+    return;
+  static u32 n = 0;
+  if (n++ >= 400)
+    return;
+  u32 same_code = 0;
+  base::String diffs;
+  for (const auto& entry : cache) {
+    const ComputeKey& other = entry.first;
+    if (other.code != key.code)
+      continue;
+    same_code++;
+    if (same_code > 4)
+      continue;
+    base::FormatTo(diffs, " [{}{}{}{}{}{}{}]",
+                   other.plan_only != key.plan_only ? "plan " : "",
+                   other.formats != key.formats ? "formats " : "",
+                   other.native_mask != key.native_mask ? "native " : "",
+                   other.uint_mask != key.uint_mask ? "uint " : "",
+                   other.calls != key.calls ? "calls " : "",
+                   other.user_sgpr != key.user_sgpr ? "sgpr " : "",
+                   other.scratch_lane_bytes != key.scratch_lane_bytes ||
+                           other.thread_x != key.thread_x ||
+                           other.lds_dwords != key.lds_dwords
+                       ? "other"
+                       : "");
+  }
+  BASE_LOGI("csmiss",
+            "n={} cache={} cs={:#x} code={:#x} plan={:d} formats={} "
+            "native={:#x} calls={:#x} same_code={}{}",
+            n, cache.size(), state.cs_addr, key.code, key.plan_only,
+            key.formats.size(), key.native_mask, key.calls, same_code,
+            diffs.c_str());
+}
+
 }  // namespace
 
 const gcn::Recompiled& GetGraphicsShader(const GraphicsShaderState& state) {
@@ -153,6 +204,9 @@ const gcn::Recompiled& GetGraphicsShader(const GraphicsShaderState& state) {
   key.gl_clip = state.gl_clip;
   key.direct_table = gcn::g_direct_table;
   if (state.ngg.gs_code) {
+    // NGG modules may bake their code address in for s_getpc.
+    key.code_base = state.vs_addr ^ (reinterpret_cast<u64>(state.ngg.gs_code)
+                                     << 1);
     key.gs = CodeHash(reinterpret_cast<u64>(state.ngg.gs_code), 4096);
     key.ngg = {state.ngg.threads,      state.ngg.input_primitives,
                state.ngg.max_vertices, state.ngg.max_primitives,
@@ -195,9 +249,14 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
   static base::HashMap<ComputeKey, gcn::RecompiledCs, ComputeKeyHash> cache;
   static const guest::SessionReset reset_cache(
       [] { guest::ResetResource(cache); });
+  const auto* code = reinterpret_cast<const u32*>(state.cs_addr);
+  const u32 code_dwords = rdna::ComputeCodeDwords(code);
+  u64 calls = 0;
+  if (state.user_data)
+    rdna::CachedInlinedProgram(code, code_dwords, state.user_data,
+                               base::Min(state.user_sgpr, 16u), 0, &calls);
   const ComputeKey key{
-      CodeHash(state.cs_addr, rdna::ComputeCodeDwords(
-                                  reinterpret_cast<const u32*>(state.cs_addr))),
+      CodeHash(state.cs_addr, code_dwords),
       state.thread_x,
       state.thread_y,
       state.thread_z,
@@ -209,10 +268,13 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
       native_mask,
       uint_mask,
       plan_only,
-      formats};
+      formats,
+      calls,
+      state.scratch_lane_bytes};
   auto it = cache.find(key);
   if (it != cache.end())
     return it->second;
+  ReportComputeMiss(key, state, cache);
   const RecompTimer timer;
   return cache
       .emplace(key,
@@ -220,7 +282,8 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
                    reinterpret_cast<const u32*>(state.cs_addr), state.thread_x,
                    state.thread_y, state.thread_z, state.user_sgpr,
                    state.tgid_enable, state.lds_dwords, state.trap_present,
-                   state.wave32, native_mask, uint_mask, plan_only, formats))
+                   state.wave32, native_mask, uint_mask, plan_only, formats,
+                   state.user_data, state.scratch_lane_bytes))
       .first->second;
 }
 

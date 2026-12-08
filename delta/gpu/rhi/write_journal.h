@@ -25,6 +25,9 @@ void SetContext(u32 frame, u64 context);
 // Records [offset, offset+bytes) of `dst` if it imports guest memory.
 void Record(const Buffer* dst, u64 offset, u64 bytes, char kind);
 
+// Whether [first, end) meets a DELTA_GPU_WRITE_WATCH range.
+bool Watched(u64 first, u64 end);
+
 // The newest entries whose range comes within `radius` bytes of `address`,
 // newest first; returns how many were written to `out`.
 u32 Find(u64 address, u64 radius, Entry* out, u32 max);

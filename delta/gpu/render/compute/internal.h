@@ -192,6 +192,10 @@ struct CsRange {
   const struct TileTable* mirror_table = nullptr;
   u64 dirty_stamp = 0;
   u64 dirty_render_serial = 0;
+  // Pages already published to the guest while the range stays dirty, valid
+  // while published_seq == write_seq.
+  base::Vector<base::Pair<u64, u64>> published;
+  u64 published_seq = 0;
 };
 
 inline const ComputeInfo::Res& RtShapeOf(const CsRange& e) {
@@ -454,7 +458,8 @@ struct CsStats {
   u64 sync_n[kSyncCount], sync_ns[kSyncCount];
   u64 submit_n;
   u64 submit_why[6];
-  base::Map<base::String, base::Pair<u64, u64>> reader_waits, reader_wbs;
+  base::Map<base::String, base::Pair<u64, u64>> reader_waits, reader_wbs,
+      host_waits;
   base::HashMap<u64, CsGpuTime> gpu_times;
   u64 in_hash_ns, in_detile_ns, in_rt_ns, in_copy_ns;
   u64 in_hash_n, in_rt_n, in_frame_bridge_n, in_wt_skips;
@@ -611,6 +616,9 @@ rhi::Buffer* MirrorBypass(Renderer& renderer, u64 base, u64 bytes, u64* offset);
 void MirrorBypassWritten(u64 base, u64 bytes);
 bool MirrorCopyInGuest(u64 base, u64 bytes);
 bool GpuWriteBack(u64 base, CsRange& e, bool* kept);
+// Publishes [lo, hi) of a dirty buffer range to the guest and leaves the
+// range dirty. False when the range can't be published in part.
+bool GpuWriteBackSpan(u64 base, CsRange& e, u64 lo, u64 hi);
 void CaptureStageShadow(CsRange& e, u64 bytes);
 void MirrorFrameRead();
 bool MirrorOwned(u64 block);

@@ -10,6 +10,7 @@
 #include "base/math/value_bounds.h"
 #include "base/memory/bit_cast.h"
 #include "base/strings/xstring.h"
+#include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gcn/spirv/spv_emit.h"
 #include "gpu/gcn/spirv/spv_post.h"
@@ -1940,6 +1941,92 @@ TEST(VkDraw, UnifiedNggProgramExportsTriangleConnectivity) {
   const auto* pixels = slot.readback->mapped();
   EXPECT_EQ(pixels[(8 * 16 + 8) * 4], 255);
   EXPECT_EQ(pixels[0], 0);
+}
+
+TEST(VkDraw, MeshProbeRecordsNggCountsAndPrimitives) {
+  options::Init();
+  auto& renderer = gpu::render::DefaultRenderer();
+  if (!gpu::render::Init(renderer) || !gpu::render::Device().caps().mesh_shader)
+    GTEST_SKIP() << "Mesh shading is required";
+  if (std::strstr(gpu::render::Device().caps().device_name, "llvmpipe"))
+    GTEST_SKIP() << "LLVMpipe crashes compiling the unified NGG mesh shader";
+  if (!gpu::render::Device().caps().buffer_address)
+    GTEST_SKIP() << "Buffer device addresses are required";
+  alignas(16384) static const u32 gs[4096] = {
+      0x7e040305, 0x7e000d02, 0x100000f0, 0x060000f1, 0x7e0202f1, 0x7e0602f0,
+      0x7d840481, 0x02020701, 0x7e040280, 0x7e0602f2, 0xf80008cf, 0x03020100,
+      0x7e0802ff, 0x00200400, 0xbefe0481, 0xf8000941, 0x00000004, 0xbefe04c1,
+      0xbefc03ff, 0x00001003, 0xbf900009, 0xbf810000};
+  base::OptionBase* shader = nullptr;
+  base::OptionBase::VisitAll([&](const base::OptionBase* option) {
+    if (std::strcmp(option->name(), "DELTA_GPU_RDNA_MESHPROBE_ES") == 0)
+      shader = const_cast<base::OptionBase*>(option);
+  });
+  ASSERT_NE(shader, nullptr);
+  char address[32];
+  std::snprintf(address, sizeof address, "%#llx",
+                static_cast<unsigned long long>(reinterpret_cast<u64>(gs)));
+  ASSERT_TRUE(shader->SetFromString(address));
+  ASSERT_EQ(gpu::rdna::MeshProbeShader(), reinterpret_cast<u64>(gs));
+  gpu::rhi::BufferDesc desc;
+  desc.size = u64(gpu::gcn::kMeshProbeSlots + 1) *
+              gpu::gcn::kMeshProbeSlotWords * 4;
+  desc.usage = gpu::rhi::kBufferStorage | gpu::rhi::kBufferAddress;
+  desc.memory = gpu::rhi::MemoryKind::kReadback;
+  auto* probe = gpu::render::Device().CreateBuffer(desc);
+  ASSERT_NE(probe, nullptr);
+  auto* words = reinterpret_cast<u32*>(probe->mapped());
+  words[0] = 0;
+  gpu::gcn::g_mesh_probe = probe->address();
+  const u32 ps[4096] = {0x7e0002f2, 0x7e020280, 0xf800080f, 0x00010100,
+                        0xbf810000};
+  const u32 user_data[32]{};
+  const gpu::rdna::NggConfig cfg{gs, 64, 3, 3, 1, 128, 0, false};
+  static const auto kProgram = gpu::rdna::Recompile(
+      gs, ps, user_data, user_data, 0, false, 0, 0, nullptr, 0, &cfg);
+  gpu::gcn::g_mesh_probe = 0;
+  ASSERT_TRUE(shader->SetFromString("0"));
+  ASSERT_TRUE(kProgram.ok);
+  ASSERT_FALSE(kProgram.mesh_spirv.empty());
+  alignas(65536) static base::Array<u8, 65536> target{};
+  gpu::render::DrawInfo draw;
+  draw.recomp = &kProgram;
+  draw.prim_type = 1;
+  draw.vertex_count = 3;
+  draw.rt_base = draw.mrt_base[0] = reinterpret_cast<u64>(target.data());
+  draw.rt_w = draw.rt_h = 16;
+  draw.mrt_count = draw.mrt_bound_mask = 1;
+  draw.mrt_info[0] = 10u << 2;
+  gpu::render::BeginFrame(renderer);
+  ASSERT_TRUE(gpu::render::DrawRecomp(renderer, draw));
+  const u32 slot_index = gpu::render::g_frame.slot_idx;
+  gpu::render::EndFrame(renderer, draw.rt_base);
+  ASSERT_TRUE(gpu::render::Device().Wait(
+      gpu::render::g_frame.slots[slot_index].submission));
+  ASSERT_EQ(words[0], 64u);
+  constexpr u32 kWords = gpu::gcn::kMeshProbeSlotWords;
+  base::Array<bool, 64> lanes{};
+  for (u32 s = 0; s < 64; ++s) {
+    SCOPED_TRACE(s);
+    const u32* e = words + (s + 1) * kWords;
+    u32 check = s;
+    for (u32 i = 0; i < kWords - 1; ++i)
+      check = check * 0x9E3779B1u + e[i];
+    EXPECT_EQ(e[kWords - 1], check);
+    EXPECT_EQ(e[0], gpu::gcn::kMeshProbeMark);
+    EXPECT_EQ(e[1], 0u);
+    ASSERT_LT(e[3], 64u);
+    lanes[e[3]] = true;
+    EXPECT_EQ(e[4], 3u);
+    EXPECT_EQ(e[5], 1u);
+    EXPECT_EQ(e[6], 3u | (1u << 16));
+    EXPECT_EQ(e[13], 3u);
+    EXPECT_EQ(e[26], 1u);
+    if (e[3] == 0)
+      EXPECT_EQ(e[8] & 0x80000000u, 0u);
+  }
+  for (bool seen : lanes)
+    EXPECT_TRUE(seen);
 }
 
 TEST(VkDraw, NggPointBatchesPreserveEveryExpandedQuad) {

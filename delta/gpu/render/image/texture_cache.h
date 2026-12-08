@@ -10,7 +10,7 @@
 
 namespace gpu::render {
 
-constexpr u32 kMaxTex = 64;
+constexpr u32 kMaxTex = 128;
 
 struct TextureBindings {
   bool descriptors_ready = false;

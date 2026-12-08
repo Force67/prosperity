@@ -3,6 +3,7 @@
  */
 
 #include "gpu/ps5/draw_state.h"
+#include "gpu/render/memory/guest_direct.h"
 #include "base/arch.h"
 #include "guest/session.h"
 
@@ -737,6 +738,11 @@ void ResolveRecompiledShaders(const Regs& regs,
                          .ngg = ngg});
   if (!rc.ok)
     return;
+  if (rc.direct) {
+    render::PrefillGuestDirect(binding.vs_user_data, vs_user_sgprs);
+    if (binding.ps_addr)
+      render::PrefillGuestDirect(binding.ps_user_data, ps_user_sgprs);
+  }
 
   const ResolvedBuffers vs_resources =
       rc.direct_vs

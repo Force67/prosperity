@@ -135,6 +135,22 @@ Id LeadingZeros64(Translator& t, Id lo, Id hi) {
 
 bool EmitGfx10Sop1(Translator& t, u32 op, u32 sdst, Id a, Id a_hi) {
   switch (op) {
+    case 0x2c:
+    case 0x2d: {
+      // s_quadmask: bit i is set when any bit of source quad i is set.
+      const u32 quads = op == 0x2d ? 16 : 8;
+      Id result = t.U32(0);
+      for (u32 q = 0; q < quads; q++) {
+        const Id word = q < 8 ? a : a_hi;
+        const Id any = t.IsNonZero(t.And(word, t.U32(0xfu << ((q & 7) * 4))));
+        result = t.Or(result, t.SelectB(any, t.U32(1u << q), t.U32(0)));
+      }
+      t.SetSdst(sdst, 0, result);
+      if (op == 0x2d)
+        t.SetSdst(sdst, 1, t.U32(0));
+      t.SetSccBool(t.IsNonZero(result));
+      return true;
+    }
     case 0x37:
       SaveExec(t, ExecOp::kAndn1, sdst, a, true, false, a_hi);
       return true;
@@ -849,7 +865,7 @@ void EmitSopk(Translator& t, const Inst& inst) {
       WarnUnsupported("sopk", op);
       break;
     case 0x13:
-      WarnUnsupported("sopk", op);
+      // s_setreg_b32: mode bits (rounding, denormals) are not modelled.
       break;
     default:
       WarnUnsupported("sopk", op);

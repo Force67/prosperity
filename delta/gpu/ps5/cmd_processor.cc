@@ -36,8 +36,10 @@
 #include "gpu/ps5/guest_address.h"
 #include "gpu/ps5/label_publisher.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
+#include "gpu/ps5/rdna/rdna_translate.h"
 #include "gpu/ps5/reg_state.h"
 #include "gpu/render/command.h"
+#include "gpu/render/debug/trace.h"
 #include "gpu/render/memory/guest_direct.h"
 #include "gpu/render/renderer.h"
 #include "gpu/write_tracker.h"
@@ -51,9 +53,9 @@ DELTA_OPTION(u64, kLabelWatchSize, "DELTA_AGC_LABELWATCH_SIZE", 0x4000000);
 DELTA_OPTION(bool,
              kSettleIndirect,
              "DELTA_GPU_SETTLE_INDIRECT",
-             true,
+             false,
              "Wait for pending GPU writes to indirect dispatch args and check "
-             "them before dispatching");
+             "them on the CPU (the GPU conversion pass bounds them otherwise)");
 DELTA_OPTION(bool,
              kRingStallDump,
              "DELTA_AGC_RINGSTALL_DUMP",
@@ -1357,6 +1359,8 @@ void StartRendererOnce(render::Renderer& renderer) {
         !render::SpeculateGuestRead(address, bytes))
       render::FlushCsWritesRange(renderer, address, bytes, "srt");
   };
+  if (rdna::MeshProbeShader() && renderer.available())
+    render::trace::InitMeshProbe();
 }
 
 }  // namespace
@@ -1367,7 +1371,8 @@ u32 SubmitDcbRing(const void* dcb, u32 size_bytes, u32 queue, u64 visible_ns) {
   base::LockGuard<base::Mutex> lock(g_mutex);
   render::Renderer& renderer = render::DefaultRenderer();
   StartRendererOnce(renderer);
-  render::SyncGuestDirect();
+  if (renderer.available())
+    render::SyncGuestDirect();
   const u32 words = size_bytes / 4;
   const u64 submission = ++g_total_submits;
   const bool dump = TraceSubmit(dcb, size_bytes, words, submission);
@@ -1413,7 +1418,8 @@ static void ProcessGraphicsDcb(const void* dcb,
   render::g_submit_queue = tag;
   render::Renderer& renderer = render::DefaultRenderer();
   StartRendererOnce(renderer);
-  render::SyncGuestDirect();
+  if (renderer.available())
+    render::SyncGuestDirect();
   TraceRegShadowScan();
 
   const u32 words = size_bytes / 4;

@@ -12,6 +12,7 @@
 #include "base/containers/map.h"
 #include "base/containers/vector.h"
 #include "base/memory/shared_pointer.h"
+#include "gpu/guest_memory.h"
 
 namespace gpu::rdna {
 namespace {
@@ -265,11 +266,34 @@ base::Vector<u8> ComputeRdnaReachability(const Program& program) {
                               [max_pc](u32 pc) { return pc >= max_pc; }),
                starts.end());
   const auto block_of = [&](u32 pc) {
-    u32 block = 0;
-    for (u32 i = 0; i < starts.size() && starts[i] <= pc; i++)
-      block = i;
-    return block;
+    const u32* above = base::UpperBound(starts.data(),
+                                        starts.data() + starts.size(), pc);
+    return above == starts.data() ? 0u
+                                  : static_cast<u32>(above - starts.data()) - 1;
   };
+  const auto block_end_of = [&](u32 block) {
+    return block + 1 < starts.size() ? starts[block + 1] : max_pc;
+  };
+  base::Vector<u32> inst_block(program.size());
+  base::Vector<u32> first_inst(starts.size() + 1, 0);
+  for (u32 i = 0; i < program.size(); i++) {
+    const u32 pc = program[i].pc;
+    const u32 block = block_of(pc);
+    inst_block[i] = block;
+    if (starts[block] <= pc && pc < block_end_of(block))
+      first_inst[block + 1]++;
+  }
+  for (u32 b = 0; b < starts.size(); b++)
+    first_inst[b + 1] += first_inst[b];
+  base::Vector<u32> block_insts(first_inst[starts.size()]);
+  {
+    base::Vector<u32> fill(first_inst.begin(), first_inst.end() - 1);
+    for (u32 i = 0; i < program.size(); i++) {
+      const u32 block = inst_block[i], pc = program[i].pc;
+      if (starts[block] <= pc && pc < block_end_of(block))
+        block_insts[fill[block]++] = i;
+    }
+  }
 
   base::Vector<u8> block_reachable(starts.size(), 0);
   base::Vector<u32> worklist{0};
@@ -279,12 +303,9 @@ base::Vector<u8> ComputeRdnaReachability(const Program& program) {
     if (block >= starts.size() || block_reachable[block])
       continue;
     block_reachable[block] = 1;
-    const u32 block_end =
-        block + 1 < starts.size() ? starts[block + 1] : max_pc;
     bool terminated = false;
-    for (const Inst& inst : program) {
-      if (inst.pc < starts[block] || inst.pc >= block_end)
-        continue;
+    for (u32 k = first_inst[block]; k < first_inst[block + 1]; k++) {
+      const Inst& inst = program[block_insts[k]];
       const int kind = branch_kind(inst);
       if (!kind)
         continue;
@@ -310,7 +331,7 @@ base::Vector<u8> ComputeRdnaReachability(const Program& program) {
   }
 
   for (u32 i = 0; i < program.size(); i++)
-    reachable[i] = block_reachable[block_of(program[i].pc)];
+    reachable[i] = block_reachable[inst_block[i]];
   return reachable;
 }
 
@@ -335,7 +356,10 @@ u32 CodeLength(const u32* code, u32 max_dwords) {
   return 0;
 }
 
-Program Decode(const u32* code, u32 max_dwords, bool stop_at_endpgm) {
+Program Decode(const u32* code,
+               u32 max_dwords,
+               bool stop_at_endpgm,
+               bool stop_at_return) {
   Program out;
   if (!code)
     return out;
@@ -428,12 +452,30 @@ Program Decode(const u32* code, u32 max_dwords, bool stop_at_endpgm) {
            (in.opcode == 0x01 || in.opcode == 0x1B || in.opcode == 0x1E)))
         break;
     }
+    // A return is s_setpc_b64, or s_swappc_b64 that discards the link.
+    const bool returns =
+        in.enc == Enc::kSop1 &&
+        (in.opcode == 0x20 ||
+         (in.opcode == 0x21 && ((in.raw[0] >> 16) & 0x7f) == 125));
+    if (stop_at_return && returns && i + in.size > furthest_target)
+      break;
     i += in.size;
   }
   return out;
 }
 
 Program DecodeShader(const u32* code, u32 max_dwords) {
+  // Long shaders run past the usual window; widen it to the readable code
+  // (in 16 KiB steps, up to 64 KiB) so they are not cut off mid-instruction.
+  constexpr u32 kStep = 4096, kMax = 4 * kStep;
+  if (code && max_dwords < kMax) {
+    const u64 base = reinterpret_cast<u64>(code);
+    u32 readable = max_dwords;
+    while (readable + kStep <= kMax &&
+           gpu::IsReadableRangeCached(base, u64(readable + kStep) * 4))
+      readable += kStep;
+    max_dwords = readable;
+  }
   u32 len = CodeLength(code, max_dwords);
   if (len && len <= max_dwords)
     return Decode(code, len, false);
@@ -465,6 +507,10 @@ u64 HashCode(const u32* code, u32 dwords) {
 
 void NextProgramGeneration() {
   g_generation++;
+}
+
+u64 ProgramGeneration() {
+  return g_generation;
 }
 
 base::SharedPointer<const Program> CachedReachableProgram(const u32* code,

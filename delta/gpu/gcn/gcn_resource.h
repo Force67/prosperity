@@ -164,6 +164,15 @@ extern u64 g_vs_probe;
 constexpr u32 kVsProbeSlotWords = 8;
 constexpr u32 kVsProbeSlots = 1u << 19;
 constexpr u32 kVsProbeMark = 0xA5000000u;
+
+// PS5 NGG mesh-shader probe (DELTA_GPU_RDNA_MESHPROBE*): device address of a
+// readback buffer. Word 0 counts allocated slots; slot s occupies the
+// kMeshProbeSlotWords words from kMeshProbeSlotWords * (s + 1), the last one a
+// checksum over the others seeded with s. Layout: rdna::TranslateMesh.
+extern u64 g_mesh_probe;
+constexpr u32 kMeshProbeSlotWords = 32;
+constexpr u32 kMeshProbeSlots = 1u << 17;
+constexpr u32 kMeshProbeMark = 0x5A000000u;
 extern bool g_bindless;
 
 // GCN's vertex and instance ids never include an indirect draw's base vertex

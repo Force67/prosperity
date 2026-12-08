@@ -363,13 +363,13 @@ Id CsPhysicalLoad(Translator& t, StageContext& sc, Id address) {
   const Id valid =
       t.m.Emit(spv::Op::OpINotEqual, t.t_bool, {address, t.m.ConstNull(wide)});
   const Id fallback =
-      sc.direct
-          ? Pair(t, t.U32(u32(g_direct_misses)),
-                 t.U32(u32(g_direct_misses >> 32)))
-          : t.m.Load(wide, t.m.AccessChain(
+      sc.cs_guest_table
+          ? t.m.Load(wide, t.m.AccessChain(
                                t.m.TypePointer(spv::StorageClass::StorageBuffer,
                                                wide),
-                               sc.cs_guest_table, {t.U32(0), t.U32(2)}));
+                               sc.cs_guest_table, {t.U32(0), t.U32(2)}))
+          : Pair(t, t.U32(u32(g_direct_misses)),
+                 t.U32(u32(g_direct_misses >> 32)));
   address = t.m.Emit(spv::Op::OpSelect, wide, {valid, address, fallback});
   const Id pointer =
       t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u);
@@ -472,9 +472,12 @@ void CsGuestStore(Translator& t,
 void EmitGuestGlobal(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 w = inst.raw[0], w1 = inst.raw[1], op = (w >> 18) & 0x7f;
   const bool store = op >= 0x18;
-  const u32 vaddr = w1 & 255, saddr = (w1 >> 16) & 127;
+  const u32 vaddr = w1 & 255, raw_saddr = (w1 >> 16) & 127;
+  const u32 saddr = raw_saddr == 127 ? 125 : raw_saddr;
   const u32 data = store ? (w1 >> 8) & 255 : w1 >> 24;
-  const i32 immediate = static_cast<i32>((w & 0xfff) << 20) >> 20;
+  const bool flat = ((w >> 14) & 3) == 0;
+  const i32 immediate = flat ? static_cast<i32>(w & 0x7ff)
+                             : static_cast<i32>((w & 0xfff) << 20) >> 20;
   const Id wide = t.m.TypeInt(64, false);
   Id address = saddr == 125 ? Pair(t, t.Vg(vaddr), t.Vg(vaddr + 1))
                             : t.m.Emit(spv::Op::OpIAdd, wide,

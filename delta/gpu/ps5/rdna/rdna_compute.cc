@@ -42,7 +42,9 @@ gpu::gcn::RecompiledCs RecompileCompute(const u32*,
                                         u64,
                                         u64,
                                         bool,
-                                        const base::Vector<u32>&) {
+                                        const base::Vector<u32>&,
+                                        const u32*,
+                                        u32) {
   return {};
 }
 
@@ -65,12 +67,14 @@ gpu::gcn::RecompiledCs RecompileCompute(const u32*,
 #include "base/strings/format.h"
 #include "base/strings/to_string.h"
 #include "base/strings/xstring.h"
+#include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gcn/spirv/spv_post.h"
 #include "gpu/gcn/spirv/translator.h"
 #include "gpu/guest_memory.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
 #include "gpu/ps5/rdna/rdna_emit.h"
+#include "gpu/ps5/rdna/rdna_inline.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
 #include "options/options.h"
 
@@ -78,12 +82,23 @@ namespace {
 DELTA_OPTION(bool, kGpuSpirvNoopt, "DELTA_GPU_SPIRV_NOOPT", false);
 DELTA_OPTION(bool, kDualLanes, "DELTA_GPU_DUAL_LANES", true);
 DELTA_OPTION(bool, kGpuShtrace, "DELTA_GPU_SHTRACE", false);
+DELTA_OPTION(bool, kCsDirect, "DELTA_GPU_CS_DIRECT", false);
+DELTA_OPTION(bool, kCsScratch, "DELTA_GPU_CS_SCRATCH", true);
+DELTA_OPTION(u32,
+             kCsScratchBytes,
+             "DELTA_GPU_CS_SCRATCH_BYTES",
+             0,
+             "Scratch per lane in bytes; 0 takes it from COMPUTE_TMPRING_SIZE");
 DELTA_OPTION(bool, kAgcTrace, "DELTA_AGC_TRACE", false);
 DELTA_OPTION(const char*, kSpvDump, "DELTA_GPU_SPVDUMP", nullptr);
 }  // namespace
 
 namespace gpu::rdna {
 namespace {
+
+// Per lane at least: kernels reach past the size COMPUTE_TMPRING_SIZE reads as.
+constexpr u32 kScratchDwords = 4096;
+constexpr u32 kMaxScratchDwords = 16384;
 
 using gpu::gcn::CsResource;
 using gpu::gcn::Enc;
@@ -263,11 +278,13 @@ bool PlanResources(const Program& program,
       }
       case Enc::kMubuf: {
         const u32 op = inst.opcode;
-        const bool load = op <= 0x03 || (op >= 0x08 && op <= 0x0f);
+        const bool load = op <= 0x03 || (op >= 0x08 && op <= 0x0f) ||
+                          op == 0x26 || (op >= 0x80 && op <= 0x83);
         const bool store = (op >= 0x04 && op <= 0x07) || op == 0x18 ||
-                           op == 0x1a || (op >= 0x1c && op <= 0x1f);
+                           op == 0x1a || (op >= 0x1c && op <= 0x1f) ||
+                           op == 0x27 || (op >= 0x84 && op <= 0x87);
         const bool atomic =
-            (op >= 0x30 && op <= 0x3f) || (op >= 0x50 && op <= 0x5f);
+            (op >= 0x30 && op <= 0x40) || (op >= 0x50 && op <= 0x5f);
         if ((!load && !store && !atomic) || ((w >> 16) & 1) ||
             ((w1 >> 23) & 1)) {
           gpu::gcn::WarnUnsupported("mubuf.cs.rdna", op, w, w1);
@@ -296,7 +313,7 @@ bool PlanResources(const Program& program,
           uses_gds = true;
           break;
         }
-        if (gds || (!lds_dwords && inst.opcode != 0x35)) {
+        if (gds || (!lds_dwords && inst.opcode != 0x35 && inst.opcode != 0xb3)) {
           gpu::gcn::WarnUnsupported("ds.cs.rdna", inst.opcode, w, w1);
           return false;
         }
@@ -370,12 +387,18 @@ bool PlanResources(const Program& program,
         const bool load = op >= 0x08 && op <= 0x0f;
         const bool store =
             op == 0x18 || op == 0x1a || (op >= 0x1c && op <= 0x1f);
-        if (seg != 2 || (saddr >= 104 && saddr != 125) || (!load && !store)) {
+        // Plain flat ops address memory like global ones without a scalar
+        // base; vcc may hold a global op's 64-bit base.
+        const bool no_base = saddr == 125 || saddr == 127;
+        if (kCsScratch && seg == 1 && (load || store) &&
+            (no_base || saddr < 104))
+          break;
+        if ((seg != 2 && !(seg == 0 && no_base)) ||
+            (saddr >= 104 && saddr != 106 && !no_base) || (!load && !store)) {
           gpu::gcn::WarnUnsupported("flat.cs.rdna", op, w, w1);
           return false;
         }
-        if (!resource(inst.pc, saddr == 125 ? 0 : saddr, 2, 2, store, 0,
-                      !store))
+        if (!resource(inst.pc, no_base ? 0 : saddr, 2, 2, store, 0, !store))
           return false;
         r.resources[bind[inst.pc]].runtime_address = true;
         break;
@@ -392,9 +415,23 @@ bool PlanResources(const Program& program,
   }
   if (uses_gds)
     r.gds_binding = static_cast<int>(r.resources.size());
+  // Read-only buffers go through the direct table when nothing else needs the
+  // per-dispatch guest map, which the direct table cannot share a kernel with.
+  if (kCsDirect && gpu::gcn::g_direct_table &&
+      base::NoneOf(r.resources.begin(), r.resources.end(),
+                   [](const CsResource& res) {
+                     return res.runtime_address && (res.written || res.kind == 3);
+                   }))
+    for (CsResource& res : r.resources)
+      if (res.kind != 1 && res.kind != 3 && !res.written) {
+        res.runtime_address = res.direct = true;
+        r.direct_reads = true;
+      }
   const bool has_runtime =
       base::AnyOf(r.resources.begin(), r.resources.end(),
-                  [](const CsResource& res) { return res.runtime_address; });
+                  [](const CsResource& res) {
+                    return res.runtime_address && !res.direct;
+                  });
   for (u32 binding : image_candidates) {
     auto& image = r.resources[binding];
     image.base_mip_only = !staged_images.count(binding);
@@ -402,7 +439,8 @@ bool PlanResources(const Program& program,
   }
   if (base::AnyOf(r.resources.begin(), r.resources.end(),
                   [](const CsResource& res) {
-                    return res.runtime_address || res.runtime_image;
+                    return (res.runtime_address && !res.direct) ||
+                           res.runtime_image;
                   })) {
     const bool writes = base::AnyOf(r.resources.begin(), r.resources.end(),
                                     [](const CsResource& res) {
@@ -674,6 +712,7 @@ bool TranslateCs(const Program& program,
                  u64 uint_mask,
                  bool plan_only,
                  const base::Vector<u32>& formats,
+                 u32 scratch_lane_bytes,
                  RecompiledCs& r,
                  Translator& t) {
   if (program.empty())
@@ -690,12 +729,19 @@ bool TranslateCs(const Program& program,
   r.native_candidates = NativeImageCandidates(program, r, sc.cs_bind);
   if (plan_only)
     return true;
-  const u64 native = native_mask & r.native_candidates;
+  u64 native = native_mask & r.native_candidates;
   gpu::gcn::MimgBindingPlan image_plan;
   if (native) {
     image_plan = RdnaPlanMimg(program);
-    if (image_plan.binding_srsrc.size() > StageContext::kMaxPsSamplers)
-      return false;
+    // Too many images to bind natively: every image goes through staging.
+    if (image_plan.binding_srsrc.size() > StageContext::kMaxPsSamplers) {
+      gpu::gcn::NoteApproximated("cs.sampler-count-staged",
+                                 image_plan.binding_srsrc.size());
+      native = 0;
+      image_plan = {};
+    }
+  }
+  if (native) {
     sc.mimg_plan = &image_plan;
     sc.tex_binding_base = gpu::gcn::kCsTexBindingBase;
     sc.tex_3d_mask = RdnaTexDimMask(program, image_plan, 1u << 2);
@@ -835,8 +881,35 @@ bool TranslateCs(const Program& program,
     iface.push_back(sc.subgroup_local_id);
   }
 
+  if (base::AnyOf(program.begin(), program.end(), [](const Inst& inst) {
+        return inst.enc == Enc::kFlat && ((inst.raw[0] >> 14) & 3) == 1;
+      })) {
+    if (kCsScratchBytes)
+      scratch_lane_bytes = kCsScratchBytes;
+    sc.scratch_dwords =
+        base::Max((scratch_lane_bytes + 3) / 4, kScratchDwords);
+    static int logged = 0;
+    if (logged++ < 16)
+      BASE_LOGI("rdnacs", "scratch {} bytes per lane stated, {} given",
+                scratch_lane_bytes, sc.scratch_dwords * 4);
+    if (sc.scratch_dwords > kMaxScratchDwords) {
+      gpu::gcn::WarnUnsupported("cs.scratch-size", sc.scratch_dwords);
+      return false;
+    }
+    // One extra dword takes out-of-range stores.
+    const Id array =
+        t.m.TypePointer(spv::StorageClass::Private,
+                        t.m.TypeArray(t.t_u, sc.scratch_dwords + 1));
+    for (u32 h = 0; h < (t.dual ? 2u : 1u); h++) {
+      sc.scratch_vars[h] = t.m.Variable(array, spv::StorageClass::Private);
+      t.m.Name(sc.scratch_vars[h], "scratch");
+    }
+  }
   if (r.guest_memory_binding >= 0)
     gpu::gcn::DeclareGuestMemory(t, sc, r.guest_memory_binding);
+  else if (r.direct_reads)
+    gpu::gcn::DeclareDirectMemory(t, sc);
+  sc.cs_direct = r.direct_reads && r.guest_memory_binding < 0;
   const Id main_fn = t.m.BeginFunction(t.t_void, t.t_fn);
   sc.main_fn = main_fn;
   const Id p_pc_u = t.m.TypePointer(spv::StorageClass::PushConstant, t.t_u);
@@ -926,6 +999,69 @@ bool TranslateCs(const Program& program,
 
 }  // namespace
 
+// Scratch is lane-private memory: an array per lane (per lane half in dual
+// mode), addressed by VADDR or SADDR plus the offset.
+static void EmitScratch(Translator& t, const Inst& inst, StageContext& sc) {
+  const u32 w = inst.raw[0], w1 = inst.raw[1], op = inst.opcode;
+  const u32 vaddr = w1 & 0xff, data = (w1 >> 8) & 0xff;
+  const u32 saddr = (w1 >> 16) & 0x7f, vdst = (w1 >> 24) & 0xff;
+  const i32 offset = static_cast<i32>(w << 20) >> 20;
+  const Id base = saddr == 125 || saddr == 127 ? t.Vg(vaddr) : t.Sg(saddr);
+  const Id address = t.Add(base, t.U32(static_cast<u32>(offset)));
+  const Id first = t.Shr(address, t.U32(2));
+  const Id array = sc.scratch_vars[t.dual ? t.half : 0];
+  const Id size = t.U32(sc.scratch_dwords);
+  const auto index = [&](u32 k) { return t.Add(first, t.U32(k)); };
+  const auto ptr = [&](u32 k) {
+    return t.m.AccessChain(t.p_priv_u, array, {t.UMin(index(k), size)});
+  };
+  // Out-of-range scratch reads return zero, as on hardware.
+  const auto load = [&](u32 k) {
+    return t.SelectB(t.Ult(index(k), size), t.m.Load(t.t_u, ptr(k)), t.U32(0));
+  };
+  const Id shift = t.Shl(t.And(address, t.U32(3)), t.U32(3));
+  switch (op) {
+    case 0x08:
+    case 0x09:
+    case 0x0a:
+    case 0x0b: {
+      const u32 bits = op <= 0x09 ? 8 : 16;
+      Id v = t.And(t.Shr(load(0), shift),
+                   t.U32((1u << bits) - 1));
+      if (op & 1)
+        v = t.Sar(t.Shl(v, t.U32(32 - bits)), t.U32(32 - bits));
+      t.SetVg(vdst, v);
+      return;
+    }
+    case 0x0c:
+    case 0x0d:
+    case 0x0e:
+    case 0x0f: {
+      const u32 n = op == 0x0c ? 1 : op == 0x0d ? 2 : op == 0x0e ? 4 : 3;
+      base::Vector<Id> values;
+      for (u32 k = 0; k < n; k++)
+        values.push_back(load(k));
+      for (u32 k = 0; k < n; k++)
+        t.SetVg(vdst + k, values[k]);
+      return;
+    }
+    case 0x18:
+    case 0x1a: {
+      const Id mask = t.Shl(t.U32(op == 0x18 ? 0xffu : 0xffffu), shift);
+      const Id old = t.m.Load(t.t_u, ptr(0));
+      t.m.Store(ptr(0), t.Or(t.And(old, t.Not(mask)),
+                             t.And(t.Shl(t.Vg(data), shift), mask)));
+      return;
+    }
+    default: {
+      const u32 n = op == 0x1c ? 1 : op == 0x1d ? 2 : op == 0x1e ? 4 : 3;
+      for (u32 k = 0; k < n; k++)
+        t.m.Store(ptr(k), t.Vg(data + k));
+      return;
+    }
+  }
+}
+
 static bool EmitCsMemoryUnpredicated(Translator& t,
                                      const Inst& inst,
                                      StageContext& sc) {
@@ -935,7 +1071,10 @@ static bool EmitCsMemoryUnpredicated(Translator& t,
       EmitSmem(t, inst, sc);
       return true;
     case Enc::kFlat:
-      gpu::gcn::EmitCsGlobal(t, inst, sc);
+      if (((inst.raw[0] >> 14) & 3) == 1)
+        EmitScratch(t, inst, sc);
+      else
+        gpu::gcn::EmitCsGlobal(t, inst, sc);
       return true;
     case Enc::kMubuf:
       gpu::gcn::EmitCsMubuf(t, inst, sc);
@@ -1039,7 +1178,9 @@ gpu::gcn::RecompiledCs RecompileCompute(const u32* cs_code,
                                         u64 native_mask,
                                         u64 uint_mask,
                                         bool plan_only,
-                                        const base::Vector<u32>& formats) {
+                                        const base::Vector<u32>& formats,
+                                        const u32* user_data,
+                                        u32 scratch_lane_bytes) {
   RecompiledCs r;
   const u32 code_dwords = ComputeCodeDwords(cs_code);
   if (!code_dwords)
@@ -1053,6 +1194,9 @@ gpu::gcn::RecompiledCs RecompileCompute(const u32* cs_code,
     gpu::gcn::WarnUnsupported("cs.truncated.rdna", last.pc);
     return r;
   }
+  if (user_data && HasIndirectCalls(program))
+    program = *CachedInlinedProgram(cs_code, code_dwords, user_data,
+                                    base::Min(user_sgpr, 16u));
   if (!trap_present)
     for (Inst& inst : program)
       if (inst.enc == Enc::kSopp && inst.opcode == 0x12) {
@@ -1066,7 +1210,7 @@ gpu::gcn::RecompiledCs RecompileCompute(const u32* cs_code,
   gpu::gcn::ResetUnsupported();
   if (!TranslateCs(program, num_thread_x, num_thread_y, num_thread_z, user_sgpr,
                    tgid_enable, lds_dwords, wave32, native_mask, uint_mask,
-                   plan_only, formats, tmp, t) ||
+                   plan_only, formats, scratch_lane_bytes, tmp, t) ||
       gpu::gcn::HadUnsupported()) {
     ReportDecline(cs_code, program.size());
     return r;

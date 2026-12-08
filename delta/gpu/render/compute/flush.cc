@@ -70,7 +70,28 @@ bool CsRangeFlushOne(u64 base, CsRange& e) {
 
 namespace gpu::render {
 
+DELTA_OPTION(bool,
+             kLabelFlushReaders,
+             "DELTA_GPU_LABEL_FLUSH_READERS",
+             false,
+             "Labels publish only GPU-written ranges a CPU-side reader asked "
+             "for before, instead of every dirty range");
+
+static bool FlushCsWritesImpl(Renderer& renderer,
+                              const char* why,
+                              bool readers_only);
+
 bool FlushCsWrites(Renderer& renderer, const char* why) {
+  return FlushCsWritesImpl(renderer, why, false);
+}
+
+bool FlushCsWritesForReaders(Renderer& renderer, const char* why) {
+  return FlushCsWritesImpl(renderer, why, kLabelFlushReaders);
+}
+
+static bool FlushCsWritesImpl(Renderer& renderer,
+                              const char* why,
+                              bool readers_only) {
   DELTA_ZONE("gpu.cs_flush_all");
   if (g_cs.failed) {
     renderer.state = nullptr;
@@ -82,7 +103,8 @@ bool FlushCsWrites(Renderer& renderer, const char* why) {
   g_cs_stats.NoteWriteback("all-call/", why);
   for (u64 base : DirtyBases(/*ordered=*/true)) {
     auto it = g_cs.ranges.find(base);
-    if (it == g_cs.ranges.end() || !it->second.gpu_dirty)
+    if (it == g_cs.ranges.end() || !it->second.gpu_dirty ||
+        (readers_only && !it->second.cpu_reader))
       continue;
     g_cs_stats.NoteWriteback("all/", why);
     g_cs_stats.wb_why_bytes += it->second.size;
@@ -211,6 +233,12 @@ static bool FlushDirtyRanges(Renderer& renderer,
                              const char* why);
 
 DELTA_OPTION(bool, kSpeculateReads, "DELTA_GPU_SPECULATE_READS", true);
+DELTA_OPTION(bool,
+             kSrtSpans,
+             "DELTA_GPU_SRT_SPANS",
+             true,
+             "Descriptor replay reads of GPU-written buffers publish only the "
+             "pages they read");
 struct SpeculatedRead {
   u64 base, bytes, batch;
   u8 seen[64];
@@ -400,6 +428,15 @@ static bool FlushDirtyRanges(Renderer& renderer,
     }
     if (found != g_cs.ranges.end())
       found->second.cpu_reader = true;
+    // A descriptor read needs a few words, not the whole range.
+    constexpr u64 kSpanPage = 4096;
+    if (found != g_cs.ranges.end() && found->second.gpu_dirty &&
+        kSrtSpans && !std::strcmp(why, "srt") && bytes <= 16 * kSpanPage &&
+        GpuWriteBackSpan(dirty, found->second, base & ~(kSpanPage - 1),
+                         (base + bytes + kSpanPage - 1) & ~(kSpanPage - 1))) {
+      g_cs_stats.NoteWriteback("srt-span");
+      continue;
+    }
     if (found != g_cs.ranges.end() && !CsRangeFlushOne(dirty, found->second)) {
       if (g_cs.failed) {
         renderer.state = nullptr;

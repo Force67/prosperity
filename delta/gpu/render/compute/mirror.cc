@@ -577,6 +577,13 @@ void MirrorOwn(u64 base, u64 bytes) {
   }
 }
 
+DELTA_OPTION(bool,
+             kMirrorRefreshAsync,
+             "DELTA_GPU_MIRROR_REFRESH_ASYNC",
+             true,
+             "Queue the refresh of newly protected mirror blocks ahead of the "
+             "submit instead of waiting for the GPU to finish it");
+
 void MirrorProtectBegin(rhi::CommandList* list) {
   base::Vector<u64>& blocks = g_cs.own_protecting;
   if (!blocks.empty())
@@ -626,13 +633,23 @@ void MirrorProtectBegin(rhi::CommandList* list) {
     const bool reopened = o.reopened.exchange(0, base::memory_order_acq_rel);
     if ((!reopened && !opened.Contains(block)) || !o.import)
       continue;
-    if (!refresh && !(refresh = BeginImmediate()))
-      break;
+    if (!refresh) {
+      if (!(refresh = BeginImmediate()))
+        break;
+      if (kMirrorRefreshAsync)
+        refresh->Barrier(kAccessAll, kAccessCopyRW);
+    }
     refresh->CopyBuffer(g_cs.mirror, MirrorOffset(block), o.import,
                         o.import_offset, kMirrorBlock);
   }
-  if (refresh)
+  if (!refresh)
+    return;
+  if (!kMirrorRefreshAsync) {
     EndImmediate(refresh, "mirror.refresh");
+    return;
+  }
+  refresh->Barrier(kAccessCopyRW, kAccessAll);
+  SubmitImmediate(refresh);
 }
 
 void MirrorProtectSubmitted(u64 submission) {
@@ -720,6 +737,11 @@ bool MirrorCopyInGuest(u64 base, u64 bytes) {
   const u64 end = base + bytes;
   u64 run = 0, run_end = 0;
   bool in_run = false;
+  // A block is clean only once its copy is recorded. A refused sparse commit
+  // leaves the run unbacked or stale, and a clean block is never copied again:
+  // a later write-back would hand its zeros to the guest.
+  thread_local base::Vector<u64> armed;
+  armed.clear();
   const auto copy_run = [&] {
     in_run = false;
     const u64 lo = MirrorOffset(run) & ~(page - 1);
@@ -733,8 +755,18 @@ bool MirrorCopyInGuest(u64 base, u64 bytes) {
       t.first += run_end - run;
       t.second++;
     }
-    return Device().CommitSparse(g_cs.mirror, lo, hi - lo) &&
-           MirrorCopy(run, run_end - run, false);
+    const bool copied = Device().CommitSparse(g_cs.mirror, lo, hi - lo) &&
+                        MirrorCopy(run, run_end - run, false);
+    if (copied) {
+      for (u64 block : armed)
+        g_cs.mirror_clean.insert(block);
+    } else {
+      for (u64 block = run & ~(kMirrorBlock - 1); block < run_end;
+           block += kMirrorBlock)
+        g_cs.mirror_clean.erase(block);
+    }
+    armed.clear();
+    return copied;
   };
   for (u64 block = base & ~(kMirrorBlock - 1); block < end;
        block += kMirrorBlock) {
@@ -759,19 +791,36 @@ bool MirrorCopyInGuest(u64 base, u64 bytes) {
     in_run = true;
     run_end = to;
     if (whole && GuestWriteTracker().Arm(block, kMirrorBlock))
-      g_cs.mirror_clean.insert(block);
+      armed.push_back(block);
   }
   return !in_run || copy_run();
 }
 
-static bool PrepareGuestWrite(u64 base, u64 bytes, bool* mirrored) {
-  *mirrored = kMirror && Mirror() && MirrorCovers(base, bytes);
+namespace {
+// How a write-back reaches guest memory: through the mirror, straight into
+// guest memory, or split by which blocks the mirror owns.
+enum class GuestWriteVia : u8 { kMirror, kGuest, kByOwner };
+}  // namespace
+
+static bool PrepareGuestWrite(u64 base, u64 bytes, GuestWriteVia* via) {
+  const bool mirrored = kMirror && Mirror() && MirrorCovers(base, bytes);
+  *via = mirrored ? GuestWriteVia::kMirror : GuestWriteVia::kGuest;
   if (CsTracksGuestWrites())
     CollectGuestWritesForSubmission();
   if (!OrderMirrorAfterFrameRead())
     return false;
-  return *mirrored ? MirrorCopyInGuest(base, bytes)
-                   : GuestImportable(base, bytes);
+  if (!mirrored)
+    return GuestImportable(base, bytes);
+  if (MirrorCopyInGuest(base, bytes))
+    return true;
+  // The mirror cannot hold the range (VRAM spent): blocks it owns still take
+  // the write through it, the rest goes straight to guest memory.
+  if (!GuestImportable(base, bytes))
+    return false;
+  g_cs_stats.NoteWriteback("mirror-full");
+  *via = MirrorOwnsAny(base, base + bytes) ? GuestWriteVia::kByOwner
+                                           : GuestWriteVia::kGuest;
+  return true;
 }
 
 namespace {
@@ -947,9 +996,44 @@ bool RecordWordMerge(u64 run, u64 to, const MirrorShadow& shadow) {
     const MirrorShadow staged{merge ? shadow->buffer : nullptr, base,
                               merge ? shadow->offset : 0, n};
     MirrorWriteBack(base, n, true, merge ? &staged : nullptr);
+  } else if (kMirror && g_cs.mirror && MirrorCovers(base, n)) {
+    MirrorBypassWritten(base, n);
   } else {
     NotePendingGuestWrite(base, base + n);
     NoteGuestWrite(base, n);
+  }
+}
+
+[[gnu::always_inline]] static inline void RecordPreparedGuestWrite(
+    rhi::CommandList* c,
+    GuestWriteVia via,
+    u64 base,
+    u64 n,
+    rhi::Buffer* src,
+    const base::Vector<base::Pair<u64, u64>>& skip,
+    u64 src_off = 0,
+    const MergeOperand* shadow = nullptr) {
+  if (via != GuestWriteVia::kByOwner) {
+    RecordGuestWrite(c, via == GuestWriteVia::kMirror, base, n, src, skip,
+                     src_off, shadow);
+    return;
+  }
+  const u64 end = base + n;
+  for (u64 at = base; at < end;) {
+    const bool owned = MirrorOwned(at & ~(kMirrorBlock - 1));
+    u64 to = at;
+    while (to < end && MirrorOwned(to & ~(kMirrorBlock - 1)) == owned)
+      to = base::Min(end, (to & ~(kMirrorBlock - 1)) + kMirrorBlock);
+    base::Vector<base::Pair<u64, u64>> part;
+    for (const auto& [lo, hi] : skip)
+      if (base::Max(lo, at) < base::Min(hi, to))
+        part.emplace_back(base::Max(lo, at), base::Min(hi, to));
+    const MergeOperand sub =
+        shadow ? MergeOperand{shadow->buffer, shadow->offset + (at - base)}
+               : MergeOperand{nullptr, 0};
+    RecordGuestWrite(c, owned, at, to - at, src, part, src_off + (at - base),
+                     shadow ? &sub : nullptr);
+    at = to;
   }
 }
 
@@ -978,31 +1062,35 @@ void CaptureStageShadow(CsRange& e, u64 bytes) {
 
 bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
   *kept = false;
-  if (!e.buf || e.imported || (base & 3))
+  const auto decline = [](const char* why) {
+    g_cs_stats.NoteWriteback("declined/", why);
     return false;
+  };
+  if (!e.buf || e.imported || (base & 3))
+    return decline("shape");
   const bool retile = e.image_staging && !e.truth;
   gcn::TextureLayout32 tiled, linear;
   const TileTable* table = nullptr;
   if (retile) {
     if (e.res.dfmt == 35 || e.res.dfmt == 40 ||
         !BuildCsImageLayouts(e.res, tiled, linear))
-      return false;
+      return decline("layout");
     table = GetTileTable(
         tiled, linear,
         tiled.elem_bytes < 4 && linear.elem_bytes == tiled.elem_bytes, false,
         e.res.dfmt == 7);
     if (!table)
-      return false;
+      return decline("table");
   }
   const u64 n = retile          ? tiled.size
                 : e.guest_bytes ? base::Min(e.size, e.guest_bytes)
                                 : e.size;
-  bool mirrored = false;
-  if (!PrepareGuestWrite(base, n, &mirrored))
-    return false;
+  GuestWriteVia via;
+  if (!PrepareGuestWrite(base, n, &via))
+    return decline(via == GuestWriteVia::kMirror ? "copy-in" : "import");
   CsBatchBeginImpl();
   if (!g_cs.batch_open)
-    return false;
+    return decline("batch");
   rhi::CommandList* const c = g_cs.list;
   rhi::Buffer* src = e.buf;
   const u64 staged_bytes = retile ? linear.size & ~u64(3) : n & ~u64(3);
@@ -1018,7 +1106,7 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
     const u64 linear_bytes = (linear.size + 3) & ~u64(3);
     src = AcquireScratch(padded);
     if (!src || !RecordGuestRead(c, base, n, src))
-      return false;
+      return decline("read");
     RecordImageTiling(c, *table, src, 0, padded, e.buf, linear_bytes, false);
     shadow.buffer = nullptr;
     if (shadowed) {
@@ -1037,10 +1125,43 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
         skip.emplace_back(base::Max(lo, base), base::Min(hi, base + n));
   base::Sort(skip.begin(), skip.end());
   *kept = !skip.empty();
-  RecordGuestWrite(c, mirrored, base, n, src, skip, 0,
-                   shadowed && shadow.buffer ? &shadow : nullptr);
+  RecordPreparedGuestWrite(c, via, base, n, src, skip, 0,
+                           shadowed && shadow.buffer ? &shadow : nullptr);
   e.fill_kept.clear();
   MarkPending(e);
+  return true;
+}
+
+bool GpuWriteBackSpan(u64 base, CsRange& e, u64 lo, u64 hi) {
+  lo = base::Max(lo, base);
+  hi = base::Min(hi, base + base::Min(e.size, e.guest_bytes ? e.guest_bytes
+                                                              : e.size));
+  if (!e.buf || e.imported || e.image_staging || e.truth || lo >= hi ||
+      (lo & 3) || (hi & 3))
+    return false;
+  if (e.published_seq != e.write_seq) {
+    e.published.clear();
+    e.published_seq = e.write_seq;
+  }
+  for (const auto& [plo, phi] : e.published)
+    if (plo <= lo && hi <= phi)
+      return true;
+  GuestWriteVia via;
+  if (!PrepareGuestWrite(lo, hi - lo, &via))
+    return false;
+  CsBatchBeginImpl();
+  if (!g_cs.batch_open)
+    return false;
+  base::Vector<base::Pair<u64, u64>> skip;
+  for (const auto* spans : {&e.cpu_writes, &e.fill_kept})
+    for (const auto& [slo, shi] : *spans)
+      if (base::Max(slo, lo) < base::Min(shi, hi))
+        skip.emplace_back(base::Max(slo, lo), base::Min(shi, hi));
+  base::Sort(skip.begin(), skip.end());
+  RecordPreparedGuestWrite(g_cs.list, via, lo, hi - lo, e.buf, skip,
+                           lo - base);
+  MarkPending(e);
+  e.published.emplace_back(lo, hi);
   return true;
 }
 
@@ -1068,8 +1189,8 @@ bool WriteTextureToGuest(rhi::Texture* texture,
   const u64 linear_bytes = (linear.size + 3) & ~u64(3);
   rhi::Buffer* raw = AcquireScratch(tiled_bytes);
   rhi::Buffer* pixels = raw ? AcquireScratch(linear_bytes) : nullptr;
-  bool mirrored = false;
-  if (!pixels || !PrepareGuestWrite(base, tiled.size, &mirrored))
+  GuestWriteVia via;
+  if (!pixels || !PrepareGuestWrite(base, tiled.size, &via))
     return false;
   rhi::CommandList* const c = g_cs.list;
   if (!RecordGuestRead(c, base, tiled.size, raw))
@@ -1087,7 +1208,7 @@ bool WriteTextureToGuest(rhi::Texture* texture,
   TransitionImage(c, texture, state, old_state, aspect);
   RecordImageTiling(c, *table, raw, 0, tiled_bytes, pixels, linear_bytes,
                     false);
-  RecordGuestWrite(c, mirrored, base, tiled.size, raw, {});
+  RecordPreparedGuestWrite(c, via, base, tiled.size, raw, {});
   return true;
 }
 
@@ -1197,6 +1318,11 @@ void MirrorWriteBack(u64 base,
     return true;
   };
   const auto finish = [&](u64 run, u64 to, bool owned) {
+    if (rhi::write_journal::Watched(run, to))
+      BASE_LOGI("writewatch", "mirror write-back [{:#x},{:#x}) of [{:#x},{:#x}) "
+                "owned={} shadow={}",
+                run, to, base, end, (int)owned,
+                (int)(shadow && shadow->buffer));
     if (owned) {
       for (u64 at = run; at < to;) {
         const u64 end =
@@ -1327,10 +1453,10 @@ bool GpuCopy(u64 dst, u64 src, u64 bytes) {
 
 bool GpuWriteGuest(u64 dst, u64 bytes, rhi::Buffer* src, u64 src_off) {
   CsBatchBeginImpl();
-  bool mirrored = false;
-  if (!g_cs.batch_open || !PrepareGuestWrite(dst, bytes, &mirrored))
+  GuestWriteVia via;
+  if (!g_cs.batch_open || !PrepareGuestWrite(dst, bytes, &via))
     return false;
-  RecordGuestWrite(g_cs.list, mirrored, dst, bytes, src, {}, src_off);
+  RecordPreparedGuestWrite(g_cs.list, via, dst, bytes, src, {}, src_off);
   return true;
 }
 

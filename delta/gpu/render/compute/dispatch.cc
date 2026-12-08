@@ -3,6 +3,9 @@
  */
 
 #include "gpu/render/compute/internal.h"
+#include "gpu/render/draw/mesh_args.h"
+
+#include <cstdlib>
 
 #include <cstdio>
 #include <cstring>
@@ -232,6 +235,21 @@ struct GuestWindowOwner {
   bool mirror;
 };
 
+DELTA_OPTION(bool,
+             kSpeculativeDirty,
+             "DELTA_GPU_CS_SPECULATIVE_DIRTY",
+             false,
+             "Mark every window a guest-pointer writer may store to dirty at "
+             "once and clean the untouched ones at batch retire, instead of "
+             "waiting for the GPU after each dispatch");
+
+// A window marked dirty before the GPU said whether it was written.
+struct SpeculativeWindow {
+  u32 window;
+  u64 stamp;
+  bool was_dirty;
+};
+
 bool RefreshGuestWindow(u64 base, CsRange& e, u64 n) {
   e.wt_clean = GuestWriteTracker().Arm(base, n);
   CsBatchBeginImpl();
@@ -304,6 +322,44 @@ void MarkWrittenWindows(u64 cs_addr,
   }
 }
 
+base::Vector<SpeculativeWindow> MarkAllWindows(
+    u64 cs_addr,
+    const base::Vector<GuestWindowOwner>& owners) {
+  base::Vector<SpeculativeWindow> marked;
+  base::Vector<u32> all;
+  for (u32 w = 0; w < owners.size(); w++) {
+    const auto found = g_cs.ranges.find(owners[w].range);
+    if (owners[w].mirror || found == g_cs.ranges.end())
+      continue;
+    marked.push_back({w, 0, found->second.gpu_dirty});
+    all.push_back(w);
+  }
+  MarkWrittenWindows(cs_addr, owners, all);
+  for (SpeculativeWindow& m : marked)
+    m.stamp = g_cs.ranges.find(owners[m.window].range)->second.dirty_stamp;
+  return marked;
+}
+
+// Windows the dispatch did not write go back to clean unless something else
+// dirtied them since.
+void SettleSpeculativeWindows(const base::Vector<GuestWindowOwner>& owners,
+                              const base::Vector<SpeculativeWindow>& marked,
+                              const base::Vector<u32>& written) {
+  for (const SpeculativeWindow& m : marked) {
+    if (m.was_dirty ||
+        base::Find(written.begin(), written.end(), m.window) != written.end())
+      continue;
+    auto found = g_cs.ranges.find(owners[m.window].range);
+    if (found == g_cs.ranges.end())
+      continue;
+    CsRange& e = found->second;
+    if (!e.gpu_dirty || e.dirty_stamp != m.stamp)
+      continue;
+    e.gpu_dirty = false;
+    UnindexDirtyRange(found->first, e.guest_bytes);
+  }
+}
+
 constexpr u32 kQuietAfter = 16;
 struct WriterHistory {
   u32 quiet = 0;
@@ -316,6 +372,7 @@ struct PendingTable {
   u64 cs_addr = 0;
   bool check_writes = false;
   base::Vector<GuestWindowOwner> owners;
+  base::Vector<SpeculativeWindow> speculative;
 };
 base::Vector<PendingTable> g_pending_tables;
 constexpr size_t kMaxPendingTables = 64;
@@ -340,7 +397,10 @@ void cs::HarvestGuestTables() {
       return false;
     for (u64 address : TakeGuestMisses(p.set))
       MaterializeGuestRange(address);
-    if (p.check_writes) {
+    if (!p.speculative.empty()) {
+      SettleSpeculativeWindows(p.owners, p.speculative,
+                               TakeWrittenWindows(p.set));
+    } else if (p.check_writes) {
       const auto written = TakeWrittenWindows(p.set);
       if (!written.empty()) {
         BASE_LOGW("csgpu",
@@ -589,9 +649,26 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
       if (!FlushCsWritesRange(renderer, ci.indirect_args, 12, "indirect-cs"))
         return CsDeclined(ci, "indirect");
       std::memcpy(groups, reinterpret_cast<const void*>(ci.indirect_args), 12);
+      for (u32 a = 0; a < 3; a++)
+        groups[a] = (groups[a] + ci.indirect_divisor[a] - 1) /
+                    base::Max(ci.indirect_divisor[a], 1u);
       if (!groups[0] || !groups[1] || !groups[2])
         return true;
     }
+  }
+  // Guest arguments may be in threads, or never produced: the GPU converts
+  // and bounds them rather than a CPU read-back.
+  if (indirect.buffer) {
+    CsBatchBeginImpl();
+    rhi::Buffer* converted = nullptr;
+    u64 converted_offset = 0;
+    if (!g_cs.batch_open ||
+        !PrepareDispatchArgs(g_cs.list, indirect.buffer, indirect.offset,
+                             ci.indirect_divisor, &converted,
+                             &converted_offset))
+      return CsDeclined(ci, "indirect-convert");
+    indirect.buffer = converted;
+    indirect.offset = converted_offset;
   }
   for (u32 i = 0; i < ci.num_res; i++)
     if (ci.res[i].read && !ci.res[i].image_staging && !ci.res[i].zero_fill)
@@ -782,6 +859,18 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
         MirrorBypass(renderer, ci.res[i].base, span, &bypass_off[i]);
     mirror_res[i] =
         !bypass_buf[i] && MirrorCopyIn(renderer, ci.res[i].base, bytes);
+  }
+  for (u32 i = 0; i < ci.num_res; i++) {
+    const u64 bytes =
+        ci.res[i].guest_size ? ci.res[i].guest_size : ci.res[i].size;
+    if (rhi::write_journal::Watched(ci.res[i].base, ci.res[i].base + bytes))
+      BASE_LOGI("writewatch",
+                "cs {:#x} res {} [{:#x},{:#x}) write_bytes={:#x} written={} "
+                "shader_writes={} mirror={} bypass={} img={}",
+                ci.cs_addr, i, ci.res[i].base, ci.res[i].base + bytes,
+                ci.res[i].write_bytes, (int)ci.res[i].written,
+                (int)ci.res[i].shader_writes, (int)mirror_res[i],
+                (int)(bypass_buf[i] != nullptr), (int)ci.res[i].image_staging);
   }
   for (u32 i = 0; i < ci.num_res; i++) {
     sz[i] = ci.res[i].size ? ((ci.res[i].size + 3) & ~u64(3)) : 4;
@@ -1375,6 +1464,15 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
       unique_writes[j] |= ci.res[i].shader_writes;
     }
   }
+  // Direct reads reach guest memory through the table, past the per-buffer
+  // tracking, so they wait for every write recorded so far in the batch.
+  if (ci.recomp->direct_reads)
+    for (auto& [buffer, access] : g_cs.batch_access)
+      if (access.write) {
+        hazard_src |= rhi::kAccessComputeWrite;
+        hazard_dst |= kAccessComputeRW;
+        access = {true, false};
+      }
   for (u32 i = 0; i < unique_count; i++) {
     ComputeBufferAccess& prior = g_cs.batch_access[unique_buffers[i]];
     const ComputeBufferAccess current{true, unique_writes[i]};
@@ -1597,6 +1695,9 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
       WriterHistory& history = g_writer_history[ci.cs_addr];
       if (!history.writes && history.quiet >= kQuietAfter) {
         pending.check_writes = true;
+        pending.owners = base::move(window_owners);
+      } else if (kSpeculativeDirty) {
+        pending.speculative = MarkAllWindows(ci.cs_addr, window_owners);
         pending.owners = base::move(window_owners);
       } else {
         CsBatchBeginImpl();

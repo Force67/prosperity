@@ -77,5 +77,77 @@ base::Vector<u32> BuildMeshIndirectShader() {
   return result;
 }
 
+// Converts guest indirect dispatch arguments for the host: sizes given in
+// threads are divided into groups, and counts no queue accepts become an
+// empty dispatch. Push: source word, destination word, three divisors, max x,
+// max y/z, max total groups.
+base::Vector<u32> BuildDispatchArgsShader() {
+  using namespace spirv;
+  using spv::Op;
+  using spv::StorageClass;
+  Module m;
+  const Id u = m.TypeInt(), b = m.TypeBool();
+  const Id array = m.TypeRuntimeArray(u);
+  m.Decorate(array, spv::Decoration::ArrayStride, {4});
+  const Id block = m.TypeStruct({array});
+  m.Decorate(block, spv::Decoration::Block);
+  m.MemberDecorate(block, 0, spv::Decoration::Offset, {0});
+  Id buffers[2];
+  for (u32 i = 0; i < 2; ++i) {
+    buffers[i] = m.Variable(m.TypePointer(StorageClass::StorageBuffer, block),
+                            StorageClass::StorageBuffer);
+    m.Decorate(buffers[i], spv::Decoration::DescriptorSet, {0});
+    m.Decorate(buffers[i], spv::Decoration::Binding, {i});
+  }
+  const Id params = m.TypeStruct({u, u, u, u, u, u, u, u});
+  m.Decorate(params, spv::Decoration::Block);
+  for (u32 i = 0; i < 8; ++i)
+    m.MemberDecorate(params, i, spv::Decoration::Offset, {i * 4});
+  const Id push = m.Variable(m.TypePointer(StorageClass::PushConstant, params),
+                             StorageClass::PushConstant);
+  const Id fn = m.BeginFunction(m.TypeVoid(), m.TypeFunction(m.TypeVoid()));
+  const auto c = [&](u32 v) { return m.ConstU32(v); };
+  const auto op = [&](Op code, Id a, Id d) { return m.Emit(code, u, {a, d}); };
+  const auto cmp = [&](Op code, Id a, Id d) { return m.Emit(code, b, {a, d}); };
+  const auto param = [&](u32 i) {
+    return m.Load(u, m.AccessChain(m.TypePointer(StorageClass::PushConstant, u),
+                                   push, {c(i)}));
+  };
+  const auto at = [&](u32 binding, Id index) {
+    return m.AccessChain(m.TypePointer(StorageClass::StorageBuffer, u),
+                         buffers[binding], {c(0), index});
+  };
+  Id g[3];
+  for (u32 i = 0; i < 3; ++i) {
+    const Id value = m.Load(u, at(0, op(Op::OpIAdd, param(0), c(i))));
+    const Id divisor = param(2 + i);
+    g[i] = op(Op::OpUDiv,
+              op(Op::OpIAdd, value, op(Op::OpISub, divisor, c(1))), divisor);
+  }
+  Id valid = cmp(Op::OpULessThanEqual, g[0], param(5));
+  valid = m.Emit(Op::OpLogicalAnd, b,
+                 {valid, cmp(Op::OpULessThanEqual, g[1], param(6))});
+  valid = m.Emit(Op::OpLogicalAnd, b,
+                 {valid, cmp(Op::OpULessThanEqual, g[2], param(6))});
+  const Id yz = op(Op::OpIMul, g[1], g[2]);
+  const Id yz_nonzero =
+      m.Emit(Op::OpSelect, u, {cmp(Op::OpINotEqual, yz, c(0)), yz, c(1)});
+  valid = m.Emit(Op::OpLogicalAnd, b,
+                 {valid, cmp(Op::OpULessThanEqual, g[0],
+                             op(Op::OpUDiv, param(7), yz_nonzero))});
+  for (u32 i = 0; i < 3; ++i)
+    m.Store(at(1, op(Op::OpIAdd, param(1), c(i))),
+            m.Emit(Op::OpSelect, u, {valid, g[i], c(0)}));
+  m.ReturnVoid();
+  m.EndFunction();
+  m.EntryPoint(spv::ExecutionModel::GLCompute, fn, "main", {});
+  m.ExecMode(fn, spv::ExecutionMode::LocalSize, {1, 1, 1});
+  base::Vector<u32> result;
+  base::String error;
+  if (!Finalize(m.Assemble(), &result, &error))
+    BASE_LOGE("gpu", "dispatch argument shader: {}", error.c_str());
+  return result;
+}
+
 }  // namespace gpu::gcn
 #endif

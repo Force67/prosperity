@@ -39,6 +39,9 @@ gpu::gcn::Recompiled Recompile(const u32*,
 u64 FetchPlanHash(u64) {
   return 0;
 }
+u64 MeshProbeShader() {
+  return 0;
+}
 }  // namespace gpu::rdna
 #else
 
@@ -88,6 +91,7 @@ DELTA_OPTION(u64, kGpuPsVgprPs, "DELTA_GPU_PSVGPR_PS", 0);
 DELTA_OPTION(u32, kNggWaveInfo, "DELTA_PS5_WAVEINFO", 0x0101);
 DELTA_OPTION(bool, kGpuForcequad, "DELTA_GPU_FORCEQUAD", false);
 DELTA_OPTION(bool, kGpuNokill, "DELTA_GPU_NOKILL", false);
+DELTA_OPTION(bool, kShift64, "DELTA_GPU_RDNA_SHIFT64", true);
 DELTA_OPTION(bool, kDirectGraphics, "DELTA_GPU_DIRECT_GRAPHICS", true);
 DELTA_OPTION(bool, kGpuPosprobe, "DELTA_GPU_POSPROBE", false);
 DELTA_OPTION(bool,
@@ -478,6 +482,54 @@ bool RdnaEmitVop3p(Translator& t,
   auto pack = [&](Id v2) {
     return t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16, {v2});
   };
+  if (op >= 0x01 && op <= 0x0d && op != 0x09) {
+    const Id x = t.SrcRaw(s0, lit), y = t.SrcRaw(s1, lit);
+    const auto sext = [&](Id v) { return t.Sar(t.Shl(v, t.U32(16)), t.U32(16)); };
+    Id half[2];
+    for (u32 h = 0; h < 2; h++) {
+      const Id a = h ? t.Shr(x, t.U32(16)) : t.And(x, t.U32(0xffff));
+      const Id b = h ? t.Shr(y, t.U32(16)) : t.And(y, t.U32(0xffff));
+      const Id amount = t.And(a, t.U32(15));
+      Id r;
+      switch (op) {
+        case 0x01:
+          r = t.Mul(a, b);
+          break;
+        case 0x02:
+        case 0x0a:
+          r = t.Add(a, b);
+          break;
+        case 0x03:
+        case 0x0b:
+          r = t.Sub(a, b);
+          break;
+        case 0x04:
+          r = t.Shl(b, amount);
+          break;
+        case 0x05:
+          r = t.Shr(b, amount);
+          break;
+        case 0x06:
+          r = t.Sar(sext(b), amount);
+          break;
+        case 0x07:
+          r = t.m.ExtInst(t.t_u, GLSLstd450SMax, {sext(a), sext(b)});
+          break;
+        case 0x08:
+          r = t.m.ExtInst(t.t_u, GLSLstd450SMin, {sext(a), sext(b)});
+          break;
+        case 0x0c:
+          r = t.UMax(a, b);
+          break;
+        default:
+          r = t.UMin(a, b);
+          break;
+      }
+      half[h] = t.And(r, t.U32(0xffff));
+    }
+    t.SetVg(vdst, t.Or(half[0], t.Shl(half[1], t.U32(16))));
+    return true;
+  }
   const Id a = unpack(s0), b = unpack(s1);
   switch (op) {
     case 0x0F:
@@ -792,6 +844,21 @@ void PlanDirect(const Program& program, StageContext& sc) {
   }
 }
 
+// The loads EmitDirectLoad translates once per instruction.
+bool DirectLoadForm(const Inst& inst) {
+  const u32 op = inst.opcode;
+  switch (inst.enc) {
+    case Enc::kSmrd:
+      return SmemLoadCount(op) != 0;
+    case Enc::kMtbuf:
+      return op < 4;
+    case Enc::kMubuf:
+      return !((inst.raw[0] >> 16) & 1) && (op <= 0x03 || (op >= 0x08 && op <= 0x0F));
+    default:
+      return false;
+  }
+}
+
 bool IsDirectMemory(const Inst& inst) {
   return inst.enc == Enc::kSmrd || inst.enc == Enc::kMubuf ||
          inst.enc == Enc::kMtbuf || inst.enc == Enc::kFlat;
@@ -807,7 +874,8 @@ void RdnaPlanGfxBuffers(const Program& program,
                         u32 first_binding,
                         const base::HashSet<u32>* claimed,
                         base::Vector<gpu::gcn::ShaderBuffer>& buffers,
-                        base::HashMap<u32, u32>& bindings) {
+                        base::HashMap<u32, u32>& bindings,
+                        bool* overflow = nullptr) {
   base::HashMap<u32, u32> by_srsrc;
   for (const Inst& inst : program) {
     const auto writes = PossibleScalarWrites(inst);
@@ -847,7 +915,10 @@ void RdnaPlanGfxBuffers(const Program& program,
     }
     const u32 binding = first_binding + static_cast<u32>(buffers.size());
     if (binding >= gpu::gcn::MaxGfxBuffers()) {
-      gpu::gcn::WarnUnsupported("mubuf.binding-count", binding + 1);
+      if (overflow)
+        *overflow = true;
+      else
+        gpu::gcn::WarnUnsupported("mubuf.binding-count", binding + 1);
       continue;
     }
     by_srsrc[srsrc] = binding;
@@ -1166,6 +1237,21 @@ void RdnaEmitFlat(Translator& t, const Inst& inst, StageContext& sc) {
     t.SetVg(f.vdst + k, dword(t.Add(dword0, t.U32(k))));
 }
 
+// A compressed export carries f16 pairs: x,y in its first data register and
+// z,w in its second.
+void CompressedComponents(Translator& t, const u32 v[4], u32 en, Id c[4]) {
+  for (u32 half = 0; half < 2; ++half) {
+    if (!(en & (half ? 0x4u : 0x1u))) {
+      c[half * 2] = c[half * 2 + 1] = t.F32(0.f);
+      continue;
+    }
+    const Id pair =
+        t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {t.Vg(v[half])});
+    c[half * 2] = t.m.CompositeExtract(t.t_f, pair, 0);
+    c[half * 2 + 1] = t.m.CompositeExtract(t.t_f, pair, 1);
+  }
+}
+
 void EmitExport(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 w = inst.raw[0], w1 = inst.raw[1];
   const u32 en = w & 0xF, target = (w >> 4) & 0x3F, compr = (w >> 10) & 1;
@@ -1194,7 +1280,11 @@ void EmitExport(Translator& t, const Inst& inst, StageContext& sc) {
       for (u32 i = 0; i < 4; ++i)
         c[i] = (en & (1u << i)) ? t.VgF(v[i])
                                 : t.F32(target == 12 && i == 3 ? 1.f : 0.f);
+      if (compr && target >= 32)
+        CompressedComponents(t, v, en, c);
       t.m.Store(out, t.m.CompositeConstruct(t.t_v4, {c[0], c[1], c[2], c[3]}));
+    } else if (target >= 13 && target <= 15) {
+      gpu::gcn::NoteApproximated("exp.mesh-pos-extra", target);
     } else if (target != 9) {
       gpu::gcn::WarnUnsupported("exp.mesh-target", target, w, w1);
     }
@@ -1364,6 +1454,8 @@ void EmitExport(Translator& t, const Inst& inst, StageContext& sc) {
     Id c[4];
     for (int i = 0; i < 4; i++)
       c[i] = (en & (1 << i)) ? t.VgF(v[i]) : t.F32(0.f);
+    if (compr)
+      CompressedComponents(t, v, en, c);
     t.m.Store(out_var,
               t.m.CompositeConstruct(t.t_v4, {c[0], c[1], c[2], c[3]}));
   } else if (target >= 13 && target <= 15) {
@@ -1448,6 +1540,50 @@ void StoreSdwaResult(Translator& t, u32 vdst, const SdwaMod& sd, Id previous) {
   if (sd.dst_unused == 2)
     value = t.Or(value, t.And(previous, t.U32(~(mask << offset))));
   t.SetVg(vdst, value);
+}
+
+bool IsF16Unary(u32 op) {
+  return op >= 0x54 && op <= 0x61 && op != 0x59 && op != 0x5a;
+}
+
+Id F16Unary(Translator& t, u32 op, Id a) {
+  const auto ext = [&](GLSLstd450 f) { return t.m.ExtInst(t.t_f, f, {a}); };
+  switch (op) {
+    case 0x54:
+      return t.FDiv(t.F32(1.f), a);
+    case 0x55:
+      return ext(GLSLstd450Sqrt);
+    case 0x56:
+      return ext(GLSLstd450InverseSqrt);
+    case 0x57:
+      return ext(GLSLstd450Log2);
+    case 0x58:
+      return ext(GLSLstd450Exp2);
+    case 0x5b:
+      return ext(GLSLstd450Floor);
+    case 0x5c:
+      return ext(GLSLstd450Ceil);
+    case 0x5d:
+      return ext(GLSLstd450Trunc);
+    case 0x5e:
+      return ext(GLSLstd450RoundEven);
+    case 0x5f:
+      return ext(GLSLstd450Fract);
+    default:
+      return t.m.ExtInst(t.t_f, op == 0x60 ? GLSLstd450Sin : GLSLstd450Cos,
+                         {t.FMul(a, t.F32(6.28318530718f))});
+  }
+}
+
+Id UnpackLowHalf(Translator& t, Id bits) {
+  return t.m.CompositeExtract(
+      t.t_f, t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {bits}), 0);
+}
+
+Id PackLowHalf(Translator& t, Id f) {
+  return t.And(t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16,
+                           {t.m.CompositeConstruct(t.t_v2, {f, t.F32(0.f)})}),
+               t.U32(0xFFFF));
 }
 
 void ResolveValuSrc0(const Inst& inst, u32 src0, u32& field, u32& literal) {
@@ -1549,7 +1685,8 @@ bool RdnaUsesLaneOps(const Program& program) {
     if (inst.enc != Enc::kVop3)
       continue;
     const u32 op = (inst.raw[0] >> 16) & 0x3FF;
-    if (op == 0x365 || op == 0x366 || op == 0x377 || op == 0x378)
+    if (op == 0x360 || op == 0x361 || op == 0x365 || op == 0x366 ||
+        op == 0x377 || op == 0x378)
       return true;
   }
   return false;
@@ -1559,6 +1696,101 @@ DELTA_OPTION(u64, kCsVgprCs, "DELTA_GPU_CSVGPR_CS", 0);
 DELTA_OPTION(u32, kCsVgprPc, "DELTA_GPU_CSVGPR_PC", 0);
 DELTA_OPTION(u32, kCsVgpr, "DELTA_GPU_CSVGPR", 0);
 thread_local u64 g_cs_addr = 0;
+
+DELTA_OPTION(u64,
+             kMeshProbeShader,
+             "DELTA_GPU_RDNA_MESHPROBE_ES",
+             0,
+             "Probe the NGG mesh shader whose ES or GS starts at this guest "
+             "address; a capture writes frame_N_meshprobe.txt");
+DELTA_OPTION(u32,
+             kMeshProbePc,
+             "DELTA_GPU_RDNA_MESHPROBE_PC",
+             0xffff,
+             "Dword pc in the probed ES or GS after which the "
+             "DELTA_GPU_RDNA_MESHPROBE registers are recorded; 0xffff is the "
+             "end of that program");
+DELTA_OPTION(u32,
+             kMeshProbeReg,
+             "DELTA_GPU_RDNA_MESHPROBE",
+             0,
+             "First of the four registers the mesh probe records: v<n>, or "
+             "s<n - 1000>");
+DELTA_OPTION(u32,
+             kMeshProbeGroups,
+             "DELTA_GPU_RDNA_MESHPROBE_GROUPS",
+             16,
+             "Mesh probe records the workgroups with WorkgroupId.x below this");
+constexpr u32 kMeshProbeAtEnd = 0xffff;
+
+// The probe registers and a hit flag, kept in sc.mesh_probe_var until the end
+// of the mesh shader writes them out. A null `active` records unconditionally.
+void CaptureMeshProbe(Translator& t, StageContext& sc, Id active) {
+  const auto slot = [&](u32 i) {
+    return t.m.AccessChain(t.p_priv_u, sc.mesh_probe_var, {t.U32(i)});
+  };
+  for (u32 i = 0; i < 5; i++) {
+    const Id value = i == 4                  ? t.U32(1)
+                     : kMeshProbeReg >= 1000 ? t.Sg(kMeshProbeReg - 1000 + i)
+                                             : t.Vg(kMeshProbeReg + i);
+    t.StorePrivate(slot(i), active ? t.SelectB(active, value,
+                                               t.m.Load(t.t_u, slot(i)))
+                                   : value);
+  }
+}
+
+// Appends one slot to the g_mesh_probe buffer when `condition` holds.
+void WriteMeshProbe(Translator& t,
+                    Id condition,
+                    const Id (&words)[gpu::gcn::kMeshProbeSlotWords - 1]) {
+  using gpu::gcn::g_mesh_probe;
+  using gpu::gcn::kMeshProbeSlots;
+  using gpu::gcn::kMeshProbeSlotWords;
+  const Id wide = t.m.TypeInt(64, false);
+  const auto to_wide = [&](Id v) {
+    return t.m.Emit(spv::Op::OpUConvert, wide, {v});
+  };
+  const Id buffer = t.m.Emit(
+      spv::Op::OpBitwiseOr, wide,
+      {to_wide(t.U32(static_cast<u32>(g_mesh_probe))),
+       t.m.Emit(spv::Op::OpShiftLeftLogical, wide,
+                {to_wide(t.U32(static_cast<u32>(g_mesh_probe >> 32))),
+                 t.U32(32)})});
+  const Id u32_ptr =
+      t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u);
+  const Id device = t.U32(static_cast<u32>(spv::Scope::Device));
+  const Id relaxed = t.U32(0);
+  const auto word_at = [&](Id word) {
+    return t.m.Emit(
+        spv::Op::OpConvertUToPtr, u32_ptr,
+        {t.m.Emit(spv::Op::OpIAdd, wide,
+                  {buffer, to_wide(t.Mul(word, t.U32(4)))})});
+  };
+  const Id body = t.m.NewBlock(), done = t.m.NewBlock();
+  t.m.SelectionMerge(done);
+  t.m.BranchConditional(condition, body, done);
+  t.m.OpenBlock(body);
+  const Id slot = t.m.Emit(spv::Op::OpAtomicIAdd, t.t_u,
+                           {word_at(t.U32(0)), device, relaxed, t.U32(1)});
+  const Id fits = t.Ult(slot, t.U32(kMeshProbeSlots));
+  const Id write = t.m.NewBlock(), written = t.m.NewBlock();
+  t.m.SelectionMerge(written);
+  t.m.BranchConditional(fits, write, written);
+  t.m.OpenBlock(write);
+  const Id first = t.Mul(t.Add(slot, t.U32(1)), t.U32(kMeshProbeSlotWords));
+  Id check = slot;
+  for (u32 i = 0; i <= kMeshProbeSlotWords - 1; i++) {
+    const Id value = i < kMeshProbeSlotWords - 1 ? words[i] : check;
+    t.m.Emit(spv::Op::OpAtomicExchange, t.t_u,
+             {word_at(t.Add(first, t.U32(i))), device, relaxed, value});
+    if (i < kMeshProbeSlotWords - 1)
+      check = t.Add(t.Mul(check, t.U32(0x9E3779B1u)), value);
+  }
+  t.m.Branch(written);
+  t.m.OpenBlock(written);
+  t.m.Branch(done);
+  t.m.OpenBlock(done);
+}
 
 void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc);
 
@@ -1623,6 +1855,8 @@ void RdnaEmitInst(Translator& t, const Inst& inst, StageContext& sc) {
                                                        t.t_f, {value}))
                          : value);
     }
+  if (sc.mesh_probe_var && inst.pc == kMeshProbePc)
+    CaptureMeshProbe(t, sc, t.LaneActive(t.Exec()));
 }
 
 void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
@@ -1646,6 +1880,13 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
   if (sc.direct && IsDirectMemory(inst) &&
       (gpu::gcn::EmitDirectLoad(t, inst, sc) || EmitCsMemory(t, inst, sc)))
     return;
+  if (sc.cs_direct && DirectLoadForm(inst)) {
+    const auto bind = sc.cs_bind.find(inst.pc);
+    if (bind != sc.cs_bind.end() &&
+        sc.cs_runtime_resources.count(bind->second) &&
+        gpu::gcn::EmitDirectLoad(t, inst, sc))
+      return;
+  }
   if (sc.is_cs && EmitCsMemory(t, inst, sc))
     return;
   if (sc.is_mesh && inst.enc == Enc::kSopp && inst.opcode == 0x0a) {
@@ -1754,7 +1995,11 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
       u32 src0, lit;
       ResolveValuSrc0(inst, raw0, src0, lit);
       if (dpp_src0) {
-        gpu::gcn::EmitVop1(t, op, vdst, t.m.Bitcast(t.t_f, dpp_src0));
+        if (IsF16Unary(op))
+          t.SetVg(vdst,
+                  PackLowHalf(t, F16Unary(t, op, UnpackLowHalf(t, dpp_src0))));
+        else
+          gpu::gcn::EmitVop1(t, op, vdst, t.m.Bitcast(t.t_f, dpp_src0));
         break;
       }
       if (raw0 == 249) {
@@ -1764,13 +2009,21 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
           break;
         }
         const Id previous = sd.dst_sel < 6 ? t.Vg(vdst) : 0;
-        gpu::gcn::EmitVop1(
-            t, op, vdst,
-            t.m.Bitcast(t.t_f,
-                        SdwaFloatMod(t,
-                                     SdwaSelect(t, t.SrcRaw(src0, 0),
-                                                sd.src0_sel, sd.src0_sext),
-                                     sd.src0_neg, sd.src0_abs)));
+        const Id sdwa_src =
+            SdwaSelect(t, t.SrcRaw(src0, 0), sd.src0_sel, sd.src0_sext);
+        if (IsF16Unary(op)) {
+          Id a = UnpackLowHalf(t, sdwa_src);
+          if (sd.src0_abs)
+            a = t.Ext1(GLSLstd450FAbs, a);
+          if (sd.src0_neg)
+            a = t.FNeg(a);
+          t.SetVg(vdst, PackLowHalf(t, F16Unary(t, op, a)));
+        } else {
+          gpu::gcn::EmitVop1(
+              t, op, vdst,
+              t.m.Bitcast(t.t_f, SdwaFloatMod(t, sdwa_src, sd.src0_neg,
+                                              sd.src0_abs)));
+        }
         if (sd.omod) {
           const float k = sd.omod == 1 ? 2.f : sd.omod == 2 ? 4.f : 0.5f;
           t.SetVgF(vdst, t.FMul(t.VgF(vdst), t.F32(k)));
@@ -1797,7 +2050,10 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
           t.StorePrivate(reg_at(vdst), t.m.Load(t.t_u, reg_at(raw0 & 0xFF)));
         break;
       }
-      if (op == 0x0b) {
+      if (IsF16Unary(op)) {
+        t.SetVg(vdst, PackLowHalf(t, F16Unary(t, op, UnpackLowHalf(
+                                                       t, RdnaF16Bits(t, src0, lit)))));
+      } else if (op == 0x0b) {
         gpu::gcn::EmitVop1(t, op, vdst,
                            t.m.Bitcast(t.t_f, RdnaF16Bits(t, src0, lit)));
       } else {
@@ -1952,11 +2208,22 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
                              {t.m.Bitcast(t.t_f, s0u), t.m.Bitcast(t.t_f, s1u),
                               t.m.Bitcast(t.t_f, t.U32(lit))}));
           break;
+        case 0x3C: {
+          const auto unpack = [&](Id bits) {
+            return t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {bits});
+          };
+          t.SetVg(vdst, t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16,
+                                    {t.m.ExtInst(t.t_v2, GLSLstd450Fma,
+                                                 {unpack(s0u), unpack(s1u),
+                                                  unpack(t.Vg(vdst))})}));
+          break;
+        }
         default:
           if (op == 0x01 || RdnaSharedVop2(op)) {
             gpu::gcn::EmitVop2(
                 t, RemapVop2(op), vdst,
-                sdwa0 ? t.m.Bitcast(t.t_f, sdwa0) : t.SrcF(src0, lit),
+                dpp_src0 || sdwa0 ? t.m.Bitcast(t.t_f, s0u)
+                                  : t.SrcF(src0, lit),
                 sdwa1 ? t.m.Bitcast(t.t_f, sdwa1) : t.SrcF(src1, lit), lit);
           } else {
             gpu::gcn::WarnUnsupported("vop2.opcode.rdna", op, w, w1);
@@ -2087,6 +2354,73 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
       const u32 op_sel = vop3b ? 0 : ((w >> 11) & 0xF);
       const bool clamp = (w >> 15) & 1;
       const u32 omod = (w1 >> 27) & 3;
+      if (rdna_op == 0x342 || rdna_op == 0x343 || rdna_op == 0x35a) {
+        // f16 interpolation: the input is already interpolated, so the p1
+        // steps do nothing and p2 reads component chan*2+high of the
+        // attribute (compressed exports pack pairs per channel).
+        if (!sc.is_ps) {
+          gpu::gcn::WarnUnsupported("vop3.interp-stage", rdna_op, w, w1);
+          break;
+        }
+        if (rdna_op != 0x35a)
+          break;
+        const u32 attr = s0 & 0x3f, chan = (s0 >> 6) & 3, high = (s0 >> 8) & 1;
+        const Id in = gpu::gcn::PsInputVar(t, sc, attr);
+        const Id value = t.m.Load(
+            t.t_f,
+            t.m.AccessChain(t.m.TypePointer(spv::StorageClass::Input, t.t_f),
+                            in, {t.U32(base::Min(chan * 2 + high, 3u))}));
+        const Id half = PackLowHalf(t, value);
+        t.SetVg(vdst, op_sel & 8 ? t.Or(t.And(t.Vg(vdst), t.U32(0xFFFF)),
+                                        t.Shl(half, t.U32(16)))
+                                 : half);
+        break;
+      }
+      if (kShift64 && rdna_op >= 0x2ff && rdna_op <= 0x301) {
+        // v_lshlrev_b64 / v_lshrrev_b64 / v_ashrrev_i64: D = S1 shifted by S0.
+        t.m.Capability(spv::Capability::Int64);
+        const Id wide = t.m.TypeInt(64, false);
+        const auto widen = [&](Id v) {
+          return t.m.Emit(spv::Op::OpUConvert, wide, {v});
+        };
+        const Id value = t.m.Emit(
+            spv::Op::OpBitwiseOr, wide,
+            {widen(t.SrcRaw(s1, inst.literal)),
+             t.m.Emit(spv::Op::OpShiftLeftLogical, wide,
+                      {widen(t.SrcRawHi(s1, inst.literal, false)), t.U32(32)})});
+        const Id amount = t.And(t.SrcRaw(s0, inst.literal), t.U32(63));
+        const spv::Op shift = rdna_op == 0x2ff ? spv::Op::OpShiftLeftLogical
+                              : rdna_op == 0x300
+                                  ? spv::Op::OpShiftRightLogical
+                                  : spv::Op::OpShiftRightArithmetic;
+        const Id r = t.m.Emit(shift, wide, {value, amount});
+        t.SetVg(vdst, t.m.Emit(spv::Op::OpUConvert, t.t_u, {r}));
+        t.SetVg(vdst + 1,
+                t.m.Emit(spv::Op::OpUConvert, t.t_u,
+                         {t.m.Emit(spv::Op::OpShiftRightLogical, wide,
+                                   {r, t.U32(32)})}));
+        break;
+      }
+      if (rdna_op >= 0x180 && IsF16Unary(rdna_op - 0x180)) {
+        Id bits = RdnaF16Bits(t, s0, inst.literal);
+        if (op_sel & 1)
+          bits = t.Shr(t.SrcRaw(s0, inst.literal), t.U32(16));
+        Id a = UnpackLowHalf(t, bits);
+        if (abs & 1)
+          a = t.Ext1(GLSLstd450FAbs, a);
+        if (neg & 1)
+          a = t.FNeg(a);
+        Id r = F16Unary(t, rdna_op - 0x180, a);
+        if (omod)
+          r = t.FMul(r, t.F32(omod == 1 ? 2.f : omod == 2 ? 4.f : .5f));
+        if (clamp)
+          r = t.m.ExtInst(t.t_f, GLSLstd450FClamp, {r, t.F32(0.f), t.F32(1.f)});
+        const Id half = PackLowHalf(t, r);
+        t.SetVg(vdst, op_sel & 8 ? t.Or(t.And(t.Vg(vdst), t.U32(0xFFFF)),
+                                        t.Shl(half, t.U32(16)))
+                                 : half);
+        break;
+      }
       if (op == 0x102 || op == 0x10D) {
         gpu::gcn::WarnUnsupported("vop3.dot.rdna", op, w, w1);
         break;
@@ -2255,7 +2589,7 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
         t.SetVgF(vdst, r);
         break;
       }
-      if ((op >= 0x161 && op <= 0x163) || op == 0x16b) {
+      if (op >= 0x161 && op <= 0x163) {
         gpu::gcn::WarnUnsupported("vop3.opcode.rdna", op, w, w1);
         break;
       }
@@ -2274,8 +2608,9 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
                            t.SrcRawHi(s1, inst.literal, true));
         break;
       }
-      const bool supported_compare = op <= 0x1F || (op >= 0x80 && op <= 0x87) ||
-                                     (op >= 0x90 && op <= 0x97) ||
+      const bool supported_compare = op <= 0x1F ||
+                                     (op >= 0x80 && op <= 0x88) ||
+                                     (op >= 0x90 && op <= 0x98) ||
                                      (op >= 0xC0 && op <= 0xC7) ||
                                      (op >= 0xD0 && op <= 0xD7);
       if (op < 0x100 && omod) {
@@ -2366,20 +2701,36 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
           break;
         }
         const u32 dst = ((w1 >> 15) & 1) ? ((w1 >> 8) & 0x7F) : 106u;
-        const Id a = SdwaFloatMod(
-            t, SdwaSelect(t, t.SrcRaw(sd.src0, 0), sd.src0_sel, sd.src0_sext),
-            sd.src0_neg, sd.src0_abs);
-        const Id b = SdwaFloatMod(
-            t, SdwaSelect(t, t.SrcRaw(sd.src1, 0), sd.src1_sel, sd.src1_sext),
-            sd.src1_neg, sd.src1_abs);
-        gpu::gcn::EmitVopc(t, op, t.m.Bitcast(t.t_f, a), t.m.Bitcast(t.t_f, b),
-                           a, b, dst);
+        const bool half = (op >= 0xC8 && op <= 0xCF) ||
+                          (op >= 0xD8 && op <= 0xDF) || op >= 0xE8;
+        const auto source = [&](u32 reg, u32 sel, bool sext, bool neg,
+                                bool abs) {
+          Id raw = SdwaSelect(
+              t, half ? RdnaF16Bits(t, reg, 0) : t.SrcRaw(reg, 0), sel, sext);
+          if (half)
+            raw = t.m.Bitcast(
+                t.t_u, t.m.CompositeExtract(
+                           t.t_f,
+                           t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {raw}),
+                           0));
+          return SdwaFloatMod(t, raw, neg, abs);
+        };
+        const Id a = source(sd.src0, sd.src0_sel, sd.src0_sext, sd.src0_neg,
+                            sd.src0_abs);
+        const Id b = source(sd.src1, sd.src1_sel, sd.src1_sext, sd.src1_neg,
+                            sd.src1_abs);
+        const u32 gcn_op = half ? (op & 7) | ((op & 0x20) ? 8u : 0u) |
+                                      ((op & 0x10) ? 0x10u : 0u)
+                                : op;
+        gpu::gcn::EmitVopc(t, gcn_op, t.m.Bitcast(t.t_f, a),
+                           t.m.Bitcast(t.t_f, b), a, b, dst);
         break;
       }
       u32 vopc_src1 = 256 + vsrc1;
       if (raw0 == 249)
         vopc_src1 = DecodeSdwa(inst, vsrc1, false).src1;
-      if ((op >= 0xC8 && op <= 0xCF) || (op >= 0xD8 && op <= 0xDF)) {
+      if ((op >= 0xC8 && op <= 0xCF) || (op >= 0xD8 && op <= 0xDF) ||
+          (op >= 0xE8 && op <= 0xEF) || (op >= 0xF8)) {
         auto f16 = [&](u32 f) {
           return t.m.CompositeExtract(
               t.t_f,
@@ -2387,7 +2738,10 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
                           {RdnaF16Bits(t, f, lit)}),
               0);
         };
-        const u32 gcn_op = op >= 0xD8 ? op - 0xD8 + 0x10 : op - 0xC8;
+        // f16 compares: 0xc8/0xd8 hold codes 0-7, 0xe8/0xf8 codes 8-15;
+        // the 0xd8 and 0xf8 blocks are the cmpx forms.
+        const u32 gcn_op = (op & 7) | ((op & 0x20) ? 8u : 0u) |
+                           ((op & 0x10) ? 0x10u : 0u);
         gpu::gcn::EmitVopc(t, gcn_op, f16(src0), f16(vopc_src1),
                            t.SrcRaw(src0, lit), t.SrcRaw(vopc_src1, lit),
                            gcn_op & 0x10 ? 126 : 106);
@@ -2397,8 +2751,8 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
                          (op >= 0xB0 && op <= 0xB7) ||
                          (op >= 0xE0 && op <= 0xE7) ||
                          (op >= 0xF0 && op <= 0xF7);
-      const bool supported = op <= 0x1F || (op >= 0x80 && op <= 0x87) ||
-                             (op >= 0x90 && op <= 0x97) ||
+      const bool supported = op <= 0x1F || (op >= 0x80 && op <= 0x88) ||
+                             (op >= 0x90 && op <= 0x98) ||
                              (op >= 0xC0 && op <= 0xC7) ||
                              (op >= 0xD0 && op <= 0xD7) || int64;
       if (!supported) {
@@ -2477,14 +2831,18 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
       break;
     }
     case Enc::kMimg: {
-      if (inst.opcode == 0x09 || inst.opcode == 0x21 || inst.opcode == 0x25) {
+      if (inst.opcode == 0x09) {
         gpu::gcn::WarnUnsupported("mimg.rdna-modifier", inst.opcode, w, w1);
         break;
       }
       const bool a16 = (w1 >> 30) & 1, d16 = (w1 >> 31) & 1;
       const bool tfe = (w >> 16) & 1, lwe = (w >> 17) & 1;
       const bool unrm = (w >> 12) & 1;
-      if (a16 || d16 || tfe || lwe || unrm) {
+      // D16 packs results/data as f16 pairs, handled by the shared emitter.
+      const bool d16_ok =
+          !d16 || inst.opcode == 0x00 || inst.opcode == 0x08 ||
+          (inst.opcode >= 0x20 && inst.opcode <= 0x6f);
+      if (a16 || !d16_ok || tfe || lwe || unrm) {
         gpu::gcn::WarnUnsupported("mimg.control.rdna", inst.opcode, w, w1);
         break;
       }
@@ -2541,7 +2899,8 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
       }
       break;
     default:
-      gpu::gcn::WarnUnsupported("rdna", inst.opcode, w, w1);
+      gpu::gcn::WarnUnsupported(
+          "rdna", static_cast<u32>(inst.enc) << 16 | inst.opcode, w, w1);
       break;
   }
 }
@@ -2709,6 +3068,10 @@ base::Vector<FetchAttr> ParseFetch(u64 fetch_addr) {
 
 }  // namespace
 
+u64 MeshProbeShader() {
+  return kMeshProbeShader;
+}
+
 void PlanCrossLane(const Program& program,
                    Translator& t,
                    StageContext& sc,
@@ -2851,6 +3214,23 @@ bool TranslateVs(const Program& program,
           ? (static_cast<u64>(vs_user_data[1] & 0xFFFF) << 32) | vs_user_data[0]
           : 0;
   base::Vector<FetchAttr> attrs = ParseFetch(fetch);
+  // More buffers than the bound path can hold: read them all through direct
+  // guest memory instead, which has no binding limit.
+  if (r.direct && !attrs.empty()) {
+    base::HashSet<u32> lifted;
+    for (const FetchAttr& a : attrs)
+      if (a.pc != ~0u)
+        lifted.insert(a.pc);
+    base::Vector<gpu::gcn::ShaderBuffer> buffers;
+    base::HashMap<u32, u32> bindings;
+    bool overflow = false;
+    RdnaPlanGfxBuffers(program, 0, &lifted, buffers, bindings, &overflow);
+    if (overflow)
+      attrs.clear();
+  }
+  if (ShDbg() || kDrawCensus)
+    BASE_LOGI("gcnspv", "vs fetch attrs={} direct={}", attrs.size(),
+              (int)r.direct);
   r.direct_vs = r.direct && attrs.empty();
   base::HashSet<u32> direct_vertex_fetch;
   if (r.direct_vs)
@@ -2978,8 +3358,9 @@ bool TranslateVs(const Program& program,
   }
   const gpu::gcn::MimgBindingPlan vs_mimg_plan = RdnaPlanMimg(program);
   if (!vs_mimg_plan.binding_srsrc.empty()) {
-    if (vs_mimg_plan.binding_srsrc.size() + tex_binding_base >
-        StageContext::kMaxPsSamplers) {
+    if (vs_mimg_plan.binding_srsrc.size() > StageContext::kMaxPsSamplers ||
+        vs_mimg_plan.binding_srsrc.size() + tex_binding_base >
+            StageContext::kMaxDrawTextures) {
       gpu::gcn::WarnUnsupported(
           "mimg.vs-binding-count",
           static_cast<u32>(vs_mimg_plan.binding_srsrc.size()));
@@ -3130,15 +3511,19 @@ bool TranslateMesh(Program es_program,
   if (es_program.empty() || gs_program.empty() || !cfg.threads ||
       !cfg.input_primitives || !cfg.max_vertices || !cfg.max_primitives ||
       cfg.max_vertices > cfg.threads || cfg.max_primitives > cfg.threads ||
-      !cfg.lds_dwords || (cfg.threads % 64) != 0)
+      !cfg.lds_dwords || (cfg.threads % 64) != 0) {
+    gpu::gcn::WarnUnsupported("mesh.config", cfg.threads);
     return false;
+  }
   if (cfg.separate_es) {
     const auto transfer_at = base::FindIf(
         es_program.begin(), es_program.end(), [](const Inst& inst) {
           return IsReturn(inst) && (inst.raw[0] & 0xff) == 6;
         });
-    if (transfer_at == es_program.end())
+    if (transfer_at == es_program.end()) {
+      gpu::gcn::WarnUnsupported("mesh.no-transfer", 0);
       return false;
+    }
     es_program.erase(transfer_at + 1, es_program.end());
     Inst& transfer = es_program.back();
     transfer.enc = Enc::kSopp;
@@ -3192,12 +3577,9 @@ bool TranslateMesh(Program es_program,
       t.m.TypePointer(spv::StorageClass::Workgroup, t.m.TypeArray(t.t_u, 2)),
       spv::StorageClass::Workgroup);
   const Id count_ptr = t.m.TypePointer(spv::StorageClass::Workgroup, t.t_u);
-  const auto uses_pc = [](const Program& p) {
-    return base::AnyOf(p.begin(), p.end(), [](const Inst& inst) {
-      return inst.enc == Enc::kSop1 && inst.opcode == 0x1f;
-    });
-  };
-  r.direct_vs = r.direct && !uses_pc(es_program) && !uses_pc(gs_program);
+  // s_getpc reads the code address baked in below; the cache keys NGG
+  // modules by that address.
+  r.direct_vs = r.direct;
   StageContext direct_decl;
   if (r.direct_vs)
     gpu::gcn::DeclareDirectMemory(t, direct_decl);
@@ -3246,6 +3628,20 @@ bool TranslateMesh(Program es_program,
   t.m.OpenBlock(initialized);
   t.Barrier();
 
+  const bool probing =
+      gpu::gcn::g_mesh_probe && kMeshProbeShader &&
+      (kMeshProbeShader == reinterpret_cast<u64>(es_code) ||
+       kMeshProbeShader == reinterpret_cast<u64>(cfg.gs_code));
+  const u32 probe_half =
+      kMeshProbeShader == reinterpret_cast<u64>(cfg.gs_code) ? 1 : 0;
+  Id probe_var = 0, probe_root[2] = {};
+  if (probing) {
+    t.m.PhysicalStorageBuffers();
+    const Id arr = t.m.TypeArray(t.t_u, 5);
+    probe_var = t.m.Variable(t.m.TypePointer(spv::StorageClass::Private, arr),
+                             spv::StorageClass::Private, t.m.ConstNull(arr));
+  }
+
   StageContext sc;
   Id subgroup_local_id = 0;
   for (u32 half = cfg.separate_es ? 0 : 1; half < 2; ++half) {
@@ -3258,6 +3654,7 @@ bool TranslateMesh(Program es_program,
     sc.flat_attrs = &flat_attrs;
     sc.mesh_local_index = index;
     sc.mesh_counts = counts;
+    sc.mesh_probe_var = probing && half == probe_half ? probe_var : 0;
     sc.mesh_primitive =
         t.m.Variable(t.p_priv_u, spv::StorageClass::Private, t.U32(0x80000000));
     sc.pos_out =
@@ -3267,6 +3664,7 @@ bool TranslateMesh(Program es_program,
     sc.lds_var = lds;
     sc.lds_dwords = cfg.lds_dwords;
     const Program& program = half ? gs_program : es_program;
+    t.program_base = reinterpret_cast<u64>(half ? cfg.gs_code : es_code);
     if (r.direct_vs) {
       PlanDirect(program, sc);
       sc.cs_guest_translate = direct_decl.cs_guest_translate;
@@ -3290,11 +3688,19 @@ bool TranslateMesh(Program es_program,
       }
     }
     const auto image_plan = RdnaPlanMimg(program);
-    if (!half && !image_plan.binding_srsrc.empty())
+    if (!half && !image_plan.binding_srsrc.empty()) {
+      gpu::gcn::WarnUnsupported("mesh.es-images",
+                                image_plan.binding_srsrc.size());
       return false;
-    if (image_plan.binding_srsrc.size() + tex_binding_base >
-        StageContext::kMaxPsSamplers)
+    }
+    if (image_plan.binding_srsrc.size() > StageContext::kMaxPsSamplers ||
+        image_plan.binding_srsrc.size() + tex_binding_base >
+            StageContext::kMaxDrawTextures) {
+      gpu::gcn::WarnUnsupported(
+          "mesh.texture-count",
+          static_cast<u32>(image_plan.binding_srsrc.size() + tex_binding_base));
       return false;
+    }
     sc.mimg_plan = &image_plan;
     sc.tex_binding_base = tex_binding_base;
     sc.tex_3d_mask = RdnaTexDimMask(program, image_plan, 1u << 2);
@@ -3312,6 +3718,10 @@ bool TranslateMesh(Program es_program,
     const Id has_root = t.IsNonZero(t.Or(root_lo, root_hi));
     t.SetSg(0, t.SelectB(has_root, root_lo, t.Sg(0)));
     t.SetSg(1, t.SelectB(has_root, root_hi, t.Sg(1)));
+    if (probing) {
+      probe_root[0] = t.Sg(0);
+      probe_root[1] = t.Sg(1);
+    }
     t.SetSg(3, wave_info);
     t.SetVg(0, t.Mul(index, t.U32(4)));
     t.SetVg(5, t.Add(t.Add(base, index), first_vertex));
@@ -3319,8 +3729,12 @@ bool TranslateMesh(Program es_program,
     PlanCrossLane(program, t, sc, iface);
     subgroup_local_id = sc.subgroup_local_id;
     EmitBody(t, program, sc);
-    if (sc.cs_unsupported)
+    if (sc.cs_unsupported) {
+      gpu::gcn::WarnUnsupported("mesh.body", half);
       return false;
+    }
+    if (sc.mesh_probe_var && kMeshProbePc == kMeshProbeAtEnd)
+      CaptureMeshProbe(t, sc, 0);
     t.Barrier();
   }
 
@@ -3395,6 +3809,63 @@ bool TranslateMesh(Program es_program,
                         cull, {index}),
         t.IsNonZero(t.And(packed, t.U32(0x80000000))));
   });
+  if (probing) {
+    // Slot words, one invocation each: mark, WorkgroupId.x/.y,
+    // LocalInvocationIndex, SetMeshOutputsEXT vertices/primitives,
+    // GS_ALLOC_REQ vertices | primitives << 16, max vertices | max primitives
+    // << 16, packed primitive, exported position xyzw (before the clip-space
+    // fixup), input count, first vertex, first instance, v5 and s3 at entry,
+    // gs user-data root lo/hi, argument word, indirect flag, the four probe
+    // registers, probe hit flag, four zero words; the checksum follows.
+    const auto probe_word = [&](u32 i) {
+      return t.m.Load(t.t_u,
+                      t.m.AccessChain(t.p_priv_u, probe_var, {t.U32(i)}));
+    };
+    const auto raw_count = [&](u32 i) {
+      return t.m.Load(t.t_u, t.m.AccessChain(count_ptr, counts, {t.U32(i)}));
+    };
+    const Id position = t.m.Load(t.t_v4, sc.pos_out);
+    const auto position_bits = [&](u32 i) {
+      return t.m.Bitcast(t.t_u, t.m.CompositeExtract(t.t_f, position, i));
+    };
+    const Id zero = t.U32(0);
+    const Id words[gpu::gcn::kMeshProbeSlotWords - 1] = {
+        t.U32(gpu::gcn::kMeshProbeMark),
+        t.m.CompositeExtract(t.t_u, groups, 0),
+        t.m.CompositeExtract(t.t_u, groups, 1),
+        index,
+        vertices,
+        primitives,
+        t.Or(t.And(raw_count(0), t.U32(0xffff)), t.Shl(raw_count(1), t.U32(16))),
+        t.U32(cfg.max_vertices | (cfg.max_primitives << 16)),
+        t.m.Load(t.t_u, sc.mesh_primitive),
+        position_bits(0),
+        position_bits(1),
+        position_bits(2),
+        position_bits(3),
+        input_count,
+        first_vertex,
+        first_instance,
+        t.Add(t.Add(base, index), first_vertex),
+        wave_info,
+        probe_root[0],
+        probe_root[1],
+        draw_param(2),
+        draw_param(3),
+        probe_word(0),
+        probe_word(1),
+        probe_word(2),
+        probe_word(3),
+        probe_word(4),
+        zero,
+        zero,
+        zero,
+        zero};
+    WriteMeshProbe(t,
+                   t.Ult(t.m.CompositeExtract(t.t_u, groups, 0),
+                         t.U32(kMeshProbeGroups)),
+                   words);
+  }
   r.num_params = sc.max_param;
   r.mesh_input_primitives = cfg.input_primitives;
   r.mesh_threads = cfg.threads;

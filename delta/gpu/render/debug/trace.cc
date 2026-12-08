@@ -17,6 +17,7 @@
 #include "gpu/render/debug/png.h"
 #include "gpu/render/image/render_target.h"
 #include "gpu/render/renderer.h"
+#include "gpu/render/compute/compute.h"
 
 #include <sys/stat.h>
 #include <cmath>
@@ -979,6 +980,17 @@ bool DumpGuestTexture(const TexKey& t,
   return WritePngRgba8(path.c_str(), rgba.data(), t.w, t.h);
 }
 
+base::String IndirectWords(u64 args) {
+  base::String out = "[";
+  if (args && gpu::IsReadableRange(args, 20)) {
+    const auto* w = reinterpret_cast<const u32*>(args);
+    for (u32 i = 0; i < 5; i++)
+      base::FormatTo(out, "{}{}", i ? "," : "", w[i]);
+  }
+  out += "]";
+  return out;
+}
+
 base::Set<u64> g_frame_shaders;
 
 void DumpShaderListing(u64 addr, u32 dwords) {
@@ -1385,7 +1397,115 @@ void DumpVsProbe() {
   BASE_LOGI("gpucap", "vs probe: {} invocations, {} torn slots dropped -> {}",
             written, torn, path.c_str());
 }
+
+rhi::Buffer* g_mesh_probe_buffer = nullptr;
+
+void ClearMeshProbe() {
+  if (!g_mesh_probe_buffer)
+    return;
+  Device().WaitIdle();
+  *reinterpret_cast<u32*>(g_mesh_probe_buffer->mapped()) = 0;
+}
+
+// Slot layout: rdna::TranslateMesh. Sorted into draws (by root, argument and
+// draw parameters), then workgroups, then lanes.
+void DumpMeshProbe() {
+  if (!g_mesh_probe_buffer)
+    return;
+  const base::String path = g_prefix + "_meshprobe.txt";
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f)
+    return;
+  Device().WaitIdle();
+  constexpr u32 kWords = gcn::kMeshProbeSlotWords;
+  const auto* w = reinterpret_cast<const u32*>(g_mesh_probe_buffer->mapped());
+  const u32 allocated = w[0];
+  const u32 slots = base::Min(allocated, gcn::kMeshProbeSlots);
+  base::Vector<const u32*> entries;
+  u32 torn = 0;
+  for (u32 s = 0; s < slots; s++) {
+    const u32* e = w + size_t(s + 1) * kWords;
+    u32 check = s;
+    for (u32 i = 0; i < kWords - 1; i++)
+      check = check * 0x9E3779B1u + e[i];
+    if (e[0] != gcn::kMeshProbeMark || check != e[kWords - 1]) {
+      torn++;
+      continue;
+    }
+    entries.push_back(e);
+  }
+  static constexpr u32 kOrder[] = {18, 19, 20, 21, 13, 14, 15, 2, 1, 3};
+  base::Sort(entries.begin(), entries.end(), [](const u32* a, const u32* b) {
+    for (u32 i : kOrder)
+      if (a[i] != b[i])
+        return a[i] < b[i];
+    return false;
+  });
+  const auto same = [](const u32* a, const u32* b, u32 n) {
+    for (u32 i = 0; i < n; i++)
+      if (a[kOrder[i]] != b[kOrder[i]])
+        return false;
+    return true;
+  };
+  const auto as_float = [](u32 bits) {
+    float v;
+    std::memcpy(&v, &bits, 4);
+    return double(v);
+  };
+  std::fprintf(f,
+               "# %zu invocations, %u torn, %u past the %u-slot capacity\n",
+               entries.size(), torn,
+               allocated > slots ? allocated - slots : 0u,
+               gcn::kMeshProbeSlots);
+  const u32* prev = nullptr;
+  for (const u32* e : entries) {
+    if (!prev || !same(prev, e, 7))
+      std::fprintf(f,
+                   "draw root=%08x%08x arg=%u indirect=%u input_count=%u "
+                   "first_vertex=%u first_instance=%u max=%uv/%up\n",
+                   e[19], e[18], e[20], e[21], e[13], e[14], e[15],
+                   e[7] & 0xffff, e[7] >> 16);
+    if (!prev || !same(prev, e, 9))
+      std::fprintf(f, "  wg %u,%u out=%uv/%up alloc=%uv/%up\n", e[1], e[2],
+                   e[4], e[5], e[6] & 0xffff, e[6] >> 16);
+    std::fprintf(f, "    lane %u v5=%u s3=%08x prim=%08x", e[3], e[16], e[17],
+                 e[8]);
+    if (e[8] & 0x80000000u)
+      std::fprintf(f, " (null)");
+    else
+      std::fprintf(f, " (%u %u %u)", e[8] & 0x3ff, (e[8] >> 10) & 0x3ff,
+                   (e[8] >> 20) & 0x3ff);
+    std::fprintf(f, " pos=%g %g %g %g", as_float(e[9]), as_float(e[10]),
+                 as_float(e[11]), as_float(e[12]));
+    if (e[26])
+      std::fprintf(f, " probe=%08x %08x %08x %08x\n", e[22], e[23], e[24],
+                   e[25]);
+    else
+      std::fprintf(f, " probe=-\n");
+    prev = e;
+  }
+  std::fclose(f);
+  BASE_LOGI("gpucap", "mesh probe: {} invocations, {} torn slots -> {}",
+            entries.size(), torn, path.c_str());
+}
 }  // namespace
+
+void InitMeshProbe() {
+  if (gcn::g_mesh_probe || !Device().caps().buffer_address)
+    return;
+  rhi::BufferDesc desc;
+  desc.size = u64(gcn::kMeshProbeSlots + 1) * gcn::kMeshProbeSlotWords * 4;
+  desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
+  desc.memory = rhi::MemoryKind::kReadback;
+  desc.name = "mesh probe";
+  g_mesh_probe_buffer = Device().CreateBuffer(desc);
+  if (!g_mesh_probe_buffer || !g_mesh_probe_buffer->mapped() ||
+      !g_mesh_probe_buffer->address())
+    return;
+  ClearMeshProbe();
+  gcn::g_mesh_probe = g_mesh_probe_buffer->address();
+  BASE_LOGI("gpucap", "mesh probe armed");
+}
 
 void InitVsProbe() {
   if (gcn::g_vs_probe || !gcn::VsProbeShader() ||
@@ -1449,6 +1569,7 @@ void FrameBegin(int frame_num) {
     g_frames_left = 0;
     return;
   }
+  ClearMeshProbe();
   g_recording = true;
   g_frame_num = frame_num;
   g_seq = 0;
@@ -1477,6 +1598,7 @@ void FrameEnd(u64 scanout_base) {
   DrainSnapshots();
   DumpFrameResources();
   DumpVsProbe();
+  DumpMeshProbe();
   Line l("frame_end");
   l.U("seq", g_seq++)
       .Int("frame", g_frame_num)
@@ -1638,6 +1760,7 @@ void RecordDraw(const render::DrawInfo& d,
     bufs.Add(o);
   }
 
+  u64 predicate_offset = 0;
   Obj depth;
   depth.Hex("base", d.depth_base);
   depth.Hex("htile", d.depth_htile_base);
@@ -1704,6 +1827,9 @@ void RecordDraw(const render::DrawInfo& d,
       .U("index_type", d.index_type)
       .U("vertex_count", d.vertex_count)
       .U("instance_count", d.instance_count)
+      .Hex("indirect", d.indirect_args)
+      .Raw("indirect_cpu", IndirectWords(d.indirect_args))
+      .Bool("predicated", GuestPredicate(&predicate_offset) != nullptr)
       .Raw("vbufs", vbufs.Done())
       .Raw("vattrs", vattrs.Done())
       .Raw("textures", texs.Done())

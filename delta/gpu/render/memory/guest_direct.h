@@ -13,6 +13,9 @@ using gcn::kDirectSize;
 
 bool InitGuestDirect();
 void SyncGuestDirect();
+// Fills the table for every guest pointer among `words` (u32 pairs) whose
+// block was never filled, so a draw's first read of a fresh table hits.
+void PrefillGuestDirect(const u32* words, u32 count);
 void NoteGuestDirectRemap(u64 base, u64 bytes);
 bool InDirectAlias(u64 va);
 void DirectRedirect(u64 block, u64 device_address);

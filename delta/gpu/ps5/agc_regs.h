@@ -109,6 +109,7 @@ constexpr u32 mmCOMPUTE_PGM_LO = 0x2E0C;
 constexpr u32 mmCOMPUTE_PGM_HI = 0x2E0D;
 constexpr u32 mmCOMPUTE_PGM_RSRC1 = 0x2E12;
 constexpr u32 mmCOMPUTE_PGM_RSRC2 = 0x2E13;
+constexpr u32 mmCOMPUTE_TMPRING_SIZE = 0x2E18;
 constexpr u32 mmCOMPUTE_USER_DATA_0 = 0x2E40;
 
 struct Regs {

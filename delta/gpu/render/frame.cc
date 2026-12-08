@@ -100,8 +100,15 @@ DELTA_OPTION(bool, kListProf, "DELTA_GPU_LISTPROF", false);
 
 namespace {
 base::Vector<rhi::CommandList*> g_free_lists;
+base::Vector<base::Pair<rhi::CommandList*, u64>> g_retiring_lists;
 
 rhi::CommandList* AcquireList() {
+  base::EraseIf(g_retiring_lists, [](const auto& r) {
+    if (!Device().IsComplete(r.second))
+      return false;
+    g_free_lists.push_back(r.first);
+    return true;
+  });
   if (!g_free_lists.empty()) {
     rhi::CommandList* list = g_free_lists.back();
     g_free_lists.pop_back();
@@ -127,9 +134,18 @@ rhi::CommandList* BeginImmediate() {
 bool EndImmediate(rhi::CommandList* list, const char* why) {
   DELTA_ZONE_DYN(why);
   list->End();
+  const u64 t0 = NowNs();
   const bool ok = Device().Wait(Device().Submit(list));
+  NoteHostWait(why, NowNs() - t0);
   g_free_lists.push_back(list);
   return ok;
+}
+
+u64 SubmitImmediate(rhi::CommandList* list) {
+  list->End();
+  const u64 submission = Device().Submit(list);
+  g_retiring_lists.push_back({list, submission});
+  return submission;
 }
 
 namespace {
@@ -1256,6 +1272,7 @@ void EndFrame(Renderer& renderer, u64 scanout_base) {
       return;
     }
     u64 dt = NowNs() - tr0;
+    NoteHostWait("frame.fence", dt);
     g_stats.ns_readback += dt;
     g_frame_ns.wait += dt;
     if (fin.timestamps) {
@@ -1500,6 +1517,7 @@ namespace {
 const guest::SessionReset g_session_reset([] {
   g_pass_open = ~0u;
   guest::ResetResource(g_free_lists);
+  guest::ResetResource(g_retiring_lists);
   guest::ResetResource(g_pass_draws_at_open);
   guest::ResetResource(g_pass_totals);
   guest::ResetResource(g_pass_frames);

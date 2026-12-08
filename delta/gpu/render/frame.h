@@ -67,6 +67,8 @@ rhi::Device& Device();
 
 rhi::CommandList* BeginImmediate();
 bool EndImmediate(rhi::CommandList* list, const char* why = "imm.other");
+// Submits without waiting; work submitted later must order itself after it.
+u64 SubmitImmediate(rhi::CommandList* list);
 bool FramePipelined();
 void PassProfBegin(u64 target);
 void PassProfEnd();

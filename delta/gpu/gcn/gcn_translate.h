@@ -20,8 +20,8 @@ u32 VsProbeVertexBits();
 void ResetShaderWork();
 void PostShaderWork(base::Function<void()> job);
 
-inline constexpr u32 kMaxCsResources = 176;
-inline constexpr u32 kCsTexBindingBase = 192;
+inline constexpr u32 kMaxCsResources = 480;
+inline constexpr u32 kCsTexBindingBase = 512;
 
 inline constexpr u32 kLdsWaves = 1024;
 inline constexpr u32 kLdsMaxDwords = 4096;
@@ -190,6 +190,8 @@ struct CsResource {
   u32 store_extent = 0;
   bool runtime_address = false;
   bool runtime_image = false;
+  // Read through the direct guest memory table; no descriptor is resolved.
+  bool direct = false;
   u32 image_table_pc = ~0u;
   bool inline_user_data = false;
   bool base_mip_only = false;
@@ -203,6 +205,7 @@ struct RecompiledCs {
   int gds_binding = -1;
   int guest_memory_binding = -1;
   bool guest_memory_written = false;
+  bool direct_reads = false;
   u64 native_candidates = 0;
   // The candidates sampled as arrays (MIMG DA), which need an arrayed view.
   u64 native_arrayed = 0;
@@ -238,6 +241,7 @@ struct ImageTilingParams {
 base::Vector<u32> BuildImageTilingShader();
 
 base::Vector<u32> BuildMeshIndirectShader();
+base::Vector<u32> BuildDispatchArgsShader();
 
 enum class IndexConversionMode { kDirect, kIndirect, kIndirectStrided };
 constexpr u32 kIndexConversionGroups = 2048;

@@ -712,44 +712,52 @@ bool GatherDrawBuffer(u64 base,
         !PendingGuestWriteBatch(base, bytes))
       return false;
   }
+  // Every gather is a full copy of the guest range, and a scene that rewrites
+  // a buffer between draws needs one per draw. They are packed into one arena
+  // per frame slot, sized to what the slot last needed and capped, so a burst
+  // declines instead of filling VRAM.
   struct Gathered {
-    rhi::Buffer* buffer = nullptr;
+    u64 offset = 0, bytes = 0, padded_bytes = 0, revision = 0, stamp = 0;
     rhi::Buffer* source = nullptr;
-    u64 bytes = 0, padded_bytes = 0, revision = 0, stamp = 0;
-    int last_frame = 0;
   };
-  // Every gather is a full copy of the guest range, so a scene that rewrites a
-  // big buffer between draws needs one copy per draw; cap each frame's pool
-  // so it declines instead of filling VRAM.
-  constexpr u64 kPoolCap = 512ull << 20;
-  static base::Vector<Gathered> slots[2];
-  static u64 slot_bytes[2];
-  static base::HashMap<u64, size_t> latest;
+  struct Arena {
+    rhi::Buffer* buffer = nullptr;
+    u64 used = 0, wanted = 0;
+  };
+  constexpr u64 kArenaMin = 64ull << 20, kArenaCap = 512ull << 20,
+                kAlign = 256;
+  static Arena arenas[2];
+  static base::HashMap<u64, Gathered> latest;
   static int frame = -1;
-  static size_t used = 0;
   static const guest::SessionReset reset_gathered([] {
-    guest::ResetResource(slots);
+    for (Arena& a : arenas) {
+      if (a.buffer)
+        Device().Destroy(a.buffer);
+      a = {};
+    }
     guest::ResetResource(latest);
-    slot_bytes[0] = slot_bytes[1] = 0;
     frame = -1;
-    used = 0;
   });
-  auto& pool = slots[g_frame.slot_idx];
-  u64& pool_bytes = slot_bytes[g_frame.slot_idx];
+  Arena& arena = arenas[g_frame.slot_idx];
   if (frame != g_frame.num) {
     frame = g_frame.num;
     latest.clear();
-    used = 0;
-    for (size_t i = 0; i < pool.size();) {
-      if (g_frame.num - pool[i].last_frame < 600) {
-        ++i;
-        continue;
-      }
-      if (pool[i].buffer)
-        pool_bytes -= pool[i].buffer->desc().size;
-      Device().Destroy(pool[i].buffer);
-      pool.erase(pool.begin() + i);
+    const u64 have = arena.buffer ? arena.buffer->desc().size : 0;
+    if (arena.wanted > have && have < kArenaCap) {
+      u64 size = kArenaMin;
+      while (size < arena.wanted && size < kArenaCap)
+        size *= 2;
+      if (arena.buffer)
+        Device().Destroy(arena.buffer);
+      rhi::BufferDesc desc;
+      desc.size = size;
+      desc.usage = rhi::kBufferVertex | rhi::kBufferIndex |
+                   rhi::kBufferUniform | rhi::kBufferStorage |
+                   rhi::kBufferCopyDst | rhi::kBufferCopySrc;
+      desc.name = "gathered draw buffers";
+      arena.buffer = Device().CreateBuffer(desc);
     }
+    arena.used = arena.wanted = 0;
   }
   const u64 revision = source ? source->write_seq : MirrorRevision(base, bytes);
   const u64 stamp = source ? source->staged_stamp : 0;
@@ -757,60 +765,34 @@ bool GatherDrawBuffer(u64 base,
   if (revision) {
     const auto found = latest.find(base);
     if (found != latest.end()) {
-      const auto& cached = pool[found->second];
+      const Gathered& cached = found->second;
       if (cached.bytes == bytes && cached.padded_bytes == padded_bytes &&
           cached.revision == revision && cached.source == source_buffer &&
           cached.stamp == stamp) {
-        *buffer = cached.buffer;
-        *offset = 0;
+        *buffer = arena.buffer;
+        *offset = cached.offset;
         return true;
       }
     }
   }
-  const u64 size = (padded_bytes + 65535) & ~u64(65535);
-  const rhi::Buffer* reused = used < pool.size() ? pool[used].buffer : nullptr;
-  const bool grow = !reused || reused->desc().size < padded_bytes;
-  const u64 freed = grow && reused ? reused->desc().size : 0;
-  if (grow && pool_bytes - freed + size > kPoolCap) {
+  const u64 at = (arena.used + kAlign - 1) & ~(kAlign - 1);
+  arena.wanted = ((arena.wanted + kAlign - 1) & ~(kAlign - 1)) + padded_bytes;
+  if (!arena.buffer || at + padded_bytes > arena.buffer->desc().size) {
     g_cs_stats.buf_bridge_declined++;
     return false;
   }
-  if (used == pool.size())
-    pool.emplace_back();
-  auto& gathered = pool[used++];
-  gathered.last_frame = g_frame.num;
-  if (!gathered.buffer || gathered.buffer->desc().size < padded_bytes) {
-    rhi::BufferDesc desc;
-    desc.size = size;
-    desc.usage = rhi::kBufferVertex | rhi::kBufferIndex | rhi::kBufferUniform |
-                 rhi::kBufferStorage | rhi::kBufferCopyDst |
-                 rhi::kBufferCopySrc;
-    desc.name = "gathered draw buffer";
-    auto* replacement = Device().CreateBuffer(desc);
-    if (!replacement)
-      return false;
-    if (gathered.buffer) {
-      pool_bytes -= gathered.buffer->desc().size;
-      Device().Destroy(gathered.buffer);
-    }
-    gathered.buffer = replacement;
-    pool_bytes += size;
-  }
   if (padded_bytes > bytes) {
     EndRegion();
-    g_frame.list->FillBuffer(gathered.buffer, bytes, padded_bytes - bytes, 0);
+    g_frame.list->FillBuffer(arena.buffer, at + bytes, padded_bytes - bytes,
+                             0);
   }
-  if (!(source ? CsSupplyBuffer(base, bytes, gathered.buffer, 0)
-               : MirrorSupplyBuffer(base, bytes, gathered.buffer, 0)))
+  if (!(source ? CsSupplyBuffer(base, bytes, arena.buffer, at)
+               : MirrorSupplyBuffer(base, bytes, arena.buffer, at)))
     return false;
-  gathered.bytes = bytes;
-  gathered.padded_bytes = padded_bytes;
-  gathered.revision = revision;
-  gathered.source = source_buffer;
-  gathered.stamp = stamp;
-  latest[base] = used - 1;
-  *buffer = gathered.buffer;
-  *offset = 0;
+  arena.used = at + padded_bytes;
+  latest[base] = {at, bytes, padded_bytes, revision, stamp, source_buffer};
+  *buffer = arena.buffer;
+  *offset = at;
   return true;
 }
 }  // namespace

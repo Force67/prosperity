@@ -1500,6 +1500,9 @@ base::Vector<u8> ProvenUniformReadFirstLane(const Program& program,
           const bool src_u = SourceUniform(s0, uni) && SourceUniform(s1, uni) &&
                              SourceUniform(s2, uni);
           set_from(vdst, src_u);
+          // 64-bit results also write vdst + 1.
+          if (!src_u && vdst < 255)
+            clear(vdst + 1);
           break;
         }
         case Enc::kVintrp:

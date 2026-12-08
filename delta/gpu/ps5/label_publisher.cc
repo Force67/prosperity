@@ -87,7 +87,7 @@ void PublishLabel(base::Function<void()> write,
                   u64 bytes,
                   const void* data,
                   bool graphics_only) {
-  render::FlushCsWrites(render::DefaultRenderer(), "label");
+  render::FlushCsWritesForReaders(render::DefaultRenderer(), "label");
   const u64 point = render::GuestWritePublishBatch();
   {
     base::LockGuard<base::Mutex> lock(g_lock);

@@ -195,6 +195,10 @@ void CsSyncReport(double frames) {
   for (const auto& [reader, w] : g_cs_stats.reader_waits)
     base::FormatTo(syncs, " {}={:.1f}({:.1f}ms)", reader.c_str(),
                    w.first / frames, w.second / frames / 1e6);
+  base::FormatTo(syncs, " | host waits:");
+  for (const auto& [why, w] : g_cs_stats.host_waits)
+    base::FormatTo(syncs, " {}={:.1f}({:.1f}ms)", why.c_str(),
+                   w.first / frames, w.second / frames / 1e6);
   base::FormatTo(syncs, " | writebacks:");
   for (const auto& [reader, w] : g_cs_stats.reader_wbs)
     base::FormatTo(syncs, " {}={:.1f}({:.1f}ms)", reader.c_str(),
@@ -208,6 +212,14 @@ void CsSyncReport(double frames) {
       g_cs_stats.submit_why[4] / frames, g_cs_stats.submit_why[5] / frames);
   BASE_LOGI("cssync", "{}", syncs.c_str());
   g_cs_stats = {};
+}
+
+void NoteHostWait(const char* why, u64 ns) {
+  if (!CsSyncReporting())
+    return;
+  auto& w = g_cs_stats.host_waits[why];
+  w.first++;
+  w.second += ns;
 }
 
 DELTA_OPTION(bool, kQueueCheck, "DELTA_GPU_QCHECK", false);

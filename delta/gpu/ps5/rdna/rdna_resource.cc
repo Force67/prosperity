@@ -8,6 +8,7 @@
 
 #include "gpu/gcn/gcn_detile.h"
 #include "gpu/guest_memory.h"
+#include "gpu/ps5/rdna/rdna_inline.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -262,6 +263,7 @@ void Gfx10ImgFormat(u32 gfmt, u32& dfmt, u32& nfmt) {
 }
 
 DELTA_OPTION(bool, kResolveMemo, "DELTA_GPU_RESOLVE_MEMO", true);
+DELTA_OPTION(bool, kResolveMemoStats, "DELTA_GPU_RESOLVE_MEMO_STATS", false);
 
 struct ReplayLoad {
   u64 address = 0;
@@ -595,11 +597,20 @@ struct ScalarEval {
                       : (a >> offset) & ((u32{1} << width) - 1);
           break;
         }
+        case 0x2e:
         case 0x2f:
         case 0x30:
         case 0x31:
+          value = (a << (inst.opcode - 0x2d)) + b;
+          break;
         case 0x32:
-          value = (a << (inst.opcode - 0x2e)) + b;
+          value = (a & 0xffff) | (b << 16);
+          break;
+        case 0x33:
+          value = (a & 0xffff) | (b & 0xffff0000u);
+          break;
+        case 0x34:
+          value = (a >> 16) | (b & 0xffff0000u);
           break;
         default:
           ClearDest(sdst, 0);
@@ -864,19 +875,42 @@ int BranchKind(const Inst& inst) {
   }
 }
 
-u32 BranchTargetIndex(const Program& program, u32 i) {
-  const i32 simm = static_cast<i16>(program[i].raw[0] & 0xFFFF);
-  const i64 target = static_cast<i64>(program[i].pc) +
-                     static_cast<i64>(program[i].size) + simm;
-  for (u32 j = 0; j < program.size(); j++)
-    if (static_cast<i64>(program[j].pc) >= target)
-      return j;
-  return static_cast<u32>(program.size());
-}
+// Index of the first instruction at or past branch `i`'s target; a binary
+// search when the program is in pc order, as decoded programs are.
+class BranchTargets {
+ public:
+  explicit BranchTargets(const Program& program) : program_(program) {
+    for (u32 i = 1; i < program.size() && sorted_; i++)
+      sorted_ = program[i - 1].pc <= program[i].pc;
+  }
+
+  u32 operator()(u32 i) const {
+    const i32 simm = static_cast<i16>(program_[i].raw[0] & 0xFFFF);
+    const i64 target = static_cast<i64>(program_[i].pc) +
+                       static_cast<i64>(program_[i].size) + simm;
+    const u32 n = static_cast<u32>(program_.size());
+    if (sorted_) {
+      const Inst* at = base::LowerBound(
+          program_.data(), program_.data() + n, target,
+          [](const Inst& inst, i64 v) {
+            return static_cast<i64>(inst.pc) < v;
+          });
+      return static_cast<u32>(at - program_.data());
+    }
+    for (u32 j = 0; j < n; j++)
+      if (static_cast<i64>(program_[j].pc) >= target)
+        return j;
+    return n;
+  }
+
+ private:
+  const Program& program_;
+  bool sorted_ = true;
+};
 
 u32 Sop2WriteDwords(u32 op) {
   if (op <= 0x0A || op == 0x26 || op == 0x27 || op == 0x28 || op == 0x2c ||
-      (op >= 0x2f && op <= 0x37))
+      (op >= 0x2e && op <= 0x37))
     return 1;
   if (op >= 0x0e && op <= 0x28)
     return (op & 1) ? 2u : 1u;
@@ -909,10 +943,13 @@ bool Sop2Exact(u32 op, bool scc_trusted) {
     case 0x27:
     case 0x29:
     case 0x2A:
+    case 0x2E:
     case 0x2F:
     case 0x30:
     case 0x31:
     case 0x32:
+    case 0x33:
+    case 0x34:
       return true;
     default:
       return false;
@@ -1007,8 +1044,9 @@ ScalarReplayPlan::Loss ScalarReplayPlan::LossAt(u32 sgpr,
       return kConditional;
     for (const BackEdge& edge : back_edges)
       if (edge.target <= write && write <= edge.source) {
-        for (const Write& w : writes)
-          if (w.index == write && w.loop_invariant)
+        for (const Write* w = FirstWriteAt(write);
+             w != writes.data() + writes.size() && w->index == write; ++w)
+          if (w->loop_invariant)
             return kCovered;
         return kLoopBody;
       }
@@ -1030,15 +1068,11 @@ ScalarReplayPlan::Loss ScalarReplayPlan::LossAt(u32 sgpr,
   const auto note = [&](Loss loss) { worst = base::Max(worst, loss); };
   for (u32 reg = sgpr; reg < sgpr + dwords; reg++) {
     const Write* last = nullptr;
-    for (const Write& write : writes) {
-      if (reg < write.first || reg >= write.first + write.count)
-        continue;
-      if (write.index < use_index)
-        last = &write;
-    }
-    for (const Write& write : writes) {
-      if (reg < write.first || reg >= write.first + write.count)
-        continue;
+    for (u32 w : reg_writes[reg])
+      if (writes[w].index < use_index)
+        last = &writes[w];
+    for (u32 w : reg_writes[reg]) {
+      const Write& write = writes[w];
       if (write.index >= use_index && (indirect || carried(write.index, last)))
         note(kLoopCarried);
     }
@@ -1112,6 +1146,13 @@ bool ScalarReplayPlan::Dominates(u32 write_index, u32 use_index) const {
   }
 }
 
+const ScalarReplayPlan::Write* ScalarReplayPlan::FirstWriteAt(
+    u32 index) const {
+  return base::LowerBound(
+      writes.data(), writes.data() + writes.size(), index,
+      [](const Write& write, u32 v) { return write.index < v; });
+}
+
 void BuildBlockDominators(const Program& program, ScalarReplayPlan& plan) {
   const u32 n = static_cast<u32>(program.size());
   if (!n)
@@ -1125,6 +1166,7 @@ void BuildBlockDominators(const Program& program, ScalarReplayPlan& plan) {
     if (BranchKind(program[i]) != 0)
       leader[i + 1] = 1;
 
+  const BranchTargets branch_target(program);
   plan.block_of.assign(n, 0);
   base::Vector<u32> start;
   for (u32 i = 0; i < n; i++) {
@@ -1138,7 +1180,7 @@ void BuildBlockDominators(const Program& program, ScalarReplayPlan& plan) {
     const u32 last = (b + 1 < blocks ? start[b + 1] : n) - 1;
     const int kind = BranchKind(program[last]);
     if (kind == 1 || kind == 2) {
-      const u32 target = BranchTargetIndex(program, last);
+      const u32 target = branch_target(last);
       if (target < n)
         preds[plan.block_of[target]].push_back(b);
     }
@@ -1201,11 +1243,12 @@ void MarkLoopInvariantWrites(const Program& program, ScalarReplayPlan& plan) {
     if (!ScalarSourceRegs(program[write.index], reads, n))
       continue;
     bool invariant = true;
-    for (const ScalarReplayPlan::Write& other : plan.writes) {
-      if (other.index < begin || other.index > end)
-        continue;
+    for (const ScalarReplayPlan::Write* other = plan.FirstWriteAt(begin);
+         other != plan.writes.data() + plan.writes.size() &&
+         other->index <= end;
+         ++other) {
       for (u32 i = 0; i < n && invariant; i++)
-        if (reads[i] >= other.first && reads[i] < other.first + other.count)
+        if (reads[i] >= other->first && reads[i] < other->first + other->count)
           invariant = false;
       if (!invariant)
         break;
@@ -1216,6 +1259,7 @@ void MarkLoopInvariantWrites(const Program& program, ScalarReplayPlan& plan) {
 
 ScalarReplayPlan PlanScalarReplay(const Program& program) {
   ScalarReplayPlan plan;
+  const BranchTargets branch_target(program);
   bool scc_trusted = true;
   u32 index = 0;
   for (const Inst& inst : program) {
@@ -1223,7 +1267,7 @@ ScalarReplayPlan PlanScalarReplay(const Program& program) {
     if (kind == 4)
       plan.indirect = true;
     if (kind == 1 || kind == 2) {
-      const u32 target = BranchTargetIndex(program, index);
+      const u32 target = branch_target(index);
       plan.targets.push_back(target);
       if (target <= index)
         plan.back_edges.push_back({target, index});
@@ -1238,6 +1282,13 @@ ScalarReplayPlan PlanScalarReplay(const Program& program) {
     else if (RestoresScc(inst))
       scc_trusted = true;
     index++;
+  }
+  plan.reg_writes.resize(ScalarReplayPlan::kRegs);
+  for (u32 w = 0; w < plan.writes.size(); w++) {
+    const ScalarReplayPlan::Write& write = plan.writes[w];
+    for (u32 reg = write.first;
+         reg < write.first + write.count && reg < ScalarReplayPlan::kRegs; reg++)
+      plan.reg_writes[reg].push_back(w);
   }
   BuildBlockDominators(program, plan);
   MarkLoopInvariantWrites(program, plan);
@@ -1708,11 +1759,12 @@ struct ReplayInputs {
   const u32* user_data;
   u32 user_sgprs, user_sgpr_base, max_dwords;
   u64 system_user_data_addr;
+  u64 roots = 0;
   u32 UserCount() const { return base::Min(user_sgprs, 32u); }
   u64 Key() const {
     u64 key = reinterpret_cast<u64>(code) * 0x9E3779B97F4A7C15ull ^
               (u64{user_sgprs} << 40 | u64{user_sgpr_base} << 32 | max_dwords) ^
-              system_user_data_addr;
+              system_user_data_addr ^ roots;
     for (u32 i = 0; i < UserCount(); i++)
       key = (key ^ user_data[i]) * 0x100000001B3ull;
     return key;
@@ -1722,26 +1774,20 @@ struct ReplayInputs {
 template <typename Out>
 class ReplayMemo {
  public:
+  explicit ReplayMemo(const char* name) : name_(name) {}
   const Out* Find(const ReplayInputs& in) {
     if (!kResolveMemo)
       return nullptr;
-    auto it = entries_.find(in.Key());
-    if (it == entries_.end())
-      return nullptr;
-    const Entry& m = it->second;
-    if (m.program != in.program || m.user_sgprs != in.user_sgprs ||
-        m.user_sgpr_base != in.user_sgpr_base ||
-        m.system_user_data_addr != in.system_user_data_addr ||
-        std::memcmp(m.user, in.user_data, in.UserCount() * 4))
-      return nullptr;
-    for (const ReplayLoad& load : m.loads) {
-      if (gpu::gcn::g_flush_guest_range)
-        gpu::gcn::g_flush_guest_range(load.address, load.dwords * 4ull);
-      if (std::memcmp(reinterpret_cast<const void*>(load.address), load.values,
-                      load.dwords * 4))
-        return nullptr;
+    const Out* out = Lookup(in);
+    if (kResolveMemoStats) {
+      stats_[0] += out != nullptr;
+      if (++stats_[4] >= 20000) {
+        BASE_LOGI("memo", "{}: hit={} absent={} inputs={} loads={}", name_,
+                  stats_[0], stats_[1], stats_[2], stats_[3]);
+        base::Fill(stats_, stats_ + 5, 0u);
+      }
     }
-    return &m.out;
+    return out;
   }
   void Store(const ReplayInputs& in,
              base::Vector<ReplayLoad> loads,
@@ -1754,6 +1800,7 @@ class ReplayMemo {
     m.user_sgprs = in.user_sgprs;
     m.user_sgpr_base = in.user_sgpr_base;
     m.system_user_data_addr = in.system_user_data_addr;
+    m.roots = in.roots;
     m.loads = base::move(loads);
     m.out = out;
   }
@@ -1764,9 +1811,38 @@ class ReplayMemo {
     u32 user[32] = {};
     u32 user_sgprs = 0, user_sgpr_base = 0;
     u64 system_user_data_addr = 0;
+    u64 roots = 0;
     base::Vector<ReplayLoad> loads;
     Out out;
   };
+  const Out* Lookup(const ReplayInputs& in) {
+    auto it = entries_.find(in.Key());
+    if (it == entries_.end()) {
+      stats_[1]++;
+      return nullptr;
+    }
+    const Entry& m = it->second;
+    if (m.program != in.program || m.user_sgprs != in.user_sgprs ||
+        m.user_sgpr_base != in.user_sgpr_base ||
+        m.system_user_data_addr != in.system_user_data_addr ||
+        m.roots != in.roots || std::memcmp(m.user, in.user_data, in.UserCount() * 4)) {
+      stats_[2]++;
+      return nullptr;
+    }
+    for (const ReplayLoad& load : m.loads) {
+      if (gpu::gcn::g_flush_guest_range)
+        gpu::gcn::g_flush_guest_range(load.address, load.dwords * 4ull);
+      if (std::memcmp(reinterpret_cast<const void*>(load.address), load.values,
+                      load.dwords * 4)) {
+        stats_[3]++;
+        return nullptr;
+      }
+    }
+    return &m.out;
+  }
+
+  const char* name_;
+  u32 stats_[5] = {};
   base::HashMap<u64, Entry> entries_;
 };
 
@@ -1776,29 +1852,50 @@ struct SliceInst {
   u32 index = 0;
 };
 
+u64 RootsHash(const base::Vector<u32>* roots) {
+  if (!roots)
+    return 0;
+  u64 h = 0x84222325cbf29ce4ull;
+  for (u32 pc : *roots)
+    h = (h ^ pc) * 0x100000001B3ull;
+  return h | 1;
+}
+
+// With `roots`, only the resource uses at those PCs and the scalar code they
+// depend on are kept.
 const base::Vector<SliceInst>& ScalarSlice(
     const base::SharedPointer<const Program>& program,
-    bool full = false) {
-  using Slice =
-      base::Pair<base::SharedPointer<const Program>, base::Vector<SliceInst>>;
-  static base::HashMap<const Program*, Slice> slice_cache[2];
+    bool full = false,
+    const base::Vector<u32>* roots = nullptr) {
+  struct Slice {
+    base::SharedPointer<const Program> program;
+    u64 roots = 0;
+    base::Vector<SliceInst> insts;
+  };
+  static base::HashMap<const Program*, Slice> slice_cache[3];
   static const guest::SessionReset reset_slice_cache(
       [] { guest::ResetResource(slice_cache); });
-  auto& slices = slice_cache[full];
+  const u64 roots_hash = RootsHash(roots);
+  auto& slices = slice_cache[full ? 1 : roots ? 2 : 0];
   if (full) {
     auto it = slices.find(program.get());
-    if (it != slices.end() && it->second.first == program)
-      return it->second.second;
+    if (it != slices.end() && it->second.program == program)
+      return it->second.insts;
     base::Vector<SliceInst> all;
     for (u32 i = 0; i < program->size(); i++)
       all.push_back({(*program)[i], true, i});
     return slices
-        .insert_or_assign(program.get(), Slice(program, base::move(all)))
-        .first->second.second;
+        .insert_or_assign(program.get(), Slice{program, 0, base::move(all)})
+        .first->second.insts;
   }
   auto slice = slices.find(program.get());
-  if (slice != slices.end() && slice->second.first == program)
-    return slice->second.second;
+  if (slice != slices.end() && slice->second.program == program &&
+      slice->second.roots == roots_hash)
+    return slice->second.insts;
+  const auto root = [&](u32 pc) {
+    return !roots || base::Find(roots->begin(), roots->end(), pc) !=
+                         roots->end();
+  };
   if (slices.size() > 4096)
     slices.clear();
   constexpr u32 kScc = ScalarEval::kRegs;
@@ -1821,6 +1918,10 @@ const base::Vector<SliceInst>& ScalarSlice(
   for (u32 i = program->size(); i-- > 0;) {
     const Inst& inst = (*program)[i];
     const u32 w0 = inst.raw[0], w1 = inst.raw[1];
+    if ((inst.enc == Enc::kMimg || inst.enc == Enc::kMubuf ||
+         inst.enc == Enc::kMtbuf || inst.enc == Enc::kFlat) &&
+        !root(inst.pc))
+      continue;
     switch (inst.enc) {
       case Enc::kMimg:
         use(((w1 >> 16) & 0x1F) * 4, ((w0 >> 15) & 1) ? 4 : 8);
@@ -1841,6 +1942,8 @@ const base::Vector<SliceInst>& ScalarSlice(
         const Smem smem = DecodeSmem(inst);
         const u32 n = SmemLoadCount(smem.op);
         const bool step = n && smem.sdst != 125 && any(smem.sdst, n);
+        if (!step && !root(inst.pc))
+          continue;
         if (step)
           for (u32 k = 0; k < n && smem.sdst + k < kScc; k++)
             live[smem.sdst + k] = false;
@@ -1892,8 +1995,9 @@ const base::Vector<SliceInst>& ScalarSlice(
   for (u32 i = kept.size(); i-- > 0;)
     ordered.push_back(kept[i]);
   return slices
-      .insert_or_assign(program.get(), Slice(program, base::move(ordered)))
-      .first->second.second;
+      .insert_or_assign(program.get(),
+                        Slice{program, roots_hash, base::move(ordered)})
+      .first->second.insts;
 }
 
 struct TexturePlan {
@@ -1911,21 +2015,36 @@ TexturePlan PlanTextures(const Program& program,
                          const base::Vector<SliceInst>& slice) {
   TexturePlan plan{RdnaPlanMimg(program), {}};
   const u32 n = static_cast<u32>(program.size());
-  base::Vector<base::Vector<u32>> preds(n);
+  const BranchTargets target_index(program);
+  // Predecessor lists in CSR form: pred_first[i]..pred_first[i + 1].
+  base::Vector<u32> pred_first(n + 1, 0);
+  base::Vector<base::Pair<u32, u32>> edges;
   bool all = false;
   for (u32 i = 0; i < n && !all; i++) {
     const int kind = BranchKind(program[i]);
     all = kind == 4;
     if (kind == 1 || kind == 2) {
-      const u32 target = BranchTargetIndex(program, i);
+      const u32 target = target_index(i);
       if (target < n)
-        preds[target].push_back(i);
+        edges.push_back({target, i});
     }
     if ((kind == 0 || kind == 2) && i + 1 < n)
-      preds[i + 1].push_back(i);
+      edges.push_back({i + 1, i});
+  }
+  base::Vector<u32> preds(edges.size());
+  if (!all) {
+    for (const auto& edge : edges)
+      pred_first[edge.first + 1]++;
+    for (u32 i = 0; i < n; i++)
+      pred_first[i + 1] += pred_first[i];
+    base::Vector<u32> fill(pred_first.begin(), pred_first.end() - 1);
+    for (const auto& edge : edges)
+      preds[fill[edge.first]++] = edge.second;
   }
   base::Vector<bool> seen(plan.mimg.binding_srsrc.size(), false);
   base::Vector<u32> work;
+  base::Vector<u32> reach(all ? 0 : n, 0);
+  u32 stamp = 0;
   for (u32 s = 0; s < slice.size(); s++) {
     if (slice[s].inst.enc != Enc::kMimg)
       continue;
@@ -1933,20 +2052,26 @@ TexturePlan PlanTextures(const Program& program,
     if (it == plan.mimg.binding_by_pc.end() || seen[it->second])
       continue;
     seen[it->second] = true;
-    base::Vector<u8> reach(n, all ? 1 : 0);
+    base::Vector<u32>& steps = plan.steps[s];
+    if (all) {
+      for (u32 k = 0; k < s; k++)
+        if (slice[k].step)
+          steps.push_back(k);
+      continue;
+    }
+    stamp++;
     work.push_back(slice[s].index);
     while (!work.empty()) {
       const u32 i = work.back();
       work.pop_back();
-      for (u32 pred : preds[i])
-        if (!reach[pred]) {
-          reach[pred] = 1;
-          work.push_back(pred);
+      for (u32 p = pred_first[i]; p < pred_first[i + 1]; p++)
+        if (reach[preds[p]] != stamp) {
+          reach[preds[p]] = stamp;
+          work.push_back(preds[p]);
         }
     }
-    base::Vector<u32>& steps = plan.steps[s];
     for (u32 k = 0; k < s; k++)
-      if (slice[k].step && reach[slice[k].index])
+      if (slice[k].step && reach[slice[k].index] == stamp)
         steps.push_back(k);
   }
   return plan;
@@ -1961,25 +2086,11 @@ base::Vector<TImage> TrackTextures(const u32* ps_code,
   base::Vector<TImage> out;
   if (!ps_code || !pud || !InGuest(reinterpret_cast<u64>(ps_code)))
     return out;
-  const auto prog_ref = CachedReachableProgram(ps_code, max_dwords);
+  const auto prog_ref =
+      CachedInlinedProgram(ps_code, max_dwords, pud, user_sgprs, ud_base);
   const Program& prog = *prog_ref;
-  static base::HashMap<
-      u64, base::Pair<base::SharedPointer<const Program>, TexturePlan>>
-      plan_cache;
   const u64 code_addr = reinterpret_cast<u64>(ps_code);
-  auto plan_it = plan_cache.find(code_addr);
-  if (plan_it == plan_cache.end() || plan_it->second.first != prog_ref) {
-    if (plan_cache.size() > 512)
-      plan_cache.clear();
-    plan_it =
-        plan_cache
-            .insert_or_assign(
-                code_addr,
-                base::Pair<base::SharedPointer<const Program>, TexturePlan>{
-                    prog_ref, PlanTextures(prog, ScalarSlice(prog_ref))})
-            .first;
-  }
-  static ReplayMemo<base::Vector<TImage>> memo;
+  static ReplayMemo<base::Vector<TImage>> memo("textures");
   const ReplayInputs inputs{ps_code,
                             prog_ref,
                             pud,
@@ -1989,6 +2100,24 @@ base::Vector<TImage> TrackTextures(const u32* ps_code,
                             system_user_data_addr};
   if (const auto* hit = kGpuTexresolve ? nullptr : memo.Find(inputs))
     return *hit;
+  static base::HashMap<
+      const Program*,
+      base::Pair<base::SharedPointer<const Program>, TexturePlan>>
+      plan_cache;
+  static const guest::SessionReset reset_plan_cache(
+      [] { guest::ResetResource(plan_cache); });
+  auto plan_it = plan_cache.find(prog_ref.get());
+  if (plan_it == plan_cache.end() || plan_it->second.first != prog_ref) {
+    if (plan_cache.size() > 1024)
+      plan_cache.clear();
+    plan_it =
+        plan_cache
+            .insert_or_assign(
+                prog_ref.get(),
+                base::Pair<base::SharedPointer<const Program>, TexturePlan>{
+                    prog_ref, PlanTextures(prog, ScalarSlice(prog_ref))})
+            .first;
+  }
   const TexturePlan& textures = plan_it->second.second;
   const MimgBindingPlan& plan = textures.mimg;
   out.resize(plan.binding_srsrc.size());
@@ -1996,6 +2125,12 @@ base::Vector<TImage> TrackTextures(const u32* ps_code,
   base::Vector<ReplayLoad> loads;
 
   const base::Vector<SliceInst>& slice = ScalarSlice(prog_ref);
+  // Bindings usually replay a growing prefix of the same steps; carry the
+  // state over instead of replaying from the start.
+  ScalarEval eval(pud, user_sgprs, ud_base, system_user_data_addr);
+  eval.code_addr = code_addr;
+  eval.loads = &loads;
+  const base::Vector<u32>* replayed = nullptr;
   for (u32 s = 0; s < slice.size(); s++) {
     const Inst& in = slice[s].inst;
     if (in.enc != Enc::kMimg)
@@ -2004,11 +2139,20 @@ base::Vector<TImage> TrackTextures(const u32* ps_code,
     if (it == plan.binding_by_pc.end() || filled[it->second])
       continue;
     const u32 b = it->second;
-    ScalarEval eval(pud, user_sgprs, ud_base, system_user_data_addr);
-    eval.code_addr = code_addr;
-    eval.loads = &loads;
-    for (u32 k : textures.steps.find(s)->second)
-      eval.Step(slice[k].inst);
+    const base::Vector<u32>& steps = textures.steps.find(s)->second;
+    u32 first = 0;
+    if (replayed && replayed->size() <= steps.size() &&
+        !std::memcmp(replayed->data(), steps.data(),
+                     replayed->size() * sizeof(u32))) {
+      first = static_cast<u32>(replayed->size());
+    } else if (replayed) {
+      eval = ScalarEval(pud, user_sgprs, ud_base, system_user_data_addr);
+      eval.code_addr = code_addr;
+      eval.loads = &loads;
+    }
+    for (u32 i = first; i < steps.size(); i++)
+      eval.Step(slice[steps[i]].inst);
+    replayed = &steps;
     const u32 w0 = in.raw[0], w1 = in.raw[1], op = in.opcode;
     const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
     const bool r128 = (w0 >> 15) & 1;
@@ -2092,26 +2236,29 @@ base::HashMap<u32, BufferResource> ResolveBuffersImpl(const u32* code,
                                                       u32 user_sgpr_base,
                                                       u32 max_dwords,
                                                       u64 system_user_data_addr,
-                                                      bool full) {
+                                                      bool full,
+                                                      const base::Vector<u32>* roots) {
   base::HashMap<u32, BufferResource> out;
   if (!code || !user_data || !InGuest(reinterpret_cast<u64>(code)))
     return out;
-  static ReplayMemo<base::HashMap<u32, BufferResource>> memo;
-  const auto program = CachedReachableProgram(code, max_dwords);
+  static ReplayMemo<base::HashMap<u32, BufferResource>> memo("buffers");
+  const auto program = CachedInlinedProgram(code, max_dwords, user_data,
+                                            user_sgprs, user_sgpr_base);
   const ReplayInputs in{code,
                         program,
                         user_data,
                         user_sgprs,
                         user_sgpr_base,
                         max_dwords,
-                        system_user_data_addr};
+                        system_user_data_addr,
+                        RootsHash(roots)};
   if (const auto* hit = full ? nullptr : memo.Find(in))
     return *hit;
   base::Vector<ReplayLoad> loads;
   ScalarEval eval(user_data, user_sgprs, user_sgpr_base, system_user_data_addr);
   eval.code_addr = reinterpret_cast<u64>(code);
   eval.loads = &loads;
-  for (const SliceInst& si : ScalarSlice(program, full)) {
+  for (const SliceInst& si : ScalarSlice(program, full, roots)) {
     const Inst& inst = si.inst;
     if (inst.enc == Enc::kSmrd && SmemLoadCount(inst.opcode)) {
       const Smem smem = DecodeSmem(inst);
@@ -2196,14 +2343,15 @@ base::HashMap<u32, BufferResource> ResolveBuffers(const u32* code,
                                                   u32 user_sgprs,
                                                   u32 user_sgpr_base,
                                                   u32 max_dwords,
-                                                  u64 system_user_data_addr) {
+                                                  u64 system_user_data_addr,
+                                                  const base::Vector<u32>* roots) {
   auto out = ResolveBuffersImpl(code, user_data, user_sgprs, user_sgpr_base,
-                                max_dwords, system_user_data_addr, false);
-  if (kSliceCheck) {
+                                max_dwords, system_user_data_addr, false, roots);
+  if (kSliceCheck && !roots) {
     static u64 checked, bad;
     const auto ref =
         ResolveBuffersImpl(code, user_data, user_sgprs, user_sgpr_base,
-                           max_dwords, system_user_data_addr, true);
+                           max_dwords, system_user_data_addr, true, nullptr);
     bool same = ref.size() == out.size();
     for (const auto& [pc, r] : ref) {
       auto it = out.find(pc);

@@ -34,4 +34,8 @@ gpu::gcn::Recompiled Recompile(const u32* vs_code,
 
 u64 FetchPlanHash(u64 fetch_addr);
 
+// Guest address of the NGG ES or GS that DELTA_GPU_RDNA_MESHPROBE_ES probes,
+// or 0. The probe records only once gcn::g_mesh_probe is set.
+u64 MeshProbeShader();
+
 }  // namespace gpu::rdna

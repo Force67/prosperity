@@ -38,6 +38,10 @@ void PrebuildComputePipeline(const base::Vector<u32>& spirv,
                              const base::Vector<int>& textures);
 
 bool FlushCsWrites(Renderer& renderer, const char* why = "all");
+// FlushCsWrites for the ranges a CPU-side reader has asked for before; the
+// rest stay on the GPU. Falls back to all ranges unless
+// DELTA_GPU_LABEL_FLUSH_READERS is on.
+bool FlushCsWritesForReaders(Renderer& renderer, const char* why);
 bool CsRangeMaybeDirty(u64 base, u64 bytes);
 bool FlushCsWritesAt(Renderer& renderer, u64 base, const char* why);
 bool CsBindsImages();

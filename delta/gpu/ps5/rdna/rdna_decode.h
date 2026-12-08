@@ -17,7 +17,10 @@ using gpu::gcn::Program;
 
 u32 Vop3SourceCount(Enc enc, u32 op);
 
-Program Decode(const u32* code, u32 max_dwords, bool stop_at_endpgm = true);
+Program Decode(const u32* code,
+               u32 max_dwords,
+               bool stop_at_endpgm = true,
+               bool stop_at_return = false);
 
 u32 CodeLength(const u32* code, u32 max_dwords);
 
@@ -31,5 +34,7 @@ base::SharedPointer<const Program> CachedReachableProgram(const u32* code,
 u64 CachedCodeHash(const u32* code, u32 max_dwords);
 
 void NextProgramGeneration();
+
+u64 ProgramGeneration();
 
 }  // namespace gpu::rdna

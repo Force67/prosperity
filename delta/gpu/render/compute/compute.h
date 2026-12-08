@@ -93,6 +93,7 @@ void CollectGuestWritesForSubmission();
 void CsNoteGuestWrites(u64 first, u64 end);
 
 bool QueueCheck(const char* where);
+void NoteHostWait(const char* why, u64 ns);
 bool QueueCheckArmed();
 
 rhi::Buffer* IndirectArgsBuffer(u64 args, u64* offset);

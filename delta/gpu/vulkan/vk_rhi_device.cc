@@ -24,6 +24,7 @@
 #include "gpu/gpu_perf.h"
 #include "gpu/vulkan/vk_rhi_internal.h"
 #include "gpu/rhi/write_journal.h"
+#include "options/options.h"
 #include "profile/profile.h"
 #include "ui/shader_activity.h"
 
@@ -322,8 +323,19 @@ bool ImageAllocator::Allocate(VulkanDevice& device,
   vkGetImageMemoryRequirements2(dev, &info, &req);
   const VkMemoryRequirements& mr = req.memoryRequirements;
   GPU_BUGCHECK(mr.memoryTypeBits != 0, "image reports no memory types");
-  u32 type = device.FindMemoryType(mr.memoryTypeBits,
-                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  u32 type = UINT32_MAX;
+  if (device.VramFits(mr.size)) {
+    type = device.FindMemoryType(mr.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  } else {
+    // VRAM nearly spent: system memory keeps the driver's own room.
+    const VkPhysicalDeviceMemoryProperties& props = device.memory_properties;
+    for (u32 i = 0; i < props.memoryTypeCount && type == UINT32_MAX; i++)
+      if ((mr.memoryTypeBits & (1u << i)) &&
+          !(props.memoryTypes[i].propertyFlags &
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        type = i;
+  }
   if (type == UINT32_MAX)
     type = device.FindMemoryType(mr.memoryTypeBits, 0);
 
@@ -1050,8 +1062,22 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   } else {
     switch (desc.memory) {
       case rhi::MemoryKind::kDevice:
-        type = FindMemoryType(mr.memoryTypeBits,
-                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (VramFits(mr.size)) {
+          type = FindMemoryType(mr.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+          break;
+        }
+        // VRAM nearly spent: system memory, so the driver keeps room for
+        // its own allocations.
+        for (u32 i = 0; i < memory_properties.memoryTypeCount; i++) {
+          const VkMemoryPropertyFlags fl =
+              memory_properties.memoryTypes[i].propertyFlags;
+          if ((mr.memoryTypeBits & (1u << i)) && (fl & kHost) == kHost &&
+              !(fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            type = i;
+            break;
+          }
+        }
         break;
       case rhi::MemoryKind::kUpload:
         type = FindMemoryType(mr.memoryTypeBits, kHost);
@@ -2009,14 +2035,23 @@ void VulkanDevice::QueryMemoryBudget(u64* used, u64* budget) const {
     }
 }
 
+namespace {
+DELTA_OPTION(u32,
+             kVramHeadroomMb,
+             "DELTA_GPU_VRAM_HEADROOM_MB",
+             5120,
+             "VRAM left free for the driver and other processes; past it "
+             "buffers and images go to system memory");
+}  // namespace
+
 // The budget counts every process on the GPU. Running VRAM dry starves the
 // driver's own allocations and can wedge the GPU for the whole machine, so
 // optional VRAM keeps a margin below it.
 bool VulkanDevice::VramFits(u64 bytes) const {
-  constexpr u64 kHeadroom = 768ull << 20;
+  const u64 headroom = u64{kVramHeadroomMb} << 20;
   u64 used = 0, budget = 0;
   QueryMemoryBudget(&used, &budget);
-  return !budget || used + bytes + kHeadroom <= budget;
+  return !budget || used + bytes + headroom <= budget;
 }
 
 u64 VulkanDevice::Submit(rhi::CommandList* const* lists, u32 count) {

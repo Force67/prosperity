@@ -30,6 +30,17 @@
 namespace gpu::render {
 namespace {
 DELTA_OPTION(bool, kDirect, "DELTA_GPU_DIRECT", true);
+DELTA_OPTION(bool, kDirectStats, "DELTA_GPU_DIRECT_STATS", false);
+DELTA_OPTION(bool,
+             kDirectPrefill,
+             "DELTA_GPU_DIRECT_PREFILL",
+             true,
+             "Fill the direct table for pointers in a draw's user data");
+DELTA_OPTION(bool,
+             kDirectMirrorCache,
+             "DELTA_GPU_DIRECT_MIRROR_CACHE",
+             true,
+             "Serve filled direct-table blocks from a VRAM mirror copy");
 
 constexpr u64 kBlocks = kDirectBlocks;
 constexpr u64 kFlatBlocks = gcn::kDirectFlatBlocks;
@@ -624,7 +635,8 @@ void Fill(u64 address) {
           FindMapping(block) ||
           (host &&
            WritableMapping(*host, block, block + (1ull << kDirectBlockShift)));
-      const u64 cached = cacheable ? MirrorCacheBlock(block) : 0;
+      const u64 cached =
+          cacheable && kDirectMirrorCache ? MirrorCacheBlock(block) : 0;
       if (cached)
         DirectRedirect(block, cached);
       else
@@ -830,6 +842,15 @@ void SyncGuestDirect() {
   MirrorRefreshCached();
   auto* misses = reinterpret_cast<volatile u32*>(g_direct.misses->mapped());
   const u32 count = base::Min<u32>(misses[0], kDirectMissSlots);
+  if (kDirectStats) {
+    static u64 total, since = now;
+    total += misses[0];
+    if (now - since >= 1000000000ull) {
+      BASE_LOGI("direct", "{} misses in the last second", total);
+      total = 0;
+      since = now;
+    }
+  }
   if (!count)
     return;
   const auto* slots =
@@ -837,6 +858,18 @@ void SyncGuestDirect() {
   for (u32 i = 0; i < count; i++)
     Fill(slots[i]);
   misses[0] = 0;
+}
+
+void PrefillGuestDirect(const u32* words, u32 count) {
+  if (!gcn::g_direct_table || !kDirectPrefill)
+    return;
+  for (u32 i = 0; i + 1 < count; i++) {
+    const u64 address = words[i] | (u64{words[i + 1]} << 32);
+    const u64 block = address & ~((1ull << kDirectBlockShift) - 1);
+    if (GuestDirectIndex(address) == ~0ull || g_direct.filled.count(block))
+      continue;
+    Fill(address);
+  }
 }
 
 namespace {

@@ -46,7 +46,8 @@ class RdnaGlobal : public testing::Test {
   }
   base::Vector<u32> program_;
   base::Array<u32, 3> group_start_{}, group_end_{1, 1, 1};
-  u32 tgid_enable_ = 0, initiator_ = 1, lds_size_ = 0;
+  base::Array<u32, 16> user_data_{};
+  u32 tgid_enable_ = 0, initiator_ = 1, lds_size_ = 0, user_sgprs_ = 4;
   void Mov(u32 vgpr, u32 value) {
     program_.push_back(0x7e0002ff | vgpr << 17);
     program_.push_back(value);
@@ -64,9 +65,14 @@ class RdnaGlobal : public testing::Test {
     base::Copy(program_.begin(), program_.end(), code.begin());
     code[program_.size()] = 0xbf810000;
     gpu::rdna::NextProgramGeneration();
-    const auto cs = gpu::rdna::RecompileCompute(code.data(), threads, 1, 1, 4,
-                                                tgid_enable_, lds_size_, false,
-                                                (initiator_ & (1u << 15)) != 0);
+    user_data_[0] = src;
+    user_data_[1] = src >> 32;
+    user_data_[2] = dst;
+    user_data_[3] = dst >> 32;
+    const auto cs = gpu::rdna::RecompileCompute(
+        code.data(), threads, 1, 1, user_sgprs_, tgid_enable_, lds_size_,
+        false, (initiator_ & (1u << 15)) != 0, 0, 0, false, {},
+        user_data_.data());
     ASSERT_TRUE(cs.ok);
     gpu::ps5::Regs regs;
     const u64 address = reinterpret_cast<u64>(code.data());
@@ -76,14 +82,11 @@ class RdnaGlobal : public testing::Test {
     regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Y] = 1;
     regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Z] = 1;
     regs[gpu::ps5::mmCOMPUTE_PGM_RSRC2] =
-        (4 << 1) | (tgid_enable_ << 7) | (lds_size_ << 15);
+        (user_sgprs_ << 1) | (tgid_enable_ << 7) | (lds_size_ << 15);
     for (u32 axis = 0; axis < 3; ++axis)
       regs[gpu::ps5::mmCOMPUTE_START_X + axis] = group_start_[axis];
-    const u32 ud = gpu::ps5::mmCOMPUTE_USER_DATA_0;
-    regs[ud] = src;
-    regs[ud + 1] = src >> 32;
-    regs[ud + 2] = dst;
-    regs[ud + 3] = dst >> 32;
+    for (u32 i = 0; i < user_data_.size(); ++i)
+      regs[gpu::ps5::mmCOMPUTE_USER_DATA_0 + i] = user_data_[i];
     const u32 launch[] = {group_end_[0], group_end_[1], group_end_[2],
                           initiator_};
     gpu::ps5::DispatchCompute(gpu::render::DefaultRenderer(), regs, launch, 4);
@@ -105,6 +108,31 @@ TEST_F(RdnaGlobal, InactiveLaneCannotOverwriteSharedMemory) {
   Global(0x1c, 0, 2, 2);
   Run(0, reinterpret_cast<u64>(dest.data()));
   EXPECT_EQ(dest[0], 17u);
+}
+
+TEST_F(RdnaGlobal, IndirectCallsFromUserDataAreInlined) {
+  auto& dest = PageForDispatch();
+  // Adds 5 to v4, returning through a copy of the return address.
+  alignas(256) static const u32 add5[] = {0xbe9e040e, 0x4a080885, 0xbe80201e};
+  // Saves its return address, calls add5, adds 1.
+  alignas(256) static const u32 add6[] = {0xbea8040e, 0xbe8e0304, 0xbe8f0305,
+                                          0xbe8e210e, 0x4a080881, 0xbe802028};
+  const u64 add5_at = reinterpret_cast<u64>(add5);
+  const u64 add6_at = reinterpret_cast<u64>(add6);
+  user_sgprs_ = 8;
+  user_data_[4] = add5_at;
+  user_data_[5] = add5_at >> 32;
+  user_data_[6] = add6_at;
+  user_data_[7] = add6_at >> 32;
+  Mov(4, 0);
+  // Three trips through a loop around one call site, then a nested call.
+  program_.insert(program_.end(),
+                  {0xbe940383, 0xbe8e0304, 0xbe8f0305, 0xbe8e210e, 0x80948114,
+                   0xbf078014, 0xbf85fffa, 0xbe8e0306, 0xbe8f0307, 0xbe8e210e});
+  Mov(0, 0);
+  Global(0x1c, 0, 4, 2);
+  Run(0, reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], 21u);
 }
 
 TEST_F(RdnaGlobal, MadAndMacScaleOutputBeforeClamping) {

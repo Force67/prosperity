@@ -311,6 +311,9 @@ void Module::ExecMode(Id fn,
   Instr(exec_modes_, spv::Op::OpExecutionMode, ops);
 }
 void Module::Capability(spv::Capability cap) {
+  for (size_t i = 0; i + 1 < caps_.size(); i += 2)
+    if (caps_[i + 1] == static_cast<u32>(cap))
+      return;
   Instr(caps_, spv::Op::OpCapability, {static_cast<u32>(cap)});
 }
 
@@ -321,6 +324,10 @@ void Module::Extension(const base::String& name) {
 }
 
 void Module::PhysicalStorageBuffers() {
+  if (mem_model_.size() > 1 &&
+      mem_model_[1] ==
+          static_cast<u32>(spv::AddressingModel::PhysicalStorageBuffer64))
+    return;
   Capability(spv::Capability::Int64);
   Capability(spv::Capability::PhysicalStorageBufferAddresses);
   Extension("SPV_KHR_physical_storage_buffer");

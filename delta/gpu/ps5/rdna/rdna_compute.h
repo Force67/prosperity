@@ -24,6 +24,8 @@ gpu::gcn::RecompiledCs RecompileCompute(const u32* cs_code,
                                         u64 native_mask = 0,
                                         u64 uint_mask = 0,
                                         bool plan_only = false,
-                                        const base::Vector<u32>& formats = {});
+                                        const base::Vector<u32>& formats = {},
+                                        const u32* user_data = nullptr,
+                                        u32 scratch_lane_bytes = 0);
 
 }  // namespace gpu::rdna

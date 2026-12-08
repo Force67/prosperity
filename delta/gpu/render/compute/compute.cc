@@ -369,12 +369,18 @@ bool CsRangeEnsureBuffer(CsRange& e, u64 size) {
   if (Device().caps().buffer_address)
     usage |= rhi::kBufferAddress;
   usage |= rhi::kBufferCopySrc;
-  const bool split = kCsVram && SplitVram();
+  bool split = kCsVram && SplitVram();
   const rhi::MemoryKind memory =
       split ? rhi::MemoryKind::kDevice : rhi::MemoryKind::kReadback;
   e.buf = CreateCsBuffer(cap, usage, memory);
-  if (!e.buf &&
-      (!CsReleaseMemory(e) || !(e.buf = CreateCsBuffer(cap, usage, memory))))
+  if (!e.buf && CsReleaseMemory(e))
+    e.buf = CreateCsBuffer(cap, usage, memory);
+  // VRAM full: system memory is slower but keeps the dispatch.
+  if (!e.buf && split) {
+    e.buf = CreateCsBuffer(cap, usage, rhi::MemoryKind::kReadback);
+    split = false;
+  }
+  if (!e.buf)
     return false;
   e.device_local = split;
   e.cap = cap;

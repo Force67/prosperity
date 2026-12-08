@@ -893,6 +893,8 @@ struct StageContext {
   Id mesh_counts = 0;
   Id mesh_primitive = 0;
   Id mesh_local_index = 0;
+  // DELTA_GPU_RDNA_MESHPROBE*: the probe registers and hit flag of this half.
+  Id mesh_probe_var = 0;
   Id pos_out = 0;
   base::HashMap<u32, Id> param_outs;
   base::HashSet<u32> direct_vfetch;
@@ -922,6 +924,8 @@ struct StageContext {
   const MimgBindingPlan* mimg_plan = nullptr;
   u32 tex_binding_base = 0;
   static constexpr u32 kMaxPsSamplers = 64;
+  // Textures of all stages of one draw together.
+  static constexpr u32 kMaxDrawTextures = 128;
   Id tex_vars[kMaxPsSamplers] = {};
   bool bindless = false;
   Id bindless_images[kBindlessKinds] = {};
@@ -944,6 +948,10 @@ struct StageContext {
   Id cs_bounds_var = 0;
   Id cs_guest_table = 0, cs_guest_translate = 0;
   base::HashMap<u32, base::Pair<u32, u32>> cs_runtime_resources;
+  // Compute: the runtime resources are read through the direct table.
+  bool cs_direct = false;
+  Id scratch_vars[2] = {};
+  u32 scratch_dwords = 0;
   bool direct = false;
   Id direct_formats = 0;
   base::HashSet<u32> direct_vertex_fetch;

@@ -27,6 +27,7 @@ DELTA_OPTION(float, kDebugUv, "DELTA_GPU_DEBUGUV", 0.f);
 namespace {
 DELTA_OPTION(int, kPsTexBind, "DELTA_GPU_PSTEX", 0);
 DELTA_OPTION(int, kIdxStride, "DELTA_GPU_IDXSTRIDE", 0);
+DELTA_OPTION(bool, kAtomic64, "DELTA_GPU_RDNA_ATOMIC64", true);
 }  // namespace
 
 namespace gpu::gcn {
@@ -89,7 +90,7 @@ Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
   return SsboPtr(t, sc.cs_ssbo[binding], dword_idx);
 }
 bool MubufAtomic(u32 op) {
-  return (op >= 0x30 && op <= 0x3f) || (op >= 0x50 && op <= 0x5f);
+  return (op >= 0x30 && op <= 0x40) || (op >= 0x50 && op <= 0x5f);
 }
 
 Id CsSsboLoad(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
@@ -707,11 +708,22 @@ bool MimgNamesItsLod(u32 op) {
   return op >= 0x20 && op <= 0x3f && (lod_mode == 4 || lod_mode == 7);
 }
 
+// Packs two 32-bit channel values (float bits, or integers) into one D16
+// register.
+Id PackD16(Translator& t, Id lo, Id hi, bool integer) {
+  if (integer)
+    return t.Or(t.And(lo, t.U32(0xffff)), t.Shl(hi, t.U32(16)));
+  return t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16,
+                     {t.m.CompositeConstruct(t.t_v2, {t.m.Bitcast(t.t_f, lo),
+                                                      t.m.Bitcast(t.t_f, hi)})});
+}
+
 void EmitMimg(Translator& t,
               const Inst& inst,
               StageContext& sc,
               const Id* address) {
   const u32 w0 = inst.raw[0], w1 = inst.raw[1], op = inst.opcode;
+  const bool d16 = t.rdna_sources && ((w1 >> 31) & 1);
   const u32 dmask = (w0 >> 8) & 0xF, vaddr = w1 & 0xFF;
   const u32 vdata = (w1 >> 8) & 0xFF;
   const bool gather = op >= 0x40 && op <= 0x5f && (op & 0x7) == 7;
@@ -780,8 +792,16 @@ void EmitMimg(Translator& t,
     Id components[4] = {t.F32(0.f), t.F32(0.f), t.F32(0.f), t.F32(1.f)};
     u32 source = 0;
     for (u32 channel = 0; channel < 4; channel++)
-      if (dmask & (1u << channel))
-        components[channel] = t.VgF(vdata + source++);
+      if (dmask & (1u << channel)) {
+        if (d16) {
+          const Id pair = t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16,
+                                      {t.Vg(vdata + source / 2)});
+          components[channel] = t.m.CompositeExtract(t.t_f, pair, source & 1);
+          source++;
+        } else {
+          components[channel] = t.VgF(vdata + source++);
+        }
+      }
     const Id texel = t.m.CompositeConstruct(
         t.t_v4, {components[0], components[1], components[2], components[3]});
     const Id image = t.m.Load(t.storage_img_types[type_idx], sc.tex_vars[bind]);
@@ -942,9 +962,10 @@ void EmitMimg(Translator& t,
                     ? t.m.CompositeConstruct(t.t_v3, {x, y, slice})
                     : t.m.CompositeConstruct(t.t_v2, {x, y});
   const u32 lod_operand = static_cast<u32>(spv::ImageOperandsMask::Lod);
+  const bool query_lod = t.rdna_sources && op == 0x60 && sc.is_ps && !int_img;
   const bool known = op == 0x00 || op == 0x01 || op == 0x20 || op == 0x21 ||
                      op == 0x24 || bias || op == 0x27 || op == 0x28 ||
-                     op == 0x2f || op == 0x37 || gather || derivs;
+                     op == 0x2f || op == 0x37 || gather || derivs || query_lod;
   if (!known)
     WarnUnsupported("mimg", op, w0, w1);
   const u32 grad_operand = static_cast<u32>(spv::ImageOperandsMask::Grad);
@@ -966,7 +987,13 @@ void EmitMimg(Translator& t,
   };
 
   Id texel;
-  if (op == 0x00 || op == 0x01) {
+  if (query_lod) {
+    t.RequireImageQuery();
+    const Id lod = t.m.Emit(spv::Op::OpImageQueryLod, t.t_v2, {si, uv});
+    texel = t.m.CompositeConstruct(
+        t.t_v4, {t.m.CompositeExtract(t.t_f, lod, 0),
+                 t.m.CompositeExtract(t.t_f, lod, 1), t.F32(0.f), t.F32(0.f)});
+  } else if (op == 0x00 || op == 0x01) {
     const Id ix = t.m.Bitcast(t.t_i, addr_u(0));
     const Id iy =
         is_1d ? t.m.Bitcast(t.t_i, t.U32(0)) : t.m.Bitcast(t.t_i, addr_u(1));
@@ -1042,26 +1069,43 @@ void EmitMimg(Translator& t,
                  t.F32(0.f), t.F32(1.f)});
 
   if (gather) {
+    Id g[4];
     for (int i = 0; i < 4; i++)
-      if (int_img)
-        t.SetVg(vdata + i, t.m.CompositeExtract(t.t_u, texel, i));
-      else
-        t.SetVgF(vdata + i, t.m.CompositeExtract(t.t_f, texel, i));
+      g[i] = int_img ? t.m.CompositeExtract(t.t_u, texel, i)
+                     : t.m.Bitcast(t.t_u, t.m.CompositeExtract(t.t_f, texel, i));
+    if (d16) {
+      t.SetVg(vdata, PackD16(t, g[0], g[1], int_img));
+      t.SetVg(vdata + 1, PackD16(t, g[2], g[3], int_img));
+      return;
+    }
+    for (int i = 0; i < 4; i++)
+      t.SetVg(vdata + i, g[i]);
     return;
   }
   if (dref) {
     if (dmask)
       t.SetVgF(vdata, texel);
+    if (dmask && d16)
+      t.SetVg(vdata, PackD16(t, t.Vg(vdata), t.U32(0), false));
     return;
   }
-  u32 out = 0;
+  base::Vector<Id> values;
   for (int i = 0; i < 4; i++)
-    if (dmask & (1 << i)) {
-      if (int_img)
-        t.SetVg(vdata + out++, t.m.CompositeExtract(t.t_u, texel, i));
-      else
-        t.SetVgF(vdata + out++, t.m.CompositeExtract(t.t_f, texel, i));
-    }
+    if (dmask & (1 << i))
+      values.push_back(int_img ? t.m.CompositeExtract(t.t_u, texel, i)
+                               : t.m.Bitcast(t.t_u, t.m.CompositeExtract(
+                                                        t.t_f, texel, i)));
+  if (d16) {
+    // D16 results pack two 16-bit channels per register.
+    for (u32 k = 0; k < values.size(); k += 2)
+      t.SetVg(vdata + k / 2,
+              PackD16(t, values[k],
+                      k + 1 < values.size() ? values[k + 1] : t.U32(0),
+                      int_img));
+    return;
+  }
+  for (u32 k = 0; k < values.size(); k++)
+    t.SetVg(vdata + k, values[k]);
 }
 
 namespace {
@@ -1894,7 +1938,9 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
     // A runtime-addressed buffer is reached through its guest address; an
     // unmapped one (address 0) skips the atomic and returns 0.
     const bool runtime = sc.cs_runtime_resources.count(binding) != 0;
-    Id ptr, result_var = 0, merge = 0;
+    Id ptr, ptr_hi = 0, result_var = 0, merge = 0;
+    const bool wide_op = kAtomic64 && t.rdna_sources &&
+                         (op == 0x50 || (op >= 0x59 && op <= 0x5b));
     if (runtime) {
       const Id wide = t.m.TypeInt(64, false);
       const Id offset =
@@ -1918,8 +1964,17 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
           spv::Op::OpConvertUToPtr,
           t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u),
           {address});
+      if (wide_op)
+        ptr_hi = t.m.Emit(
+            spv::Op::OpConvertUToPtr,
+            t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u),
+            {t.m.Emit(spv::Op::OpIAdd, wide,
+                      {address, t.m.Emit(spv::Op::OpUConvert, wide,
+                                         {t.U32(4)})})});
     } else {
       ptr = CsSsboPtr(t, sc, binding, dword_idx);
+      if (wide_op)
+        ptr_hi = CsSsboPtr(t, sc, binding, t.Add(dword_idx, t.U32(1)));
     }
     const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
     const Id relaxed = t.U32(0);
@@ -1965,6 +2020,52 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
       case 0x3b:
         rmw(spv::Op::OpAtomicXor);
         break;
+      case 0x50:
+      case 0x59:
+      case 0x5a:
+      case 0x5b: {
+        if (!wide_op) {
+          WarnUnsupported("mubuf.atomic", op, w, w1);
+          sc.cs_unsupported = true;
+          return;
+        }
+        // 64-bit swap and bitwise ops as two dword atomics: exact for the
+        // bitwise ops, a swap can tear between its halves.
+        const spv::Op a = op == 0x50   ? spv::Op::OpAtomicExchange
+                          : op == 0x59 ? spv::Op::OpAtomicAnd
+                          : op == 0x5a ? spv::Op::OpAtomicOr
+                                       : spv::Op::OpAtomicXor;
+        old_value = t.m.Emit(a, t.t_u, {ptr, scope, relaxed, src});
+        const Id old_hi = t.m.Emit(a, t.t_u,
+                                   {ptr_hi, scope, relaxed, t.Vg(vdata + 1)});
+        if (glc)
+          t.SetVg(vdata + 1, old_hi);
+        break;
+      }
+      case 0x3f:
+      case 0x40: {
+        // Float min/max as integer atomics: non-negative floats order like
+        // signed ints, negative ones in reverse unsigned order.
+        const bool max = op == 0x40;
+        const Id negative = t.IsNonZero(t.And(src, t.U32(0x80000000u)));
+        const Id var = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
+                                    t.m.ConstNull(t.t_u));
+        const Id neg = t.m.NewBlock(), pos = t.m.NewBlock(),
+                 done = t.m.NewBlock();
+        t.m.SelectionMerge(done);
+        t.m.BranchConditional(negative, neg, pos);
+        t.m.OpenBlock(neg);
+        rmw(max ? spv::Op::OpAtomicUMin : spv::Op::OpAtomicUMax);
+        t.m.Store(var, old_value);
+        t.m.Branch(done);
+        t.m.OpenBlock(pos);
+        rmw(max ? spv::Op::OpAtomicSMax : spv::Op::OpAtomicSMin);
+        t.m.Store(var, old_value);
+        t.m.Branch(done);
+        t.m.OpenBlock(done);
+        old_value = t.m.Load(t.t_u, var);
+        break;
+      }
       default:
         WarnUnsupported("mubuf.atomic", op, w, w1);
         sc.cs_unsupported = true;
@@ -1983,8 +2084,65 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
   }
 
   const bool store = (op >= 0x04 && op <= 0x07) || op == 0x18 || op == 0x1a ||
-                     (op >= 0x1c && op <= 0x1f);
+                     (op >= 0x1c && op <= 0x1f) ||
+                     (t.rdna_sources && (op == 0x27 || (op >= 0x84 && op <= 0x87)));
   const Id store_done = store ? BeginCsIndexedStore(t, inst) : 0;
+  // RDNA d16 format ops: components travel as packed 16-bit halves.
+  const bool d16_format =
+      t.rdna_sources && (op == 0x26 || op == 0x27 || (op >= 0x80 && op <= 0x87));
+  if (d16_format) {
+    if (store && sc.cs_runtime_resources.count(binding)) {
+      WarnUnsupported("mubuf.runtime-d16", op, w, w1);
+      sc.cs_unsupported = true;
+      return;
+    }
+    const BufferFormat f = DecodeBufferDescriptor(t, sc, t.Sg(srsrc + 3));
+    const bool high = op == 0x26 || op == 0x27;
+    const u32 count = high ? 1 : (op & 3) + 1;
+    const auto to_half = [&](Id v) {
+      const Id h = t.m.ExtInst(
+          t.t_u, GLSLstd450PackHalf2x16,
+          {t.m.CompositeConstruct(t.t_v2, {t.m.Bitcast(t.t_f, v), t.F32(0)})});
+      return t.And(t.SelectB(f.integer, v, h), t.U32(0xffff));
+    };
+    const auto from_half = [&](Id h) {
+      const Id fv = t.m.CompositeExtract(
+          t.t_f, t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {h}), 0);
+      return t.SelectB(f.integer, t.And(h, t.U32(0xffff)),
+                       t.m.Bitcast(t.t_u, fv));
+    };
+    if (op == 0x26 || (op >= 0x80 && op <= 0x83)) {
+      const auto load_word = [&](Id idx) {
+        return CsSsboLoad(t, sc, binding, idx);
+      };
+      for (u32 i = 0; i < count; i += 2) {
+        Id packed =
+            to_half(FormattedComponentWith(t, f, load_word, byte_off, i));
+        if (i + 1 < count)
+          packed = t.Or(packed,
+                        t.Shl(to_half(FormattedComponentWith(
+                                  t, f, load_word, byte_off, i + 1)),
+                              t.U32(16)));
+        if (high)
+          packed = t.Or(t.And(t.Vg(vdata), t.U32(0xffff)),
+                        t.Shl(packed, t.U32(16)));
+        t.SetVg(vdata + i / 2, packed);
+      }
+    } else {
+      for (u32 i = 0; i < count; i++) {
+        Id half = t.Vg(vdata + i / 2);
+        if (high || (i & 1))
+          half = t.Shr(half, t.U32(16));
+        StoreFormattedComponent(t, sc, binding, f, byte_off, i,
+                                from_half(half));
+      }
+    }
+    if (store_done) {
+      t.m.Branch(store_done);
+      t.m.OpenBlock(store_done);
+    }
+    return;
+  }
   switch (op) {
     case 0x00:
     case 0x01:
@@ -3433,6 +3591,95 @@ void EmitDs(Translator& t, const Inst& inst, StageContext& sc) {
         t.m.Store(lds_at(a, true), t.Vg(data0));
       else
         t.SetVg(vdst, t.m.Load(t.t_u, lds_at(a)));
+      break;
+    }
+    case 18:
+    case 19:
+    case 50:
+    case 51: {
+      // Float min/max as integer atomics: non-negative floats order like
+      // signed ints, negative ones in reverse unsigned order.
+      const bool max = op == 19 || op == 51;
+      const Id negative =
+          t.IsNonZero(t.And(t.Vg(data0), t.U32(0x80000000u)));
+      const Id var = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
+                                  t.m.ConstNull(t.t_u));
+      const Id neg = t.m.NewBlock(), pos = t.m.NewBlock(),
+               done = t.m.NewBlock();
+      const auto apply = [&](spv::Op atomic) {
+        const Id old = t.m.Emit(
+            atomic, t.t_u,
+            {lds_at(single_addr(), true),
+             t.U32(static_cast<u32>(spv::Scope::Workgroup)),
+             t.U32(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease) |
+                   static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory)),
+             t.Vg(data0)});
+        t.m.Store(var, old);
+      };
+      t.m.SelectionMerge(done);
+      t.m.BranchConditional(negative, neg, pos);
+      t.m.OpenBlock(neg);
+      apply(max ? spv::Op::OpAtomicUMin : spv::Op::OpAtomicUMax);
+      t.m.Branch(done);
+      t.m.OpenBlock(pos);
+      apply(max ? spv::Op::OpAtomicSMax : spv::Op::OpAtomicSMin);
+      t.m.Branch(done);
+      t.m.OpenBlock(done);
+      if (op >= 32)
+        t.SetVg(vdst, t.m.Load(t.t_u, var));
+      break;
+    }
+    case 30:
+    case 31:
+    case 160:
+    case 161: {
+      // Sub-dword stores clear then set their bytes atomically, so lanes
+      // writing neighbouring bytes of one dword do not lose each other.
+      const u32 bits = op == 30 || op == 160 ? 8 : 16;
+      const u32 mask = bits == 8 ? 0xffu : 0xffffu;
+      const Id a = single_addr();
+      const Id shift = t.Mul(t.And(a, t.U32(bits == 8 ? 3u : 2u)), t.U32(8));
+      Id value = t.Vg(data0);
+      if (op >= 160)
+        value = t.Shr(value, t.U32(16));
+      value = t.Shl(t.And(value, t.U32(mask)), shift);
+      const Id ptr = lds_at(a, true);
+      const Id scope = t.U32(static_cast<u32>(spv::Scope::Workgroup));
+      const Id sem =
+          t.U32(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease) |
+                static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory));
+      t.m.Emit(spv::Op::OpAtomicAnd, t.t_u,
+               {ptr, scope, sem, t.Not(t.Shl(t.U32(mask), shift))});
+      t.m.Emit(spv::Op::OpAtomicOr, t.t_u, {ptr, scope, sem, value});
+      break;
+    }
+    case 57:
+    case 58:
+    case 59:
+    case 60:
+    case 162:
+    case 163:
+    case 164:
+    case 165:
+    case 166:
+    case 167: {
+      const bool byte = op == 57 || op == 58 || (op >= 162 && op <= 165);
+      const bool sign = op == 57 || op == 59 || op == 164 || op == 165;
+      const Id a = single_addr();
+      const Id shift = t.Mul(t.And(a, t.U32(byte ? 3u : 2u)), t.U32(8));
+      Id v = t.And(t.Shr(t.m.Load(t.t_u, lds_at(a)), shift),
+                   t.U32(byte ? 0xffu : 0xffffu));
+      if (sign)
+        v = t.m.Emit(spv::Op::OpBitFieldSExtract, t.t_u,
+                     {v, t.U32(0), t.U32(byte ? 8 : 16)});
+      if (op < 162) {
+        t.SetVg(vdst, v);
+        break;
+      }
+      const bool high = op == 163 || op == 165 || op == 167;
+      v = t.And(v, t.U32(0xffff));
+      const Id keep = t.And(t.Vg(vdst), t.U32(high ? 0xffffu : 0xffff0000u));
+      t.SetVg(vdst, t.Or(keep, high ? t.Shl(v, t.U32(16)) : v));
       break;
     }
     default:
