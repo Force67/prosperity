@@ -13,6 +13,8 @@ namespace gpu::gcn {
 bool DirectGcnEnabled();
 // Address of the vertex shader DELTA_GPU_GCN_VSVGPR_VS probes, or 0.
 u64 VsProbeShader();
+// The probed vertex shader, named by address or by guest code hash.
+bool IsVsProbeShader(u64 addr);
 // Vertex index bits of a probe slot (DELTA_GPU_GCN_VSVGPR_VBITS); the rest of
 // the 19 slot bits are the instance.
 u32 VsProbeVertexBits();
@@ -21,6 +23,14 @@ void ResetShaderWork();
 void PostShaderWork(base::Function<void()> job);
 
 inline constexpr u32 kMaxCsResources = 480;
+
+// The compute GDS buffer: the 64 KiB data share the guest sees, then the GWS
+// resource words and the locks serialising 64-bit GDS read-modify-writes.
+inline constexpr u32 kGdsDwords = 16384;
+inline constexpr u32 kGwsBase = kGdsDwords;
+inline constexpr u32 kGdsLockBase = kGwsBase + 64;
+inline constexpr u32 kGdsLockDwords = 64;
+inline constexpr u32 kGdsBufferDwords = kGdsLockBase + kGdsLockDwords;
 inline constexpr u32 kCsTexBindingBase = 512;
 
 inline constexpr u32 kLdsWaves = 1024;
@@ -64,6 +74,9 @@ struct ShaderCbuf {
 constexpr u32 kMaxGfxBuffers = 16;
 constexpr u32 kMinGfxBuffers = 4;
 constexpr u32 kGfxBufferDwords = 4 * 1024 * 1024;
+// Lock words a written graphics buffer carries past its guest bytes, for the
+// 64-bit atomics on a device without Int64 buffer atomics.
+constexpr u32 kGfxWriteTailDwords = 64;
 
 u32 MaxGfxBuffers();
 void SetMaxGfxBuffers(u32 n);
@@ -74,9 +87,17 @@ void SetPushBudget(u32 bytes);
 constexpr u32 kGcnWave = 64;
 u32 HostSubgroupSize();
 void SetHostSubgroupSize(u32 lanes);
+// The device runs Int64 atomics on buffers; otherwise the 64-bit buffer
+// atomics serialise under a GDS lock. Assumed until a device says otherwise.
+bool HostInt64Atomics();
+void SetHostInt64Atomics(bool supported);
 inline bool WaveSplitsAcrossSubgroups() {
   return HostSubgroupSize() < kGcnWave;
 }
+// Whether shaders may use the Float64 capability (shaderFloat64). Without it
+// 64-bit float VALU ops are emulated with 32-bit integer arithmetic.
+bool HostFloat64();
+void SetHostFloat64(bool supported);
 
 struct LdsBarrierPlan {
   base::Vector<u32> at;
@@ -97,6 +118,10 @@ struct ShaderBuffer {
   u32 srsrc_sgpr = 0;
   u32 use_pc = 0;
   bool from_gs = false;
+  // The shader stores to or runs atomics on the buffer: the renderer binds a
+  // writable staged copy with kGfxWriteTailDwords zeroed words after the
+  // guest bytes and publishes what the draw changed.
+  bool written = false;
 };
 
 struct ShaderTex {
@@ -146,6 +171,13 @@ struct Recompiled {
   base::Vector<ShaderBuffer> ps_bufs;
   base::Vector<ShaderTex> ps_texs;
   base::Vector<ShaderTex> vs_texs;
+  // FLAT in a vertex, geometry or pixel shader: the raw buffer binding of
+  // the guest address map (the last one the device has), which the stages
+  // share. The renderer stages the guest windows the map lists into a
+  // device-addressable buffer and, when `guest_memory_written`, publishes
+  // the words the draw changed.
+  int guest_memory_binding = -1;
+  bool guest_memory_written = false;
   u32 num_params = 0;
   u8 ps_mrt_mask = 0;
   bool shared_lds = false;

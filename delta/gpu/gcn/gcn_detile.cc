@@ -1431,14 +1431,29 @@ bool BuildLiverpoolAddressTable(const TextureLayout32& layout,
     return false;
   const u32 tag_bytes = base::Min<u32>(eb, 4);
   const u32 passes = 4 / tag_bytes;
-  base::Vector<u8> tagged(layout.size);
+  // Each element is tagged with its own byte offset. That depends only on the
+  // element size, so one image's tags serve every mip of every layout up to its
+  // size; rebuilding them per mip made a 4096^2 texture's first upload stall.
+  constexpr u64 kKeptTagBytes = 32ull << 20;
+  static base::Vector<u8> kept_tags[17];
+  static const guest::SessionReset reset_kept([] {
+    for (auto& tags : kept_tags)
+      guest::ResetResource(tags);
+  });
+  const bool keep = passes == 1 && eb <= 16 && layout.size <= kKeptTagBytes;
+  base::Vector<u8> scratch_tags;
+  base::Vector<u8>& tagged = keep ? kept_tags[eb] : scratch_tags;
   base::Vector<u8> texels(size_t(w) * h * eb);
   base::Vector<u32> address(size_t(w) * h * layers, 0);
   for (u32 pass = 0; pass < passes; pass++) {
     const u32 shift = pass * tag_bytes * 8;
-    for (u64 at = 0; at + tag_bytes <= layout.size; at += eb) {
-      const u32 tag = static_cast<u32>(at) >> shift;
-      std::memcpy(&tagged[at], &tag, tag_bytes);
+    if (!keep || tagged.size() < layout.size) {
+      const u64 from = keep ? tagged.size() / eb * eb : 0;
+      tagged.resize(layout.size);
+      for (u64 at = from; at + tag_bytes <= layout.size; at += eb) {
+        const u32 tag = static_cast<u32>(at) >> shift;
+        std::memcpy(&tagged[at], &tag, tag_bytes);
+      }
     }
     for (u32 z = 0; z < layers; z++) {
       if (!DetileTextureMip32(tagged.data(), texels.data(), layout, mip, z))

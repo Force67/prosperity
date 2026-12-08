@@ -19,6 +19,7 @@ intermediate).
 | `spirv/spv_post.{h,cpp}` | Finalize: check + optimize with an on-disk cache and a worker pool. |
 | `spirv/translator.h` | Internal shared translator context (`Translator`, `StageContext`) + emitter declarations. |
 | `spirv/translate_alu.cc` | Scalar + vector ALU (SOP1/SOP2/SOPC/SOPK, VOP1/VOP2/VOP3, full VOPC predicate set incl. `cmpx` -> EXEC). |
+| `spirv/translate_f64.{h,cc}` | 64-bit float VALU ops (host `Float64` or exact 32-bit integer emulation), 64-bit operand decoding, and the `v_div_scale/fmas/fixup` family. |
 | `spirv/translate_mem.cc` | Memory ops: graphics cbuffers (SMRD) + MIMG (sample/load/gather/resinfo); compute SSBO model (SMRD/MUBUF/MTBUF/MIMG), LDS (DS). |
 | `spirv/gcn_spirv.{h,cpp}` | Per-instruction dispatch, control-flow lowering (structured, with a while/switch fallback), stage drivers (VS/PS/CS), RECTLIST geometry expansion, entry points. |
 
@@ -37,57 +38,119 @@ Single-basic-block shaders emit straight-line.
 Compute models guest memory as one storage buffer per descriptor (the buffer
 aliases `[base, base+size)`), the 16 `COMPUTE_USER_DATA` dwords as push
 constants, and LDS as a `Workgroup` array sized from `RSRC2.LDS_SIZE`
-(128-dword granules). An op the model cannot express (atomics, sampling in
-CS, GDS) declines the recompile, and the dispatch is skipped loudly rather than
-corrupting memory.
+(128-dword granules); FLAT and runtime addresses go through a guest address
+map. An op the model cannot express declines the recompile, and the dispatch
+is skipped loudly rather than corrupting memory.
 
-## Known gaps (declined or approximated, all warned once via `[gcnspv] UNSUPPORTED`)
+## Coverage and known gaps
 
-- Graphics-stage MUBUF/MTBUF/DS: raw buffer loads in a VS/PS need renderer
-  SSBO plumbing (guest-range aliasing like the compute path), so currently
-  ignored with a warning. Vertex fetch through the Gnm fetch shader is fully
-  supported (that is the common path).
-- PS sampler bindings are deduplicated by descriptor identity
-  (`PlanMimgBindings`, shared by the recompiler and `TrackTextures`), so a
-  shader may reference at most 8 *unique* T#/S# pairs (the renderer's set-0
-  layout size). A PS exceeding that declines the recompile; exceeding the
-  layout instead would crash driver pipeline creation (seen with PT's FOX
-  shaders before the dedupe: 44 MIMG instructions, ≤8 unique descriptors).
-- `SPI_PS_INPUT_ENA` ABI VGPR seeding (frag-coord / face / barycentrics in
-  v0..) is not modelled; V_INTERP results are read directly from Vulkan
-  inputs instead (correct for the interpolate-then-use pattern).
-- 64-bit float *arithmetic*: still evaluated on the low dwords. The 64-bit
-  **compares** (VOPC f64/i64/u64 and their VOP3 forms) read the register pair
-  and are assembled from 32-bit halves, so the module needs neither the
-  `Int64`/`Float64` capability nor the device features behind them. Exact for
-  register operands; a 64-bit compare against a float inline constant or a
-  literal (the ISA gives both special 64-bit meanings: a float inline denotes
-  the *double*, a literal occupies bits [63:32]) or carrying a VOP3 neg/abs
-  modifier is declined rather than answered wrongly.
-- The `_clamp` and `_legacy` transcendentals (`v_log_clamp_f32`,
-  `v_rcp_clamp_f32`, `v_rsq_clamp_f32`, `v_rcp_legacy_f32`, `v_rsq_legacy_f32`)
-  and `v_min_legacy_f32` / `v_max_legacy_f32` follow the ISA exactly, including
-  the DX9 NaN rule (min/max return vsrc1 when either input is NaN) and
+Every GFX7 opcode, and every Neo addition, translates in each stage where
+the hardware runs it: `gcn_isa_coverage_test` assembles each named opcode
+(1194 base, 1438 Neo) for VS, PS and CS as applicable and requires the
+recompile to accept it with the instruction emitted and every generated
+module valid under `spirv-val` (0 failing stage cases). Image ops are swept
+against 2D, 3D, 1D, cube, uint and 3D-uint textures; operand forms are swept
+too: `LDS_DIRECT` (base and Neo) and Neo SDWA/DPP on every VOP1/VOP2/VOPC
+opcode that allows them (188 base / 2475 Neo variants).
+Numeric GPU execution tests against CPU models of the ISA pseudo-code live in
+`tests/gcn_exec_{valu,scalar,mem,mimg,img3d,flat_gfx,flat_cs,sdwa_dpp}_test.cc`. Declines warn once
+via `[gcnspv] UNSUPPORTED`; approximations are recorded in the audit
+(`DELTA_GPU_SHAUDIT`).
+
+How the less obvious families are handled:
+
+- Memory in graphics stages: MUBUF/MTBUF loads read raw storage-buffer
+  bindings (one per distinct V#, up to the device's dynamic storage buffers,
+  at most 16, one fewer when the draw runs FLAT); stores and atomics write a
+  staged copy of the guest bytes that the renderer publishes after the draw,
+  changed dwords only. A pixel quad's helper lanes skip every side effect.
+  Bytes past `kRawBufWindow` of a written binding are not writable.
+- FLAT runs in every stage. Compute resolves the 64-bit address through the
+  dispatch's guest address map (the CS mirror ranges). A vertex, geometry or
+  pixel shader uses the draw's map, bound at the last raw-buffer binding: the
+  renderer stages windows of guest memory into one device-addressable buffer
+  (the 64 KiB chunks at and after each pointer in the VS/PS user data, the
+  chunks around addresses earlier draws missed, and the bytes of the draw's
+  read-only buffers when FLAT writes), points the map at the draw's written
+  buffer views for their bytes, and publishes the changed dwords afterwards.
+  So buffer and FLAT accesses of one draw see each other's writes. An
+  address in no window reads 0 and drops stores, as unmapped memory does,
+  and is reported: later draws get a window there (so the first draw to
+  touch such memory misses). The map needs `bufferDeviceAddress`; without it
+  a FLAT draw declines.
+- Atomics: buffer and FLAT atomics (32- and 64-bit) in every stage, image
+  atomics (32-bit) in CS and PS. Without Int64 atomics the 64-bit forms run under
+  lock words (GDS in compute; words past the staged bytes, or beside the
+  FLAT windows, in graphics). 64-bit image atomics decline: no GFX7 image
+  format holds one.
+- MTBUF and `buffer_*_format_*` convert every data/number format both ways.
+- MIMG samples, gathers and loads in every stage, compute included
+  (implicit-LOD forms derive their LOD from the lane's quad).
+- 64-bit floats (`translate_f64.cc`): the VOP1/VOP3 f64 ops run on host
+  `Float64` when the device has `shaderFloat64` (`HostFloat64()`), and on an
+  exact software implementation over 32-bit integers otherwise (one fused
+  multiply-add with a single rounding underlies add/mul/fma; ldexp, the
+  conversions, rounding, frexp, min/max, class and the output modifiers are
+  bit operations on both paths). `v_rcp/rsq/sqrt_f64` approximate on the
+  hardware; here they are within an ulp or two (the emulated reciprocal is
+  correctly rounded, which the LLVM division sequence relies on). The 64-bit
+  compares (VOPC f64/i64/u64, `v_cmp_class_f64`, and their VOP3 forms) read
+  the register pair. 64-bit operands give constants their 64-bit meaning: a
+  float inline constant is the double, an integer one is sign-extended, and
+  a literal is the high dword of a double (sign/zero-extended for i64/u64);
+  VOP3 neg/abs act on bit 63.
+- `v_div_scale`/`v_div_fmas`/`v_div_fixup` (f32, f64, Neo f16) follow the
+  ISA pseudocode with three corrections that the LLVM division sequence
+  needs to come out correctly rounded: `v_div_fmas` scales by 2^±64 (f64:
+  2^±128) chosen by the magnitude of S2 (hardware-observed); for a huge
+  denominator with a denormal quotient `v_div_scale` scales the denominator
+  down, not up; `v_div_fixup` returns ±inf for the NaN of an overflowed
+  quotient and ±0 (not the smallest denormal) on underflow. The f32 sequence
+  passes through f32 denormals that LLVM enables with `s_setreg`; that mode
+  switch is not modelled, so such quotients follow the host's f32 denormal
+  behaviour.
+- The `_clamp` and `_legacy` transcendentals and `v_min/max_legacy_f32`
+  follow the ISA exactly, including the DX9 NaN rule and
   `ClampInfToFltMax` / `ConvertInfToZero` touching only infinities.
 - Output modifiers (OMOD) on integer results and on VOPC lane masks are
-  *ignored*, which is what the hardware does, so not a gap.
-- LDS in a **graphics** stage is backed by `Private` storage, one array per
-  invocation, because SPIR-V allows `Workgroup` only in a compute (or task/mesh)
-  shader. This is exact for per-lane addressing, which is all a fragment shader
-  can legally express in Vulkan, and all the Orbis compiler emits here: a spill,
-  addressed by `v_mbcnt_{lo,hi}(-1)`, i.e. the lane's own slot. Genuine
-  cross-lane LDS in a graphics stage has no lowering and still declines by
-  construction, as do DS atomics (Vulkan forbids atomics on a `Private` pointer)
-  and any access to the **global** data share (DS word 0 bit 17). Recorded as
-  `ds.private` in the audit, since the translator cannot prove the addressing is
-  per-lane.
-- Buffer/image atomics, `s_getreg`/`s_setreg`: not modelled.
-- MTBUF moves raw dwords (exact for 32-bit formats and matched load/store
-  round trips; packed-format conversion is not applied).
-- Tessellation (HS/DS) and real guest GS stages are not implemented (no title
-  exercising them yet). The GS slot is used by the fixed RECTLIST expansion.
-- Indirect descriptors: cbuffers whose V# is itself loaded from a table at
-  runtime resolve through user data only (`ShaderCbuf.ud_sgpr`).
+  ignored, which is what the hardware does.
+- `s_getreg`/`s_setreg` model the hardware registers a shader can read;
+  only MODE and TRAPSTS are writable outside a trap handler.
+- `SPI_PS_INPUT_ENA` seeds the PS input VGPRs (barycentrics, frag coord,
+  face) the guest enabled.
+
+Still declined or approximated:
+
+- DS in a graphics stage: LDS is `Private` storage, one array per
+  invocation (SPIR-V allows `Workgroup` only in compute/task/mesh). Exact
+  for per-lane addressing, which is what the Orbis compiler emits (spills
+  addressed by `v_mbcnt`); recorded as `ds.private` where the translator
+  cannot prove it. DS atomics (no atomics on `Private`), cross-lane LDS, GDS,
+  GWS and ordered count decline in graphics (`ds.graphics`).
+  `gcn_isa_coverage_test` sweeps DS in compute only.
+- `LDS_DIRECT` in a pixel shader declines (`lds_direct.ps`): there the LDS
+  holds the SPI's interpolation parameters, whose layout is not modelled. In
+  compute it reads the group's LDS at M0; in a VS (no LDS) it reads 0.
+- Neo modifier forms the hardware ignores are ignored rather than declined
+  (neg/abs on integer operands, OMOD on integer results and compares, clamp
+  on the ops LLVM's gfx9 tables give no clamp: perm, xad, lshl_add,
+  add_lshl, add3, lshl_or, and_or, or3). `v_swap_b32` with modifiers, and
+  op_sel on the f16 conversions, still decline.
+- Graphics FLAT reaches only its windows (see above); the first draw to
+  touch memory outside them misses. A FLAT address inside a read-only buffer
+  binding whose offset breaks the device's storage-offset alignment keeps
+  its own staged copy, so a buffer load there does not see the draw's FLAT
+  stores.
+- 64-bit DS RMW without a lock word (`ds.64-unlocked`) updates each half
+  atomically: exact unless lanes race on one qword.
+- `v_readlane`/`v_readfirstlane` where a 64-lane wave spans several host
+  subgroups without a sync point (`*.no-sync-point`); 3D depth-compare or
+  gather (`mimg.3d-dref-gather`).
+- Binding limits decline the shader: more distinct T#/S# pairs than
+  `kMaxPsSamplers` (64), raw buffers or constant buffers past the device's
+  binding counts.
+- Tessellation (LS/HS stages) is not implemented. Guest GS (ES + GS + copy
+  shader) is; the GS slot otherwise carries the fixed RECTLIST expansion.
 
 ## References
 

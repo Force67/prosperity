@@ -655,11 +655,21 @@ struct ScalarEval {
           Clear(sdst);
           Clear(sdst + 1);
         }
+      } else if (inst.opcode == 0x30 || inst.opcode == 0x31) {
+        for (u32 i = 0; i < kRegs; i++)  // s_movreld: SGPR[sdst + M0]
+          Clear(i);
       } else {
         Clear(sdst);
         if (Sop1DestIs64(inst.opcode))
           Clear(sdst + 1);
       }
+      return;
+    }
+    // The fork branch stack lives in SGPR[CSP * 4].
+    if ((inst.enc == Enc::kSopk && inst.opcode == 0x11) ||
+        (inst.enc == Enc::kSop2 && inst.opcode == 0x2b)) {
+      for (u32 i = 0; i < 32; i++)
+        Clear(i);
       return;
     }
     if (inst.enc == Enc::kSopk) {
@@ -810,6 +820,11 @@ struct ScalarEval {
       return;
     const Smrd s = DecodeSmrd(inst.raw[0]);
     const bool buffer_load = s.op >= 0x08 && s.op <= 0x0c;
+    if (s.op == 0x1e) {  // s_memtime
+      Clear(s.sdst);
+      Clear(s.sdst + 1);
+      return;
+    }
     if (s.op > 0x04 && !buffer_load)
       return;
     const u32 dwords = buffer_load ? (1u << (s.op - 0x08)) : (1u << s.op);
@@ -1118,12 +1133,20 @@ StepEffects EffectsOf(const Inst& inst) {
         AddSource(e.reads, ssrc0);
       if (op == 0x04 && ssrc0 <= 126)
         e.reads.Set(ssrc0 + 1);
+      if (op == 0x30 || op == 0x31) {  // s_movreld: SGPR[sdst + M0]
+        AddRange(e.writes, 0, ScalarEval::kRegs);
+        return e;
+      }
       AddRange(e.writes, sdst, Sop1DestIs64(op) ? 2 : 1);
       return e;
     }
     case Enc::kSopk: {
       const u32 sdst = (w >> 16) & 0x7F;
-      if ((op >= 0x03 && op <= 0x0e) || op == 0x11 || op == 0x13 || op == 0x15)
+      if (op == 0x11) {  // s_cbranch_i_fork pushes onto SGPR[CSP * 4]
+        AddRange(e.writes, 0, 32);
+        return e;
+      }
+      if ((op >= 0x03 && op <= 0x0e) || op == 0x13 || op == 0x15)
         return e;
       if (op == 0x0f || op == 0x10)
         e.reads.Set(sdst);
@@ -1133,6 +1156,10 @@ StepEffects EffectsOf(const Inst& inst) {
     case Enc::kSop2:
       AddSource(e.reads, w & 0xFF);
       AddSource(e.reads, (w >> 8) & 0xFF);
+      if (op == 0x2b) {  // s_cbranch_g_fork pushes onto SGPR[CSP * 4]
+        AddRange(e.writes, 0, 32);
+        return e;
+      }
       AddRange(e.writes, (w >> 16) & 0x7F, Sop2DestIs64(op) ? 2 : 1);
       return e;
     case Enc::kVop1:
@@ -1162,6 +1189,10 @@ StepEffects EffectsOf(const Inst& inst) {
     case Enc::kSmrd: {
       const Smrd s = DecodeSmrd(w);
       const bool buffer_load = s.op >= 0x08 && s.op <= 0x0c;
+      if (s.op == 0x1e) {  // s_memtime
+        AddRange(e.writes, s.sdst, 2);
+        return e;
+      }
       if (s.op > 0x04 && !buffer_load)
         return e;
       AddRange(e.reads, s.sbase * 2, buffer_load ? 4 : 2);
@@ -1416,11 +1447,12 @@ MimgBindingPlan PlanMimgBindings(const Program& program, const u8* reachable) {
     const u32 op = (w0 >> 18) & 0x7F;
     const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
     const bool sampling = op >= 0x20;
-    const bool storage = op == 0x08 || op == 0x09;
+    const bool storage = MimgIsStorage(op);
     const u32 ssamp = sampling ? ((w1 >> 21) & 0x1F) * 4 : 0xFF;
-    const u32 flags =
-        (((w0 >> 14) & 1) << 0) | (((op == 0x28 || op == 0x2f) ? 1 : 0) << 1) |
-        ((op == 0x47 ? 1 : 0) << 2) | (static_cast<u32>(storage) << 3);
+    const u32 flags = (((w0 >> 14) & 1) << 0) |
+                      (static_cast<u32>(DecodeMimgForm(op).compare) << 1) |
+                      ((op == 0x47 ? 1 : 0) << 2) |
+                      (static_cast<u32>(storage) << 3);
     const u64 key =
         MimgDescriptorKey(srsrc, ssamp, covering_load(srsrc, 8),
                           sampling ? covering_load(ssamp, 4) : 0xFFFE, flags);
@@ -1799,8 +1831,8 @@ void TrackTextures(base::Vector<TImage>& result,
     }
     t.arrayed = (inst.raw[0] & 0x4000) != 0 || t.type == 11;
     t.force_lod_zero = op == 0x47;
-    t.depth_compare = op == 0x28 || op == 0x2f;
-    t.storage = op == 0x08 || op == 0x09;
+    t.depth_compare = DecodeMimgForm(op).compare;
+    t.storage = MimgIsStorage(op);
     if (t.valid) {
       if (kGpuTilehist) {
         static u32 hist[32] = {0};

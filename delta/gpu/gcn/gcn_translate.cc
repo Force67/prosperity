@@ -12,7 +12,12 @@
 #include "gpu/gpu_perf.h"
 #include "ui/shader_activity.h"
 
+#include <cstdlib>
 #include "base/algorithm.h"
+#include "base/containers/hash_map.h"
+#include "base/threading/lock_guard.h"
+#include "base/threading/mutex.h"
+#include "gpu/guest_memory.h"
 #include "base/time/time.h"
 #include "options/options.h"
 #include "profile/profile.h"
@@ -24,6 +29,16 @@ DELTA_OPTION(bool, kDirectGcn, "DELTA_GPU_DIRECT_GCN", false);
 // DELTA_GPU_GCN_VSVGPR_VS=<vs address>: probe this vertex shader; see
 // ProbeVsCapture in gcn_spirv.cc.
 DELTA_OPTION(u64, kVsProbeVs, "DELTA_GPU_GCN_VSVGPR_VS", 0);
+// The same as a string: u64 options saturate at 0x7fffffffffffffff, and a
+// code hash often has the top bit set.
+DELTA_OPTION(const char*, kVsProbeVsHash, "DELTA_GPU_GCN_VSVGPR_VS_HASH", nullptr);
+u64 ProbeKey() {
+  static const u64 kKey = [] {
+    const char* s = kVsProbeVsHash;
+    return s && *s ? std::strtoull(s, nullptr, 0) : u64(kVsProbeVs.get());
+  }();
+  return kKey;
+}
 DELTA_OPTION(u32, kVsProbeVbits, "DELTA_GPU_GCN_VSVGPR_VBITS", 16);
 
 u64 NowNs() {
@@ -34,6 +49,7 @@ u32 g_max_gfx_buffers = kMinGfxBuffers;
 u32 g_push_budget = 128;
 
 u32 g_host_subgroup = kGcnWave;
+bool g_host_float64 = false;
 
 }  // namespace
 
@@ -42,7 +58,32 @@ bool DirectGcnEnabled() {
 }
 
 u64 VsProbeShader() {
-  return kVsProbeVs;
+  return ProbeKey();
+}
+
+bool IsVsProbeShader(u64 addr) {
+  const u64 key = ProbeKey();
+  if (!key || !addr)
+    return false;
+  if (addr == key)
+    return true;
+  // Or the guest code hash the capture records (FNV-1a over dwords up to
+  // s_endpgm): streamed shaders load at a different address every run.
+  static base::HashMap<u64, u64> hashes;
+  static base::Mutex lock;
+  base::LockGuard<base::Mutex> hold(lock);
+  u64& h = hashes[addr];
+  if (!h) {
+    h = 1469598103934665603ull;
+    for (u32 i = 0; i < 8192 && gpu::IsReadableRange(addr + i * 4ull, 4); i++) {
+      const u32 w = reinterpret_cast<const u32*>(addr)[i];
+      h = (h ^ w) * 1099511628211ull;
+      if (w == 0xBF810000u)
+        break;
+    }
+    h |= 1;
+  }
+  return h == (key | 1);
 }
 
 u32 VsProbeVertexBits() {
@@ -71,6 +112,26 @@ u32 HostSubgroupSize() {
 
 void SetHostSubgroupSize(u32 lanes) {
   g_host_subgroup = lanes ? lanes : kGcnWave;
+}
+
+bool HostFloat64() {
+  return g_host_float64;
+}
+
+void SetHostFloat64(bool supported) {
+  g_host_float64 = supported;
+}
+
+namespace {
+bool g_host_int64_atomics = true;
+}  // namespace
+
+bool HostInt64Atomics() {
+  return g_host_int64_atomics;
+}
+
+void SetHostInt64Atomics(bool supported) {
+  g_host_int64_atomics = supported;
 }
 
 Recompiled Recompile(const u32* vs_code,

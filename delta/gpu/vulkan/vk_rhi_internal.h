@@ -315,6 +315,7 @@ class VulkanDevice final : public rhi::Device {
                  VkDescriptorImageInfo& image,
                  VkDescriptorBufferInfo& buffer) const;
   u32 FindMemoryType(u32 bits, VkMemoryPropertyFlags want) const;
+  u32 FindRebarMemoryType(u32 bits) const;
   VkPipelineStageFlags ShaderStages() const { return shader_stages_; }
 
   NativeDevice native;

@@ -37,6 +37,7 @@
 namespace {
 DELTA_OPTION(u32, kMaxRenderTargets, "DELTA_GPU_RT_MAX", 256);
 DELTA_OPTION(int, kClearTrace, "DELTA_GPU_CLEARTRACE", 0);
+DELTA_OPTION(bool, kStencilFirst, "DELTA_GPU_STENCIL_FIRST", true);
 DELTA_OPTION(bool, kLazyClear, "DELTA_GPU_LAZYCLEAR", true);
 DELTA_OPTION(bool, kClearRed, "DELTA_GPU_CLEARRED", false);
 DELTA_OPTION(bool, kForceClear, "DELTA_GPU_CLEARCOLOR", false);
@@ -772,6 +773,10 @@ u64 ResolveSampledStencil(u64 addr) {
     if (depth.stencil_base == addr && depth.last_frame > -1000)
       return base;
   return 0;
+}
+
+u64 StencilSurfaceAt(u64 addr) {
+  return kStencilFirst ? ResolveSampledStencil(addr) : 0;
 }
 
 rhi::TextureView* StencilSampledView(DepthTarget& depth) {

@@ -5,6 +5,7 @@
 
 #include "base/arch.h"
 
+#include "base/containers/hash_map.h"
 #include "base/containers/vector.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/rhi/device.h"
@@ -75,6 +76,8 @@ struct UploadRings {
   u64 sbo_stride = kRawBufWindow;
   base::Vector<u32> sbo_written;
   BufferBindGroups raw_bindings[kRawBufBindings + 1]{};
+  // Layouts with written bindings, by count | written_mask << 8.
+  base::HashMap<u32, rhi::BindGroupLayout*> raw_written_layouts;
   rhi::Buffer* sbo_zero = nullptr;
 
   rhi::Buffer* lds_buf = nullptr;
@@ -96,7 +99,8 @@ rhi::BindGroupLayout* GetCbufLayout(u32 count);
 rhi::BindGroup* GetCbufBindGroup(u32 count);
 bool EnsureRawBufferRing();
 bool EnsureRawBufferZero();
-rhi::BindGroupLayout* GetRawBufferLayout(u32 count);
+// `written_mask`: bindings a shader writes, declared writable.
+rhi::BindGroupLayout* GetRawBufferLayout(u32 count, u32 written_mask = 0);
 rhi::BindGroup* GetRawBufferBindGroup(u32 count);
 bool EnsureLdsScratch();
 bool AllocateTextureUpload(u32 slot,

@@ -36,6 +36,7 @@
 namespace {
 DELTA_OPTION(bool, kDoCull, "DELTA_GPU_CULL", false);
 DELTA_OPTION(bool, kDepthClamp, "DELTA_GPU_DEPTHCLAMP", false);
+DELTA_OPTION(bool, kDepthBias, "DELTA_GPU_DEPTHBIAS", true);
 DELTA_OPTION(u64, kGpuPipetrace, "DELTA_GPU_PIPETRACE", 0);
 DELTA_OPTION(bool, kNoMaskDiag, "DELTA_GPU_NOMASK", false);
 DELTA_OPTION(bool, kNoRectGs, "DELTA_GPU_NORECTGS", false);
@@ -205,6 +206,14 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
                           ? d.stencil_refmask_bf
                           : 0);
   key = HashWord(key, d.num_vattrs);
+  if (d.depth_base) {
+    u32 bias[3];
+    std::memcpy(bias, &d.depth_bias_constant, 4);
+    std::memcpy(bias + 1, &d.depth_bias_slope, 4);
+    std::memcpy(bias + 2, &d.depth_bias_clamp, 4);
+    key = HashWord(key, bias[0] | u64(bias[1]) << 32);
+    key = HashWord(key, bias[2]);
+  }
   for (u32 i = 0; i < d.num_texs && i < kMaxTex; i++)
     key = HashWord(key, (d.texs[i].is_3d ? 1u : 0u) | (d.texs[i].is_1d ? 2u : 0u));
   key = HashWord(key, d.target_mask);
@@ -234,9 +243,12 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
     return nullptr;
   const u32 vertex_stage = mesh ? rhi::kStageMesh : rhi::kStageVertex;
   rp.textured = !d.recomp->ps_texs.empty() || !d.recomp->vs_texs.empty();
+  const auto storage = [](const gcn::ShaderTex& tex) { return tex.storage; };
   const bool has_storage =
       base::AnyOf(d.recomp->ps_texs.begin(), d.recomp->ps_texs.end(),
-                  [](const gcn::ShaderTex& tex) { return tex.storage; });
+                  storage) ||
+      base::AnyOf(d.recomp->vs_texs.begin(), d.recomp->vs_texs.end(),
+                  storage);
   const size_t n_tex = d.recomp->ps_texs.size() + d.recomp->vs_texs.size();
   rp.bindless = d.recomp->bindless;
   rp.multi_tex = rp.bindless || n_tex > 1 || has_storage ||
@@ -253,7 +265,9 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
     const u32 n_bind = static_cast<u32>(base::Min(n_tex, size_t(kMaxTex)));
     for (u32 i = 0; i < n_bind; i++) {
       const bool is_vs = i >= d.recomp->ps_texs.size();
-      const bool storage = !is_vs && d.recomp->ps_texs[i].storage;
+      const bool storage =
+          is_vs ? d.recomp->vs_texs[i - d.recomp->ps_texs.size()].storage
+                : d.recomp->ps_texs[i].storage;
       desc.bindings.push_back({i,
                                storage ? rhi::BindingType::kStorageTexture
                                        : rhi::BindingType::kSampledTexture,
@@ -282,7 +296,17 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
         return nullptr;
       rp.raw_count = base::Max(rp.raw_count, buffer.binding + 1);
       rp.raw_mask |= 1u << buffer.binding;
+      if (buffer.written)
+        rp.raw_written_mask |= 1u << buffer.binding;
     }
+  }
+  // FLAT's guest address map: a read-only raw binding the draw fills.
+  if (const int guest = d.recomp->guest_memory_binding; guest >= 0) {
+    if (static_cast<u32>(guest) >= g_ring.sbo_count ||
+        !Device().caps().buffer_address)
+      return nullptr;
+    rp.raw_count = base::Max(rp.raw_count, static_cast<u32>(guest) + 1);
+    rp.raw_mask |= 1u << guest;
   }
   rp.shared_lds = d.recomp->shared_lds && EnsureLdsScratch();
   rhi::BindGroupLayout* cbuf_layout =
@@ -295,7 +319,8 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
   layout.groups = {set0, cbuf_layout};
   if (rp.raw_count || rp.shared_lds || mesh) {
     auto* raw_layout =
-        rp.raw_count ? GetRawBufferLayout(rp.raw_count) : g_ring.empty_layout;
+        rp.raw_count ? GetRawBufferLayout(rp.raw_count, rp.raw_written_mask)
+                     : g_ring.empty_layout;
     if (!raw_layout)
       return nullptr;
     layout.groups.push_back(raw_layout);
@@ -340,6 +365,11 @@ RecompPipe* GetRecompPipe(const DrawInfo& d) {
                 : rhi::CullMode::kNone;
   pd.front_ccw = d.front_ccw;
   pd.depth_clamp = kDepthClamp;
+  if (d.depth_base && kDepthBias) {
+    pd.depth_bias_constant = d.depth_bias_constant;
+    pd.depth_bias_slope = d.depth_bias_slope;
+    pd.depth_bias_clamp = d.depth_bias_clamp;
+  }
   if (d.depth_base) {
     const bool per_ps = NoZTestForPs(d.ps_addr);
     const bool skip_ztest = kNoZTest || per_ps;

@@ -310,7 +310,53 @@ def step(lane, op, rest, mem, pc=-1):
         return
     fo = lambda: [L.f(x) for x in a[1:]]
     if op in ('s_waitcnt', 's_nop', 's_swappc_b64', 's_setprio',
-              's_sendmsg', 's_dcache_inv'):
+              's_sendmsg', 's_dcache_inv', 's_ttracedata'):
+        return
+    if op.startswith('s_cmp_'):
+        m = re.match(r's_cmp_(\w+?)_([iu])32$', op)
+        x, y = (as_int(L.read(t), m.group(2) == 'i') for t in a[:2])
+        L.scc = int(bool(CMP[m.group(1)](x, y)))
+        return
+    if op == 'v_cvt_pk_u8_f32':
+        # D = S2 with byte S1 replaced by S0 as a saturated, rounded u8.
+        f = L.f(a[1])
+        b = 0 if math.isnan(f) else int(min(max(round(f), 0), 255))
+        sh = (L.read(a[2]) & 3) * 8
+        L.write(a[0], (L.read(a[3]) & ~(0xFF << sh) & 0xFFFFFFFF) | (b << sh))
+        return
+    if op in ('s_cselect_b32', 's_cselect_b64'):
+        k, i, n = L.reg(a[0])
+        pick = a[1] if L.scc else a[2]
+        r = L.reg(pick)
+        if op == 's_cselect_b64':
+            if r:
+                L.s[i], L.s[i + 1] = L.s[r[1]], L.s[r[1] + 1]
+            else:
+                L.s[i], L.s[i + 1] = L.read(pick), 0
+        else:
+            L.write(a[0], L.read(pick))
+        return
+    if op.startswith('buffer_load_format_'):
+        # Vertex data a VS loads itself: the V#'s data/number format.
+        k, i, n = L.reg(a[0])
+        _, vi, _ = L.reg(a[1])
+        _, b, _ = L.reg(a[2])
+        base, stride, _ = L.vdesc(b)
+        w3 = L.s[b + 3]
+        nfmt, dfmt = (w3 >> 12) & 7, (w3 >> 15) & 15
+        # The renderer turns these loads into vertex inputs, one attribute per
+        # load in program order; use what it resolved rather than a V# read
+        # from a table the title may have rewritten since.
+        if pc in L.vload_attr:
+            base, stride, dfmt, nfmt = L.vload_attr[pc]
+        addr = base + extra.get('offset', 0)
+        if 'idxen' in flags:
+            addr += L.v[vi] * stride
+        raw = b''.join(struct.pack('<I', mem.u32(addr + 4 * j)) for j in range(4))
+        vals = decode_attr(raw, 0, dfmt, nfmt)
+        vals = list(vals) + [0.0, 0.0, 0.0, 1.0][len(vals):]
+        for j in range(len(op) - len('buffer_load_format_')):
+            L.v[i + j] = f2u(vals[j]) if nfmt not in (4, 5) else int(vals[j]) & 0xFFFFFFFF
         return
     if op == 's_mov_b32':
         L.write(a[0], L.read(a[1]))
@@ -393,19 +439,21 @@ def step(lane, op, rest, mem, pc=-1):
                 'v_min3_f32', 'v_max3_f32', 'v_min_legacy_f32',
                 'v_max_legacy_f32'):
         x = fo()
+        # GCN's mad/mac round the product before the add (unfused); only
+        # v_fma_f32 is fused.
         r = {'v_add_f32': lambda: x[0] + x[1], 'v_sub_f32': lambda: x[0] - x[1],
              'v_subrev_f32': lambda: x[1] - x[0],
              'v_mul_f32': lambda: x[0] * x[1],
              'v_mul_legacy_f32': lambda: 0.0 if 0.0 in x[:2] else x[0] * x[1],
              'v_max_f32': lambda: max(x[0], x[1]),
              'v_min_f32': lambda: min(x[0], x[1]),
-             'v_mad_f32': lambda: x[0] * x[1] + x[2],
-             'v_mad_legacy_f32': lambda: x[0] * x[1] + x[2],
+             'v_mad_f32': lambda: f32(x[0] * x[1]) + x[2],
+             'v_mad_legacy_f32': lambda: f32(x[0] * x[1]) + x[2],
              'v_fma_f32': lambda: x[0] * x[1] + x[2],
-             'v_madak_f32': lambda: x[0] * x[1] + x[2],
-             'v_madmk_f32': lambda: x[0] * x[2] + x[1],
-             'v_mac_f32': lambda: x[0] * x[1] + L.f(a[0]),
-             'v_mac_legacy_f32': lambda: x[0] * x[1] + L.f(a[0]),
+             'v_madak_f32': lambda: f32(x[0] * x[1]) + x[2],
+             'v_madmk_f32': lambda: f32(x[0] * x[2]) + x[1],
+             'v_mac_f32': lambda: f32(x[0] * x[1]) + L.f(a[0]),
+             'v_mac_legacy_f32': lambda: f32(x[0] * x[1]) + L.f(a[0]),
              'v_med3_f32': lambda: sorted(x[:3])[1],
              'v_min3_f32': lambda: min(x[:3]), 'v_max3_f32': lambda: max(x[:3]),
              'v_min_legacy_f32': lambda: min(x[0], x[1]),
@@ -438,7 +486,7 @@ def step(lane, op, rest, mem, pc=-1):
                 'v_subrev_i32', 'v_mul_lo_u32', 'v_mul_u32_u24', 'v_min_u32',
                 'v_max_u32', 'v_min_i32', 'v_max_i32', 'v_bfe_u32',
                 'v_bfi_b32', 'v_cvt_pkrtz_f16_f32', 'v_mad_u32_u24',
-                'v_bfe_i32'):
+                'v_bfe_i32', 'v_sad_u32', 'v_cvt_pk_u8_f32'):
         x = [L.read(t) for t in a[1:]]
         if op in ('v_add_i32', 'v_sub_i32', 'v_subrev_i32') and len(x) > 2:
             x = x[1:]  # vcc carry-out operand
@@ -458,19 +506,25 @@ def step(lane, op, rest, mem, pc=-1):
              'v_bfe_u32': lambda: (x[0] >> (x[1] & 31)) & ((1 << (x[2] & 31)) - 1),
              'v_bfe_i32': lambda: as_int(((x[0] >> (x[1] & 31)) & ((1 << (x[2] & 31)) - 1)) << (32 - (x[2] & 31)) & 0xFFFFFFFF, True) >> (32 - (x[2] & 31)) if x[2] & 31 else 0,
              'v_bfi_b32': lambda: (x[0] & x[1]) | (~x[0] & x[2]),
+             'v_sad_u32': lambda: abs(x[0] - x[1]) + x[2],
              'v_cvt_pkrtz_f16_f32': lambda: to_half(u2f(x[0])) |
-                 to_half(u2f(x[1])) << 16}[op]()
+                 to_half(u2f(x[1])) << 16,
+             # byte (x[1] & 3) of x[2] = x[0] rounded and clamped to u8
+             'v_cvt_pk_u8_f32': lambda: (x[2] & ~(0xFF << 8 * (x[1] & 3))) |
+                 (min(255, max(0, int(round(u2f(x[0]))) if
+                      math.isfinite(u2f(x[0])) else 0)) << 8 * (x[1] & 3))}[op]()
         L.write(a[0], r)
     elif op in ('v_cvt_f32_u32', 'v_cvt_f32_i32', 'v_cvt_u32_f32',
-                'v_cvt_i32_f32', 'v_cvt_f32_ubyte0', 'v_cvt_f16_f32',
+                'v_cvt_i32_f32', 'v_cvt_f32_ubyte0', 'v_cvt_f32_ubyte1',
+                'v_cvt_f32_ubyte2', 'v_cvt_f32_ubyte3', 'v_cvt_f16_f32',
                 'v_cvt_f32_f16'):
         x = L.read(a[1])
         if op == 'v_cvt_f32_u32':
             r = out_f(float(x))
         elif op == 'v_cvt_f32_i32':
             r = out_f(float(as_int(x, True)))
-        elif op == 'v_cvt_f32_ubyte0':
-            r = out_f(float(x & 0xFF))
+        elif op.startswith('v_cvt_f32_ubyte'):
+            r = out_f(float(x >> 8 * int(op[-1]) & 0xFF))
         elif op == 'v_cvt_f32_f16':
             r = out_f(half(x & 0xFFFF))
         elif op == 'v_cvt_f16_f32':
@@ -580,6 +634,10 @@ def main():
                         'beyond this NDC magnitude (or behind the camera)')
     p.add_argument('--rt-width', type=int,
                    help='only draws into a target this wide')
+    p.add_argument('--draw', type=int, help='only this draw index')
+    p.add_argument('--regs', help='four probed registers, as DELTA_GPU_GCN_VSVGPR_LIST')
+    p.add_argument('--vtx', type=lambda x: tuple(int(v, 0) for v in x.split(':')),
+                   help='only vertex indices lo:hi (inclusive)')
     p.add_argument('--max', type=int, default=400,
                    help='invocations to replay, sampled evenly')
     a = p.parse_args()
@@ -599,13 +657,17 @@ def main():
     draws = [d for d in draws if d.get('t') == 'draw' and
              (a.vs is None or int(d['vs']['addr'], 16) == a.vs) and
              any(v.get('data') for v in d['vbufs'])]
+    if a.draw is not None:
+        draws = [d for d in draws if d['draw'] == a.draw]
     if not draws:
         sys.exit('no draws of the probed shader with captured buffers')
     vs_addr = int(draws[0]['vs']['addr'], 16)
     vs_prog = parse_listing(f'{prefix}_sh_{vs_addr:x}.s')
     cb_plan, buf_plan = plan_bindings(vs_prog)
-    probe_regs = (lambda L: [L.s[a.reg - 1000 + j] for j in range(4)]) \
-        if a.reg >= 1000 else (lambda L: [L.v[a.reg + j] for j in range(4)])
+    calls_fetch = any(op == 's_swappc_b64' for _, op, _ in vs_prog)
+    regs = ([int(x, 0) for x in a.regs.split(',')] if a.regs
+            else [a.reg + j for j in range(4)])
+    probe_regs = lambda L: [L.s[r - 1000] if r >= 1000 else L.v[r] for r in regs]
     total = bad = 0
     ndc = []
     shown = 0
@@ -616,6 +678,11 @@ def main():
             mem.add(c['base'], c.get('data', ''))
         for b in d['bufs']:
             mem.add(b['base'], b.get('data', ''))
+        # A VS that loads its own vertex data (no fetch shader) reads the
+        # vertex buffers through V#s like any other buffer.
+        for v in d['vbufs']:
+            if v.get('data'):
+                mem.add(v['base'], v['data'])
         cbufs = [None] * 64
         for c in d['cbufs']:
             cbufs[c['i']] = (int(c['base'], 16),)
@@ -623,19 +690,33 @@ def main():
         for b in d['bufs']:
             bufs[b['i']] = (int(b['base'], 16), b.get('stride', 0))
         fetch_addr = ud[0] | (ud[1] & 0xFFFF) << 32
-        fetch_prog = parse_listing(f'{prefix}_sh_{fetch_addr:x}.s')
+        fetch_prog = (parse_listing(f'{prefix}_sh_{fetch_addr:x}.s')
+                      if calls_fetch else [])
         return d, ud, mem, cbufs, bufs, fetch_prog
 
-    def replay(ctx, inst, vtx):
+    def replay(ctx, inst, vtx, s2=None):
         d, ud, mem, cbufs, bufs, fetch_prog = ctx
         L = Lane(mem, a.tex)
         L.cb_plan, L.buf_plan = cb_plan, buf_plan
+        L.vload_attr = {}
+        if not calls_fetch:
+            vb = {v['i']: v for v in d['vbufs']}
+            attrs = sorted(d['vattrs'], key=lambda x: x['location'])
+            loads = [pc for pc, op, _ in vs_prog
+                     if op.startswith('buffer_load_format_')]
+            for pc, at in zip(loads, attrs):
+                v = vb[at['binding']]
+                L.vload_attr[pc] = (int(v['base'], 16) + at['offset'],
+                                    v['stride'], at['dfmt'], at['nfmt'])
         L.cbufs, L.bufs = cbufs, bufs
         for i, x in enumerate(ud):
             L.s[i] = x
+        if s2 is not None and ud[2] in (0xB5E715E7, 0xB5E7E47E):
+            L.s[2] = s2
         L.s[126] = 1
         L.v[0], L.v[1], L.v[3] = vtx, inst, inst
-        fetch_into(L, fetch_prog, d, mem)
+        if calls_fetch:
+            fetch_into(L, fetch_prog, d, mem)
         cpu = run(vs_prog, L, mem, a.pc, lambda: probe_regs(L))
         if a.pc == 0xFFFF and L.pos:
             cpu = [f2u(x) for x in L.pos]
@@ -647,15 +728,29 @@ def main():
 
     # Draws that share tags overwrote each other's slots: a slot matches when
     # any of them reproduces it.
+    # A GPU-resolved indirect draw carries the start-instance or base-vertex
+    # sentinel in its user SGPR; the probe tag holds the substituted value, so
+    # such a draw is a candidate for every tag with its other half.
+    SENTINELS = (0xB5E715E7, 0xB5E7E47E)
     groups = {}
+    wild = []
     for d in draws:
         ud = [int(x, 16) for x in d['vs_user_data']]
-        groups.setdefault((ud[2], ud[12]), []).append(d)
+        if ud[2] in SENTINELS:
+            wild.append((ud[12], d))
+        else:
+            groups.setdefault((ud[2], ud[12]), []).append(d)
+    for tags in probe:
+        for t12, d in wild:
+            if tags[1] == t12:
+                groups.setdefault(tags, []).append(d)
     # --rt-width picks which slots to check; every draw sharing their tags
     # stays a candidate, whatever pass it belongs to.
     work = [(tags, key, gpu) for tags, ds in groups.items()
             if a.rt_width is None or any(d['rt_w'] == a.rt_width for d in ds)
             for key, gpu in sorted(probe.get(tags, {}).items())]
+    if a.vtx:
+        work = [item for item in work if a.vtx[0] <= item[1][1] <= a.vtx[1]]
     if a.outliers is not None:
         def far(gpu):
             x, y, z, w = (u2f(v) for v in gpu)
@@ -666,7 +761,7 @@ def main():
     for tags, (inst, vtx), gpu in work[::max(1, len(work) // a.max)]:
         best = None
         for d in groups[tags]:
-            cpu, L = replay(prepare(d), inst, vtx)
+            cpu, L = replay(prepare(d), inst, vtx, tags[0])
             missing_mem |= L.mem.missing
             if cpu is None:
                 continue

@@ -102,6 +102,7 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
   rhi::BufferDesc desc;
   desc.size = kBlockBytes;
   desc.usage = rhi::kBufferVertex;
+  // Written once, then read by draws for many frames: keep it in VRAM.
   desc.memory = rhi::MemoryKind::kUploadDevice;
   desc.name = "guest buffer cache";
   Block block;

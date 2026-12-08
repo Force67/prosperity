@@ -49,13 +49,15 @@ u64 VbRingBytes() {
 
 namespace {
 
-// Shaders read the rings straight from the mapping, so they want resizable-BAR
-// VRAM; the CPU only ever writes them, front to back.
-rhi::Buffer* HostBuffer(u64 bytes,
-                        u32 usage,
-                        const char* name,
-                        u8** map,
-                        rhi::MemoryKind memory = rhi::MemoryKind::kUploadDevice) {
+// Rings the GPU reads during draws live in CPU-writable VRAM when the device
+// has resizable BAR; copy sources stay in system RAM since a copy reads them
+// only once. Either way the mapping is write-combined: never read through it.
+rhi::Buffer* HostBuffer(
+    u64 bytes,
+    u32 usage,
+    const char* name,
+    u8** map,
+    rhi::MemoryKind memory = rhi::MemoryKind::kUploadDevice) {
   rhi::BufferDesc desc;
   desc.size = bytes;
   desc.usage = usage;
@@ -110,6 +112,8 @@ bool CreateUploadRings() {
   gpu::gcn::SetMaxGfxBuffers(g_ring.sbo_count);
   gpu::gcn::SetPushBudget(caps.max_push_constant_bytes);
   gpu::gcn::SetHostSubgroupSize(caps.subgroup_size);
+  gpu::gcn::SetHostFloat64(caps.shader_float64);
+  gpu::gcn::SetHostInt64Atomics(caps.buffer_int64_atomics);
   BASE_LOGI("gpuvk", "subgroup: {} lanes{}", caps.subgroup_size,
             gpu::gcn::WaveSplitsAcrossSubgroups()
                 ? " (a GCN wave spans several)"
@@ -298,21 +302,22 @@ bool EnsureRawBufferRing() {
   return true;
 }
 
-rhi::BindGroupLayout* GetRawBufferLayout(u32 count) {
+rhi::BindGroupLayout* GetRawBufferLayout(u32 count, u32 written_mask) {
   if (!count || count > g_ring.sbo_count)
     return nullptr;
+  written_mask &= (1u << count) - 1;
   auto& groups = g_ring.raw_bindings[count];
-  if (!groups.layout) {
-    const auto& caps = Device().caps();
+  rhi::BindGroupLayout*& layout =
+      written_mask ? g_ring.raw_written_layouts[count | written_mask << 8]
+                   : groups.layout;
+  if (!layout) {
     rhi::BindGroupLayoutDesc desc;
     for (u32 i = 0; i < count; ++i)
       desc.bindings.push_back({i, rhi::BindingType::kStorageBufferDynamic,
-                               rhi::kStageVertex | rhi::kStageFragment |
-                                   (caps.mesh_shader ? rhi::kStageMesh : 0u),
-                               true});
-    groups.layout = Device().CreateBindGroupLayout(desc);
+                               GraphicsStages(), !((written_mask >> i) & 1)});
+    layout = Device().CreateBindGroupLayout(desc);
   }
-  return groups.layout;
+  return layout;
 }
 
 rhi::BindGroup* GetRawBufferBindGroup(u32 count) {
@@ -368,9 +373,8 @@ bool AllocateTextureUpload(u32 slot,
     capacity *= 2;
   }
   TextureUploadBlock block;
-  block.buffer =
-      HostBuffer(capacity, rhi::kBufferCopySrc, "texture upload", &block.map,
-                 rhi::MemoryKind::kUpload);
+  block.buffer = HostBuffer(capacity, rhi::kBufferCopySrc, "texture upload",
+                            &block.map, rhi::MemoryKind::kUpload);
   if (!block.buffer)
     return false;
   block.capacity = capacity;

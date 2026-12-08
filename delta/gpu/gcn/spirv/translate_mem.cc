@@ -27,7 +27,6 @@ DELTA_OPTION(float, kDebugUv, "DELTA_GPU_DEBUGUV", 0.f);
 namespace {
 DELTA_OPTION(int, kPsTexBind, "DELTA_GPU_PSTEX", 0);
 DELTA_OPTION(int, kIdxStride, "DELTA_GPU_IDXSTRIDE", 0);
-DELTA_OPTION(bool, kAtomic64, "DELTA_GPU_RDNA_ATOMIC64", true);
 }  // namespace
 
 namespace gpu::gcn {
@@ -40,8 +39,17 @@ Id SsboPtr(Translator& t, Id var, Id dword_idx) {
 Id SsboLoad(Translator& t, Id var, Id dword_idx) {
   return t.m.Load(t.t_u, SsboPtr(t, var, dword_idx));
 }
-Id GfxSsboLoad(Translator& t, Id var, Id dword_idx) {
+// Dwords of guest data a graphics buffer binding holds: a written binding
+// carries its lock words after them.
+Id GfxSsboDwords(Translator& t, Id var) {
   const Id count = t.m.Emit(spv::Op::OpArrayLength, t.t_u, {var, 0});
+  if (!t.gfx_written_vars.count(var))
+    return count;
+  return t.Sub(t.UMax(count, t.U32(kGfxWriteTailDwords)),
+               t.U32(kGfxWriteTailDwords));
+}
+Id GfxSsboLoad(Translator& t, Id var, Id dword_idx) {
+  const Id count = GfxSsboDwords(t, var);
   const Id index = t.UMin(dword_idx, t.Sub(count, t.U32(1)));
   return t.SelectB(t.Ult(dword_idx, count), SsboLoad(t, var, index), t.U32(0));
 }
@@ -73,9 +81,12 @@ Id CsSsboBound(Translator& t, StageContext& sc, u32 binding) {
                t.U32((1u << kBoundBiasShift) - 1));
 }
 
-Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
-  if (!CsBindingValid(sc, binding))
-    return t.U32(0);
+// The dword of the binding a guest dword index lands on: clamped into the
+// bound and shifted by the view's alignment bias.
+static Id CsSsboIndex(Translator& t,
+                      StageContext& sc,
+                      u32 binding,
+                      Id dword_idx) {
   if (sc.cs_bounds_var && binding < 48) {
     const Id word = CsSsboBoundWord(t, sc, binding);
     const Id bound = t.And(word, t.U32((1u << kBoundBiasShift) - 1));
@@ -87,10 +98,57 @@ Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
     dword_idx = t.SelectB(t.IsNonZero(bound),
                           t.UMin(dword_idx, t.Sub(bound, t.U32(1))), dword_idx);
   }
-  return SsboPtr(t, sc.cs_ssbo[binding], dword_idx);
+  return dword_idx;
+}
+
+Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
+  if (!CsBindingValid(sc, binding))
+    return t.U32(0);
+  return SsboPtr(t, sc.cs_ssbo[binding], CsSsboIndex(t, sc, binding, dword_idx));
+}
+
+// A 64-bit view of a binding for the _x2 atomics: a second variable on the
+// same descriptor. The qword is the aligned pair holding `dword_idx`.
+static Id CsSsbo64Ptr(Translator& t,
+                      StageContext& sc,
+                      u32 binding,
+                      Id dword_idx) {
+  t.m.Capability(spv::Capability::Int64);
+  const Id u64 = t.m.TypeInt(64, false);
+  Id& var = sc.cs_ssbo64[binding];
+  if (!var) {
+    const Id run = t.m.TypeRuntimeArray(u64);
+    t.m.Decorate(run, spv::Decoration::ArrayStride, {8});
+    const Id block = t.m.TypeStruct({run});
+    t.m.Decorate(block, spv::Decoration::Block);
+    t.m.MemberDecorate(block, 0, spv::Decoration::Offset, {0});
+    var = t.m.Variable(t.m.TypePointer(spv::StorageClass::StorageBuffer, block),
+                       spv::StorageClass::StorageBuffer);
+    t.m.Decorate(var, spv::Decoration::DescriptorSet, {0});
+    t.m.Decorate(var, spv::Decoration::Binding, {binding});
+    t.m.Name(var, "buf64_" + base::ToString(binding));
+  }
+  const Id idx = t.Shr(CsSsboIndex(t, sc, binding, dword_idx), t.U32(1));
+  return t.m.AccessChain(t.m.TypePointer(spv::StorageClass::StorageBuffer, u64),
+                         var, {t.U32(0), idx});
 }
 bool MubufAtomic(u32 op) {
-  return (op >= 0x30 && op <= 0x40) || (op >= 0x50 && op <= 0x5f);
+  AtomicOp kind;
+  bool wide;
+  return DecodeVmemAtomic(op, &kind, &wide);
+}
+
+// buffer_wbinvl1 / buffer_wbinvl1_vol: the L1 write-back/invalidate. Host
+// caches are coherent at the memory-model level, so this is a device-scope
+// barrier ordering the wave's buffer and image accesses around it.
+static bool MubufCacheOp(u32 op) {
+  return op == 0x70 || op == 0x71;
+}
+
+void EmitBufferCacheInvalidate(Translator& t) {
+  t.m.EmitVoid(spv::Op::OpMemoryBarrier,
+               {t.U32(static_cast<u32>(spv::Scope::Device)),
+                t.U32(0x8 | 0x40 | 0x800)});
 }
 
 Id CsSsboLoad(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
@@ -255,6 +313,9 @@ Id LoadSubDword(Translator& t,
 
 struct BufferFormat {
   Id dfmt_known, nfmt, bytes, bits, is32, integer, ncomp, umax, smax;
+  // 10_11_11 / 11_11_10 / 10_10_10_2 / 2_10_10_10: every component in one
+  // dword, at the offsets and widths below (x in the low byte).
+  Id packed, packed_widths, packed_offsets;
 };
 
 constexpr u32 FormatLut(std::initializer_list<base::Pair<u32, u32>> v) {
@@ -268,13 +329,32 @@ constexpr u32 kFormatWidth = FormatLut({{1, 1},
                                         {3, 1},
                                         {4, 3},
                                         {5, 2},
+                                        {6, 3},
+                                        {7, 3},
+                                        {8, 3},
+                                        {9, 3},
                                         {10, 1},
                                         {11, 3},
                                         {12, 2},
                                         {13, 3},
                                         {14, 3}});
-constexpr u32 kFormatComps =
-    FormatLut({{3, 1}, {5, 1}, {10, 3}, {11, 1}, {12, 3}, {13, 2}, {14, 3}});
+constexpr u32 kFormatComps = FormatLut({{3, 1},
+                                        {5, 1},
+                                        {6, 2},
+                                        {7, 2},
+                                        {8, 3},
+                                        {9, 3},
+                                        {10, 3},
+                                        {11, 1},
+                                        {12, 3},
+                                        {13, 2},
+                                        {14, 3}});
+// Component widths and bit offsets of the packed formats, named MSB first:
+// 10_11_11 holds x in [10:0], y in [21:11], z in [31:22].
+constexpr u32 kPackedWidths[4] = {0x000a0b0b, 0x000b0b0a, 0x0a0a0a02,
+                                  0x020a0a0a};
+constexpr u32 kPackedOffsets[4] = {0x00160b00, 0x00150a00, 0x160c0200,
+                                   0x1e140a00};
 
 BufferFormat DecodeBufferFormat(Translator& t, Id dfmt, Id nfmt) {
   BufferFormat f;
@@ -285,7 +365,18 @@ BufferFormat DecodeBufferFormat(Translator& t, Id dfmt, Id nfmt) {
   f.bytes = t.SelectB(f.dfmt_known, t.Shr(t.Shl(t.U32(1), width), t.U32(1)),
                       t.U32(4));
   f.bits = t.Shl(f.bytes, t.U32(3));
-  f.is32 = t.Eq(f.bytes, t.U32(4));
+  const Id packed_index = t.Sub(dfmt, t.U32(6));
+  f.packed = t.Ult(packed_index, t.U32(4));
+  f.packed_widths = t.U32(kPackedWidths[3]);
+  f.packed_offsets = t.U32(kPackedOffsets[3]);
+  for (u32 k = 0; k < 3; k++) {
+    const Id is = t.Eq(packed_index, t.U32(k));
+    f.packed_widths = t.SelectB(is, t.U32(kPackedWidths[k]), f.packed_widths);
+    f.packed_offsets =
+        t.SelectB(is, t.U32(kPackedOffsets[k]), f.packed_offsets);
+  }
+  f.is32 = t.LAnd(t.Eq(f.bytes, t.U32(4)),
+                  t.m.Emit(spv::Op::OpLogicalNot, t.t_bool, {f.packed}));
   f.integer = t.m.Emit(spv::Op::OpLogicalOr, t.t_bool,
                        {t.Eq(nfmt, t.U32(4)), t.Eq(nfmt, t.U32(5))});
   f.ncomp = t.Add(t.And(t.Shr(t.U32(kFormatComps), shift), t.U32(3)), t.U32(1));
@@ -298,6 +389,107 @@ BufferFormat DecodeBufferFormat(Translator& t, Id dfmt, Id nfmt) {
   return f;
 }
 
+// Where component `i` lives: its byte address (the dword is at >> 2), the
+// bit offset in that dword and its width.
+struct FormatField {
+  Id at, shift, bits;
+};
+FormatField FieldOf(Translator& t, const BufferFormat& f, Id byte_off, u32 i) {
+  const Id plain_at = t.Add(byte_off, t.Mul(f.bytes, t.U32(i)));
+  FormatField c;
+  c.at = t.SelectB(f.packed, byte_off, plain_at);
+  const Id plain_shift =
+      t.SelectB(f.is32, t.U32(0), t.Shl(t.And(plain_at, t.U32(3)), t.U32(3)));
+  c.shift = t.SelectB(
+      f.packed, t.And(t.Shr(f.packed_offsets, t.U32(8 * i)), t.U32(0xFF)),
+      plain_shift);
+  c.bits = t.SelectB(
+      f.packed, t.And(t.Shr(f.packed_widths, t.U32(8 * i)), t.U32(0xFF)),
+      f.bits);
+  return c;
+}
+
+// Mantissa width and sign of the float stored in a `bits`-wide field: 16 is
+// a half, 11 and 10 the unsigned e5m6 / e5m5 of the packed formats.
+Id SmallFloatMantissa(Translator& t, Id bits) {
+  return t.SelectB(t.Eq(bits, t.U32(11)), t.U32(6),
+                   t.SelectB(t.Eq(bits, t.U32(10)), t.U32(5), t.U32(10)));
+}
+Id SmallFloatSigned(Translator& t, Id bits) {
+  return t.m.Emit(spv::Op::OpLogicalNot, t.t_bool,
+                  {t.m.Emit(spv::Op::OpLogicalOr, t.t_bool,
+                            {t.Eq(bits, t.U32(11)), t.Eq(bits, t.U32(10))})});
+}
+
+// A 5-bit-exponent float (bias 15, `mant` fraction bits, optional sign above
+// the exponent) widened to f32 bits, exactly: denormals normalise, inf and
+// NaN keep their payload.
+Id SmallFloatToF32(Translator& t, Id raw, Id mant, Id is_signed) {
+  const Id exp = t.And(t.Shr(raw, mant), t.U32(31));
+  const Id frac = t.And(raw, t.Sub(t.Shl(t.U32(1), mant), t.U32(1)));
+  const Id sign = t.SelectB(
+      is_signed, t.Shl(t.And(t.Shr(raw, t.Add(mant, t.U32(5))), t.U32(1)),
+                       t.U32(31)),
+      t.U32(0));
+  const Id up = t.Sub(t.U32(23), mant);
+  const Id normal = t.Or(t.Shl(t.Add(exp, t.U32(112)), t.U32(23)),
+                         t.Shl(frac, up));
+  const Id special = t.Or(t.U32(0x7f800000), t.Shl(frac, up));
+  const Id top = t.m.ExtInst(t.t_u, GLSLstd450FindUMsb, {frac});
+  const Id denormal =
+      t.Or(t.Shl(t.Sub(t.Add(top, t.U32(113)), mant), t.U32(23)),
+           t.And(t.Shl(frac, t.Sub(t.U32(23), top)), t.U32(0x7fffff)));
+  Id v = t.SelectB(t.Eq(exp, t.U32(31)), special, normal);
+  v = t.SelectB(t.IsZero(exp),
+                t.SelectB(t.IsZero(frac), t.U32(0), denormal), v);
+  return t.Or(v, sign);
+}
+
+// f32 bits narrowed to such a float, rounding to nearest even. Overflow
+// becomes infinity; an unsigned target takes negatives (and -inf) to 0.
+Id F32ToSmallFloat(Translator& t, Id x, Id mant, Id is_signed) {
+  const Id neg = t.IsNonZero(t.Shr(x, t.U32(31)));
+  const Id exp = t.And(t.Shr(x, t.U32(23)), t.U32(0xff));
+  const Id frac = t.And(x, t.U32(0x7fffff));
+  const Id drop = t.Sub(t.U32(23), mant);
+  const Id inf = t.Shl(t.U32(31), mant);
+  const Id nan_frac = t.Shr(frac, drop);
+  const Id nan = t.Or(inf, t.SelectB(t.IsZero(nan_frac), t.U32(1), nan_frac));
+  const auto round = [&](Id base, Id rem, Id shift) {
+    const Id half = t.Shl(t.U32(1), t.Sub(shift, t.U32(1)));
+    const Id up = t.m.Emit(
+        spv::Op::OpLogicalOr, t.t_bool,
+        {t.Ult(half, rem),
+         t.LAnd(t.Eq(rem, half), t.IsNonZero(t.And(base, t.U32(1))))});
+    return t.Add(base, t.SelectB(up, t.U32(1), t.U32(0)));
+  };
+  const Id normal_base =
+      t.Or(t.Shl(t.Sub(exp, t.U32(112)), mant), t.Shr(frac, drop));
+  const Id normal =
+      round(normal_base,
+            t.And(frac, t.Sub(t.Shl(t.U32(1), drop), t.U32(1))), drop);
+  // e <= 112: below the smallest normal, shift = drop + 113 - e.
+  const Id shift = t.Sub(t.Add(drop, t.U32(113)), exp);
+  const Id full = t.Or(frac, t.U32(0x800000));
+  const Id small_shift = t.UMin(shift, t.U32(31));
+  const Id denormal = t.SelectB(
+      t.Ult(t.U32(24), shift), t.U32(0),
+      round(t.Shr(full, small_shift),
+            t.And(full, t.Sub(t.Shl(t.U32(1), small_shift), t.U32(1))),
+            small_shift));
+  Id v = t.SelectB(t.Ult(t.U32(112), exp), normal, denormal);
+  v = t.SelectB(t.Ult(t.U32(142), exp), inf, v);
+  v = t.SelectB(t.Eq(exp, t.U32(255)),
+                t.SelectB(t.IsZero(frac), inf, nan), v);
+  const Id is_nan = t.LAnd(t.Eq(exp, t.U32(255)), t.IsNonZero(frac));
+  const Id sign_bit = t.Shl(t.U32(1), t.Add(mant, t.U32(5)));
+  return t.SelectB(
+      is_signed, t.Or(v, t.SelectB(neg, sign_bit, t.U32(0))),
+      t.SelectB(t.LAnd(neg, t.m.Emit(spv::Op::OpLogicalNot, t.t_bool,
+                                     {is_nan})),
+                t.U32(0), v));
+}
+
 template <typename LoadWord>
 Id FormattedComponentWith(Translator& t,
                           const BufferFormat& f,
@@ -305,29 +497,32 @@ Id FormattedComponentWith(Translator& t,
                           Id byte_off,
                           u32 i) {
   const auto fbits = [&](Id v) { return t.m.Bitcast(t.t_u, v); };
-  const Id at = t.Add(byte_off, t.Mul(f.bytes, t.U32(i)));
-  const Id word = load_word(t.Shr(at, t.U32(2)));
-  const Id shift =
-      t.SelectB(f.is32, t.U32(0), t.Shl(t.And(at, t.U32(3)), t.U32(3)));
+  const FormatField c = FieldOf(t, f, byte_off, i);
+  const Id word = load_word(t.Shr(c.at, t.U32(2)));
   const Id raw =
-      t.m.Emit(spv::Op::OpBitFieldUExtract, t.t_u, {word, shift, f.bits});
+      t.m.Emit(spv::Op::OpBitFieldUExtract, t.t_u, {word, c.shift, c.bits});
   const Id sraw =
       t.m.Bitcast(t.t_u, t.m.Emit(spv::Op::OpBitFieldSExtract, t.t_i,
-                                  {t.m.Bitcast(t.t_i, word), shift, f.bits}));
+                                  {t.m.Bitcast(t.t_i, word), c.shift, c.bits}));
   const Id uf = t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {raw});
   const Id sf =
       t.m.Emit(spv::Op::OpConvertSToF, t.t_f, {t.m.Bitcast(t.t_i, sraw)});
-  const Id half = fbits(t.m.CompositeExtract(
-      t.t_f, t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {raw}), 0));
+  const auto max_of = [&](Id bits) {
+    return t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                    {t.Sub(t.Shl(t.U32(1), bits), t.U32(1))});
+  };
+  const Id umax = max_of(c.bits), smax = max_of(t.Sub(c.bits, t.U32(1)));
+  const Id small = SmallFloatToF32(t, raw, SmallFloatMantissa(t, c.bits),
+                                   SmallFloatSigned(t, c.bits));
   const auto is = [&](u32 k) { return t.Eq(f.nfmt, t.U32(k)); };
-  Id v = fbits(t.FDiv(uf, f.umax));
+  Id v = fbits(t.FDiv(uf, umax));
   v = t.SelectB(
-      is(1), fbits(t.Ext2(GLSLstd450FMax, t.FDiv(sf, f.smax), t.F32(-1.f))), v);
+      is(1), fbits(t.Ext2(GLSLstd450FMax, t.FDiv(sf, smax), t.F32(-1.f))), v);
   v = t.SelectB(is(2), fbits(uf), v);
   v = t.SelectB(is(3), fbits(sf), v);
   v = t.SelectB(is(4), raw, v);
   v = t.SelectB(is(5), sraw, v);
-  v = t.SelectB(is(7), half, v);
+  v = t.SelectB(is(7), small, v);
   v = t.SelectB(f.is32, raw, v);
   const Id missing =
       i == 3 ? t.SelectB(f.integer, t.U32(1), fbits(t.F32(1.f))) : t.U32(0);
@@ -348,6 +543,92 @@ Id FormattedComponent(Translator& t,
       byte_off, i);
 }
 
+// What a formatted store of component `i` writes: the field bits `raw`
+// (already converted), where, and whether the format has the component.
+struct FormattedStore {
+  Id idx, raw, shift, bits, keep, whole;
+};
+FormattedStore FormatStoreValue(Translator& t,
+                                const BufferFormat& f,
+                                Id byte_off,
+                                u32 i,
+                                Id value) {
+  const FormatField c = FieldOf(t, f, byte_off, i);
+  const Id fv = t.m.Bitcast(t.t_f, value);
+  // NaN converts to 0 for the normalised formats.
+  const Id fn = t.SelectF(t.m.Emit(spv::Op::OpIsNan, t.t_bool, {fv}),
+                          t.F32(0.f), fv);
+  const auto is = [&](u32 k) { return t.Eq(f.nfmt, t.U32(k)); };
+  const auto max_of = [&](Id bits) {
+    return t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                    {t.Sub(t.Shl(t.U32(1), bits), t.U32(1))});
+  };
+  const Id umax = max_of(c.bits), smax = max_of(t.Sub(c.bits, t.U32(1)));
+  const Id to_u = [&](Id x) {
+    return t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {x});
+  }(t.Ext1(GLSLstd450RoundEven, t.FMul(t.FClamp01(fn), umax)));
+  const Id to_s = t.m.Bitcast(
+      t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i,
+                      {t.Ext1(GLSLstd450RoundEven,
+                              t.FMul(t.m.ExtInst(t.t_f, GLSLstd450FClamp,
+                                                 {fn, t.F32(-1.f), t.F32(1.f)}),
+                                     smax))}));
+  const Id uscaled = t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {fv});
+  const Id sscaled =
+      t.m.Bitcast(t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i, {fv}));
+  const Id small = F32ToSmallFloat(t, value, SmallFloatMantissa(t, c.bits),
+                                   SmallFloatSigned(t, c.bits));
+  Id raw = to_u;
+  raw = t.SelectB(is(1), to_s, raw);
+  raw = t.SelectB(is(2), uscaled, raw);
+  raw = t.SelectB(is(3), sscaled, raw);
+  raw = t.SelectB(t.m.Emit(spv::Op::OpLogicalOr, t.t_bool, {is(4), is(5)}),
+                  value, raw);
+  raw = t.SelectB(is(7), small, raw);
+  raw = t.SelectB(f.is32, value, raw);
+  FormattedStore st;
+  st.idx = t.Shr(c.at, t.U32(2));
+  st.raw = raw;
+  st.shift = c.shift;
+  st.bits = c.bits;
+  st.keep = t.Ult(t.U32(i), t.SelectB(f.dfmt_known, f.ncomp, t.U32(4)));
+  st.whole = t.m.Emit(spv::Op::OpLogicalOr, t.t_bool,
+                      {f.is32, t.m.Emit(spv::Op::OpLogicalNot, t.t_bool,
+                                        {f.dfmt_known})});
+  return st;
+}
+
+// Writes a formatted component through `ptr_of(dword)`: the whole dword for
+// 32-bit fields, else only the field's bits, atomically against neighbours
+// other lanes may be writing.
+template <typename PtrOf, typename StoreWhole>
+void WriteFormatted(Translator& t,
+                    const FormattedStore& st,
+                    spv::StorageClass storage,
+                    const PtrOf& ptr_of,
+                    const StoreWhole& store_whole) {
+  const Id write = t.m.NewBlock(), done = t.m.NewBlock();
+  t.m.SelectionMerge(done);
+  t.m.BranchConditional(st.keep, write, done);
+  t.m.OpenBlock(write);
+  const Id full = t.m.NewBlock(), part = t.m.NewBlock();
+  const Id merged = t.m.NewBlock();
+  t.m.SelectionMerge(merged);
+  t.m.BranchConditional(st.whole, full, part);
+  t.m.OpenBlock(full);
+  store_whole(st.idx, st.raw);
+  t.m.Branch(merged);
+  t.m.OpenBlock(part);
+  const Id mask =
+      t.Shl(t.Sub(t.Shl(t.U32(1), st.bits), t.U32(1)), st.shift);
+  EmitAtomic32(t, ptr_of(st.idx), storage, spv::Scope::Device, AtomicOp::kMskor,
+               mask, t.And(t.Shl(st.raw, st.shift), mask));
+  t.m.Branch(merged);
+  t.m.OpenBlock(merged);
+  t.m.Branch(done);
+  t.m.OpenBlock(done);
+}
+
 void StoreFormattedComponent(Translator& t,
                              StageContext& sc,
                              u32 binding,
@@ -355,59 +636,11 @@ void StoreFormattedComponent(Translator& t,
                              Id byte_off,
                              u32 i,
                              Id value) {
-  const Id at = t.Add(byte_off, t.Mul(f.bytes, t.U32(i)));
-  const Id idx = t.Shr(at, t.U32(2));
-  const Id fv = t.m.Bitcast(t.t_f, value);
-  const auto is = [&](u32 k) { return t.Eq(f.nfmt, t.U32(k)); };
-  const Id to_u = [&](Id x) {
-    return t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {x});
-  }(t.Ext1(GLSLstd450RoundEven, t.FMul(t.FClamp01(fv), f.umax)));
-  const Id to_s = t.m.Bitcast(
-      t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i,
-                      {t.Ext1(GLSLstd450RoundEven,
-                              t.FMul(t.m.ExtInst(t.t_f, GLSLstd450FClamp,
-                                                 {fv, t.F32(-1.f), t.F32(1.f)}),
-                                     f.smax))}));
-  const Id uscaled = t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {fv});
-  const Id sscaled =
-      t.m.Bitcast(t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i, {fv}));
-  const Id half =
-      t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16,
-                  {t.m.CompositeConstruct(t.t_v2, {fv, t.F32(0.f)})});
-  Id raw = to_u;
-  raw = t.SelectB(is(1), to_s, raw);
-  raw = t.SelectB(is(2), uscaled, raw);
-  raw = t.SelectB(is(3), sscaled, raw);
-  raw = t.SelectB(t.m.Emit(spv::Op::OpLogicalOr, t.t_bool, {is(4), is(5)}),
-                  value, raw);
-  raw = t.SelectB(is(7), half, raw);
-  raw = t.SelectB(f.is32, value, raw);
-  const Id keep = t.Ult(t.U32(i), t.SelectB(f.dfmt_known, f.ncomp, t.U32(4)));
-  const Id write = t.m.NewBlock(), done = t.m.NewBlock();
-  t.m.SelectionMerge(done);
-  t.m.BranchConditional(keep, write, done);
-  t.m.OpenBlock(write);
-  const Id full = t.m.NewBlock(), packed = t.m.NewBlock();
-  const Id merged = t.m.NewBlock();
-  t.m.SelectionMerge(merged);
-  t.m.BranchConditional(f.is32, full, packed);
-  t.m.OpenBlock(full);
-  CsSsboStore(t, sc, binding, idx, raw);
-  t.m.Branch(merged);
-  t.m.OpenBlock(packed);
-  const Id shift = t.Shl(t.And(at, t.U32(3)), t.U32(3));
-  const Id mask = t.Shl(t.Sub(t.Shl(t.U32(1), f.bits), t.U32(1)), shift);
-  const Id ptr = CsSsboPtr(t, sc, binding, idx);
-  const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
-  const Id relaxed = t.U32(0);
-  t.m.Emit(spv::Op::OpAtomicAnd, t.t_u,
-           {ptr, scope, relaxed, t.Xor(mask, t.U32(~0u))});
-  t.m.Emit(spv::Op::OpAtomicOr, t.t_u,
-           {ptr, scope, relaxed, t.And(t.Shl(raw, shift), mask)});
-  t.m.Branch(merged);
-  t.m.OpenBlock(merged);
-  t.m.Branch(done);
-  t.m.OpenBlock(done);
+  const FormattedStore st = FormatStoreValue(t, f, byte_off, i, value);
+  WriteFormatted(
+      t, st, spv::StorageClass::StorageBuffer,
+      [&](Id idx) { return CsSsboPtr(t, sc, binding, idx); },
+      [&](Id idx, Id raw) { CsSsboStore(t, sc, binding, idx, raw); });
 }
 
 void StoreSubDword(Translator& t,
@@ -416,17 +649,27 @@ void StoreSubDword(Translator& t,
                    Id byte_off,
                    u32 bits,
                    Id value) {
+  // Only the field's bits change, atomically: the lanes storing the other
+  // bytes of the dword run at the same time.
+  const Id idx = t.Shr(byte_off, t.U32(2));
+  const Id shift = t.Shl(t.And(byte_off, t.U32(bits == 8 ? 3 : 2)), t.U32(3));
+  const Id mask = t.Shl(t.U32((1u << bits) - 1), shift);
+  const Id field = t.And(t.Shl(value, shift), mask);
   if (sc.cs_runtime_resources.count(binding)) {
-    WarnUnsupported("mubuf.runtime-subword-store", bits);
-    sc.cs_unsupported = true;
+    const Id u64 = t.m.TypeInt(64, false);
+    CsGuestStoreMasked(
+        t, sc,
+        t.m.Emit(spv::Op::OpIAdd, u64,
+                 {CsGuestBase(t, sc, binding),
+                  t.m.Emit(spv::Op::OpUConvert, u64, {t.Shl(idx, t.U32(2))})}),
+        field, mask);
     return;
   }
-  const Id idx = t.Shr(byte_off, t.U32(2));
-  const Id shift = t.Shl(t.And(byte_off, t.U32(3)), t.U32(3));
-  const Id old = CsSsboLoad(t, sc, binding, idx);
-  const Id inserted = t.m.Emit(spv::Op::OpBitFieldInsert, t.t_u,
-                               {old, value, shift, t.U32(bits)});
-  CsSsboStore(t, sc, binding, idx, inserted);
+  if (!CsBindingValid(sc, binding))
+    return;
+  EmitAtomic32(t, CsSsboPtr(t, sc, binding, idx),
+               spv::StorageClass::StorageBuffer, spv::Scope::Device,
+               AtomicOp::kMskor, mask, field);
 }
 
 }  // namespace
@@ -708,9 +951,376 @@ bool MimgNamesItsLod(u32 op) {
   return op >= 0x20 && op <= 0x3f && (lod_mode == 4 || lod_mode == 7);
 }
 
+namespace {
+
+// Bits per channel, R first, of the GFX7 image data formats. AMD names packed
+// formats most significant field first, so 2_10_10_10 keeps R in its low ten
+// bits and 10_11_11 is R11 G11 B10.
+constexpr u8 kImageChannelBits[20][4] = {
+    {0, 0, 0, 0},     {8, 0, 0, 0},     {16, 0, 0, 0},    {8, 8, 0, 0},
+    {32, 0, 0, 0},    {16, 16, 0, 0},   {11, 11, 10, 0},  {10, 11, 11, 0},
+    {2, 10, 10, 10},  {10, 10, 10, 2},  {8, 8, 8, 8},     {32, 32, 0, 0},
+    {16, 16, 16, 16}, {32, 32, 32, 0},  {32, 32, 32, 32}, {0, 0, 0, 0},
+    {5, 6, 5, 0},     {5, 5, 5, 1},     {1, 5, 5, 5},     {4, 4, 4, 4},
+};
+
+Id ImageChannelBits(Translator& t, Id dfmt, u32 channel) {
+  Id bits = t.U32(0);
+  for (u32 d = 1; d < 20; d++)
+    if (kImageChannelBits[d][channel])
+      bits = t.SelectB(t.Eq(dfmt, t.U32(d)),
+                       t.U32(kImageChannelBits[d][channel]), bits);
+  return bits;
+}
+
+// Where a channel starts: its dword within the texel, and its bit within that
+// dword.
+void ImageChannelPlace(Translator& t, Id dfmt, u32 channel, Id* dword,
+                       Id* shift) {
+  *dword = t.U32(0);
+  *shift = t.U32(0);
+  for (u32 d = 1; d < 20; d++) {
+    u32 word = 0, bit = 0;
+    for (u32 c = 0; c < channel; c++) {
+      bit += kImageChannelBits[d][c];
+      if (bit >= 32) {
+        word++;
+        bit = 0;
+      }
+    }
+    if (!kImageChannelBits[d][channel] || (!word && !bit))
+      continue;
+    const Id is = t.Eq(dfmt, t.U32(d));
+    *dword = t.SelectB(is, t.U32(word), *dword);
+    *shift = t.SelectB(is, t.U32(bit), *shift);
+  }
+}
+
+// The low `bits` bits of `v`, zero- or sign-extended; `bits` is 1..32.
+Id ExtendBits(Translator& t, Id v, Id bits, bool sign) {
+  const Id wide = t.Uge(bits, t.U32(32));
+  const Id up = t.Sub(t.U32(32), bits);
+  const Id narrow = sign ? t.Sar(t.Shl(v, up), up) : t.Shr(t.Shl(v, up), up);
+  return t.SelectB(wide, v, t.SelectB(t.IsZero(bits), t.U32(0), narrow));
+}
+
+// 2^bits - 1 and 2^(bits-1) - 1 as floats, the UNORM and SNORM scales.
+Id UnormScale(Translator& t, Id bits) {
+  const Id max = t.SelectB(t.Uge(bits, t.U32(32)), t.U32(~0u),
+                           t.Sub(t.Shl(t.U32(1), bits), t.U32(1)));
+  return t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {max});
+}
+Id SnormScale(Translator& t, Id bits) {
+  const Id max = t.Sub(t.Shl(t.U32(1), t.Sub(bits, t.U32(1))), t.U32(1));
+  return t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {max});
+}
+
+// Unsigned small floats (the 11- and 10-bit channels): 5 exponent bits over
+// `m` mantissa bits, no sign.
+Id UfloatToF32(Translator& t, Id field, u32 m) {
+  const Id mant = t.And(field, t.U32((1u << m) - 1));
+  const Id expo = t.And(t.Shr(field, t.U32(m)), t.U32(31));
+  const Id normal =
+      t.m.Bitcast(t.t_f, t.Or(t.Shl(t.Add(expo, t.U32(112)), t.U32(23)),
+                              t.Shl(mant, t.U32(23 - m))));
+  const Id denormal =
+      t.FMul(t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {mant}),
+             t.m.Bitcast(t.t_f, t.U32((127u - 14u - m) << 23)));
+  const Id special =
+      t.SelectF(t.IsZero(mant), t.m.Bitcast(t.t_f, t.U32(0x7F800000)),
+                t.m.Bitcast(t.t_f, t.U32(0x7FC00000)));
+  return t.SelectF(t.Eq(expo, t.U32(0)), denormal,
+                   t.SelectF(t.Eq(expo, t.U32(31)), special, normal));
+}
+Id F32ToUfloat(Translator& t, Id f, u32 m) {
+  const Id bits = t.m.Bitcast(t.t_u, f);
+  const Id e32 = t.And(t.Shr(bits, t.U32(23)), t.U32(0xFF));
+  const Id normal = t.Or(t.Shl(t.Sub(e32, t.U32(112)), t.U32(m)),
+                         t.Shr(t.And(bits, t.U32(0x7FFFFF)), t.U32(23 - m)));
+  const Id denormal = t.m.Emit(
+      spv::Op::OpConvertFToU, t.t_u,
+      {t.FMul(f, t.m.Bitcast(t.t_f, t.U32((127u + 14u + m) << 23)))});
+  const Id largest = t.U32((30u << m) | ((1u << m) - 1));
+  const Id value =
+      t.SelectB(t.Ult(e32, t.U32(113)), denormal,
+                t.SelectB(t.Ult(t.U32(142), e32), largest, normal));
+  const Id nan = t.m.Emit(spv::Op::OpIsNan, t.t_bool, {f});
+  return t.SelectB(nan, t.U32((31u << m) | 1u),
+                   t.SelectB(t.FLt(t.F32(0.f), f), value, t.U32(0)));
+}
+
+Id SrgbEncode(Translator& t, Id linear) {
+  const Id v = t.FClamp01(linear);
+  const Id curved = t.FSub(
+      t.FMul(t.m.ExtInst(t.t_f, GLSLstd450Pow, {v, t.F32(1.f / 2.4f)}),
+             t.F32(1.055f)),
+      t.F32(.055f));
+  return t.SelectF(t.m.Emit(spv::Op::OpFOrdLessThanEqual, t.t_bool,
+                            {v, t.F32(.0031308f)}),
+                   t.FMul(v, t.F32(12.92f)), curved);
+}
+Id SrgbDecode(Translator& t, Id value) {
+  const Id curved =
+      t.m.ExtInst(t.t_f, GLSLstd450Pow,
+                  {t.FMul(t.FAdd(value, t.F32(.055f)), t.F32(1.f / 1.055f)),
+                   t.F32(2.4f)});
+  return t.SelectF(
+      t.m.Emit(spv::Op::OpFOrdLessThanEqual, t.t_bool, {value, t.F32(.04045f)}),
+      t.FMul(value, t.F32(1.f / 12.92f)), curved);
+}
+
+// The raw bits of one channel the texture unit converted to `value` (the
+// float or integer the sampled view returned), per the T#'s NUM_FORMAT.
+// This is what the _pck loads return: no format conversion, zero- or
+// sign-extended to 32 bits.
+Id ChannelToRaw(Translator& t,
+                Id value,
+                bool int_view,
+                Id nfmt,
+                Id bits,
+                bool color,
+                bool sign) {
+  const Id f = t.m.Bitcast(t.t_f, value);
+  const auto round_u = [&](Id x) {
+    return t.m.Emit(spv::Op::OpConvertFToU, t.t_u,
+                    {t.m.ExtInst(t.t_f, GLSLstd450RoundEven, {x})});
+  };
+  const auto round_s = [&](Id x) {
+    return t.m.Bitcast(
+        t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i,
+                        {t.m.ExtInst(t.t_f, GLSLstd450RoundEven, {x})}));
+  };
+  const Id unorm = round_u(t.FMul(t.FClamp01(f), UnormScale(t, bits)));
+  const Id snorm = round_s(
+      t.FMul(t.m.ExtInst(t.t_f, GLSLstd450NClamp, {f, t.F32(-1.f), t.F32(1.f)}),
+             SnormScale(t, bits)));
+  const Id uscaled = t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {f});
+  const Id sscaled = t.m.Bitcast(
+      t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i, {f}));
+  const Id half = t.m.ExtInst(
+      t.t_u, GLSLstd450PackHalf2x16,
+      {t.m.CompositeConstruct(t.t_v2, {f, t.F32(0.f)})});
+  Id fp = t.SelectB(t.Eq(bits, t.U32(16)), half, value);
+  fp = t.SelectB(t.Eq(bits, t.U32(11)), F32ToUfloat(t, f, 6), fp);
+  fp = t.SelectB(t.Eq(bits, t.U32(10)), F32ToUfloat(t, f, 5), fp);
+  const Id srgb =
+      color ? round_u(t.FMul(SrgbEncode(t, f), UnormScale(t, bits))) : unorm;
+  Id raw = unorm;
+  raw = t.SelectB(t.Eq(nfmt, t.U32(1)), snorm, raw);
+  raw = t.SelectB(t.Eq(nfmt, t.U32(6)), snorm, raw);
+  raw = t.SelectB(t.Eq(nfmt, t.U32(2)), uscaled, raw);
+  raw = t.SelectB(t.Eq(nfmt, t.U32(3)), sscaled, raw);
+  raw = t.SelectB(t.Eq(nfmt, t.U32(7)), fp, raw);
+  raw = t.SelectB(t.Eq(nfmt, t.U32(9)), srgb, raw);
+  const Id integer = int_view ? value : t.SelectB(t.Eq(nfmt, t.U32(5)),
+                                                  sscaled, uscaled);
+  raw = t.SelectB(t.Eq(nfmt, t.U32(4)), integer, raw);
+  raw = t.SelectB(t.Eq(nfmt, t.U32(5)), integer, raw);
+  return ExtendBits(t, raw, bits, sign);
+}
+
+// The value an image_store_pck's raw `bits`-wide channel stands for, in the
+// representation the storage view converts back to those bits.
+Id RawToChannel(Translator& t, Id raw, Id nfmt, Id bits, bool color) {
+  const Id u = ExtendBits(t, raw, bits, false);
+  const Id s = ExtendBits(t, raw, bits, true);
+  const Id uf = t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {u});
+  const Id sf = t.m.Emit(spv::Op::OpConvertSToF, t.t_f, {t.m.Bitcast(t.t_i, s)});
+  const Id unorm = t.FDiv(uf, UnormScale(t, bits));
+  const Id snorm =
+      t.Ext2(GLSLstd450FMax, t.FDiv(sf, SnormScale(t, bits)), t.F32(-1.f));
+  Id fp = t.m.Bitcast(t.t_f, raw);
+  fp = t.SelectF(t.Eq(bits, t.U32(16)),
+                 t.m.CompositeExtract(
+                     t.t_f, t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {u}),
+                     0),
+                 fp);
+  fp = t.SelectF(t.Eq(bits, t.U32(11)), UfloatToF32(t, u, 6), fp);
+  fp = t.SelectF(t.Eq(bits, t.U32(10)), UfloatToF32(t, u, 5), fp);
+  Id v = unorm;
+  v = t.SelectF(t.Eq(nfmt, t.U32(1)), snorm, v);
+  v = t.SelectF(t.Eq(nfmt, t.U32(6)), snorm, v);
+  v = t.SelectF(t.Eq(nfmt, t.U32(2)), uf, v);
+  v = t.SelectF(t.Eq(nfmt, t.U32(3)), sf, v);
+  v = t.SelectF(t.Eq(nfmt, t.U32(7)), fp, v);
+  if (color)
+    v = t.SelectF(t.Eq(nfmt, t.U32(9)), SrgbDecode(t, unorm), v);
+  const Id out = t.m.Bitcast(t.t_u, v);
+  return t.SelectB(
+      t.LAnd(t.Uge(nfmt, t.U32(4)), t.Ule(nfmt, t.U32(5))), raw, out);
+}
+
+// GCN computes texture derivatives per 2x2 quad of lanes: lane 1 of the quad
+// minus lane 0 horizontally, lane 2 minus lane 0 vertically (coarse, shared
+// by the quad), in every stage. Outside a pixel shader Vulkan has no implicit
+// derivatives, so read the quad's lanes directly. A wave's quads are four
+// consecutive invocations, which a host subgroup never splits.
+void QuadDerivatives(Translator& t,
+                     StageContext& sc,
+                     Id value,
+                     Id* ddx,
+                     Id* ddy) {
+  Id lane = 0;
+  if (sc.subgroup_local_id)
+    lane = t.m.Load(t.t_u, sc.subgroup_local_id);
+  else if (t.lane_id)
+    lane = t.WaveLane();
+  if (!lane) {
+    *ddx = *ddy = t.F32(0.f);
+    return;
+  }
+  const Id bits = t.m.Bitcast(t.t_u, value);
+  const Id quad = t.And(lane, t.U32(~3u));
+  const auto at = [&](u32 k) {
+    return t.m.Bitcast(t.t_f,
+                       t.SubgroupShuffle(bits, t.Add(quad, t.U32(k))));
+  };
+  const Id p0 = at(0);
+  *ddx = t.FSub(at(1), p0);
+  *ddy = t.FSub(at(2), p0);
+}
+
+// The isotropic level of detail of a footprint, per the Vulkan formula:
+// log2 of the longer of its two texel-space axes.
+Id LodFromGradients(Translator& t,
+                    const Id* ddx,
+                    const Id* ddy,
+                    const Id* size,
+                    u32 dims) {
+  Id lx = t.F32(0.f), ly = t.F32(0.f);
+  for (u32 i = 0; i < dims; i++) {
+    const Id x = t.FMul(ddx[i], size[i]), y = t.FMul(ddy[i], size[i]);
+    lx = t.FAdd(lx, t.FMul(x, x));
+    ly = t.FAdd(ly, t.FMul(y, y));
+  }
+  return t.FMul(t.Ext1(GLSLstd450Log2, t.Ext2(GLSLstd450FMax, lx, ly)),
+                t.F32(.5f));
+}
+
+// Per-component OpSelect, which SPIR-V before 1.4 cannot do on a vector with
+// a scalar condition.
+Id SelectVec(Translator& t, Id cond, Id a, Id b, Id comp_ty, u32 n) {
+  if (n == 1)
+    return t.m.Emit(spv::Op::OpSelect, comp_ty, {cond, a, b});
+  base::Vector<Id> parts;
+  for (u32 i = 0; i < n; i++)
+    parts.push_back(t.m.Emit(spv::Op::OpSelect, comp_ty,
+                             {cond, t.m.CompositeExtract(comp_ty, a, i),
+                              t.m.CompositeExtract(comp_ty, b, i)}));
+  return t.m.CompositeConstruct(t.m.TypeVec(comp_ty, n), parts);
+}
+
+// image_atomic_* that SPIR-V has no single instruction for, as a
+// compare-exchange loop. Returns the value the winning exchange replaced.
+template <typename Fn>
+Id AtomicCasLoop(Translator& t, Id ptr, Fn next) {
+  const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
+  const Id relaxed = t.U32(0);
+  const Id seen = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
+                               t.m.ConstNull(t.t_u));
+  t.m.Store(seen, t.m.Emit(spv::Op::OpAtomicLoad, t.t_u, {ptr, scope, relaxed}));
+  const Id head = t.m.NewBlock(), body = t.m.NewBlock(), cont = t.m.NewBlock(),
+           merge = t.m.NewBlock();
+  t.m.Branch(head);
+  t.m.OpenBlock(head);
+  t.m.LoopMerge(merge, cont);
+  t.m.Branch(body);
+  t.m.OpenBlock(body);
+  const Id expected = t.m.Load(t.t_u, seen);
+  const Id got = t.m.Emit(spv::Op::OpAtomicCompareExchange, t.t_u,
+                          {ptr, scope, relaxed, relaxed, next(expected),
+                           expected});
+  t.m.Store(seen, got);
+  t.m.Branch(cont);
+  t.m.OpenBlock(cont);
+  t.m.BranchConditional(t.Eq(got, expected), merge, head);
+  t.m.OpenBlock(merge);
+  return t.m.Load(t.t_u, seen);
+}
+
+// One 32-bit image atomic on `ptr`; `data` and `cmp` are the instruction's
+// first two data VGPRs. Returns the pre-op value.
+Id ImageAtomicOp(Translator& t, u32 op, Id ptr, Id data, Id cmp) {
+  const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
+  const Id relaxed = t.U32(0);
+  const auto rmw = [&](spv::Op a) {
+    return t.m.Emit(a, t.t_u, {ptr, scope, relaxed, data});
+  };
+  const auto nan = [&](Id u) {
+    return t.Ult(t.U32(0x7f800000), t.And(u, t.U32(0x7fffffff)));
+  };
+  switch (op) {
+    case 0x0f:
+      return rmw(spv::Op::OpAtomicExchange);
+    case 0x10:
+      return t.m.Emit(spv::Op::OpAtomicCompareExchange, t.t_u,
+                      {ptr, scope, relaxed, relaxed, data, cmp});
+    case 0x11:
+      return rmw(spv::Op::OpAtomicIAdd);
+    case 0x12:
+      return rmw(spv::Op::OpAtomicISub);
+    case 0x14:
+      return rmw(spv::Op::OpAtomicSMin);
+    case 0x15:
+      return rmw(spv::Op::OpAtomicUMin);
+    case 0x16:
+      return rmw(spv::Op::OpAtomicSMax);
+    case 0x17:
+      return rmw(spv::Op::OpAtomicUMax);
+    case 0x18:
+      return rmw(spv::Op::OpAtomicAnd);
+    case 0x19:
+      return rmw(spv::Op::OpAtomicOr);
+    case 0x1a:
+      return rmw(spv::Op::OpAtomicXor);
+    case 0x1b:  // inc: wraps to 0 past the data value
+      return AtomicCasLoop(t, ptr, [&](Id old) {
+        return t.SelectB(t.Uge(old, data), t.U32(0), t.Add(old, t.U32(1)));
+      });
+    case 0x1c:  // dec: wraps to the data value below 0 or above it
+      return AtomicCasLoop(t, ptr, [&](Id old) {
+        return t.SelectB(
+            t.m.Emit(spv::Op::OpLogicalOr, t.t_bool,
+                     {t.IsZero(old), t.Ult(data, old)}),
+            data, t.Sub(old, t.U32(1)));
+      });
+    case 0x1d:  // fcmpswap: float equality, so -0 matches +0 and NaN nothing
+      // Compared as bits so that denormals stay exact whatever the host's
+      // float mode.
+      return AtomicCasLoop(t, ptr, [&](Id old) {
+        const Id same = t.LAnd(t.Eq(old, cmp), t.m.Emit(spv::Op::OpLogicalNot,
+                                                        t.t_bool, {nan(old)}));
+        const Id zeros = t.IsZero(t.And(t.Or(old, cmp), t.U32(0x7fffffff)));
+        return t.SelectB(
+            t.m.Emit(spv::Op::OpLogicalOr, t.t_bool, {same, zeros}), data, old);
+      });
+    case 0x1e:
+    case 0x1f: {
+      // fmin/fmax: a NaN operand yields the other one, and -0 orders below
+      // +0. Ordered as sign-magnitude integers, denormals included.
+      const bool is_min = op == 0x1e;
+      const auto key = [&](Id v) {
+        return t.SelectB(t.IsNonZero(t.And(v, t.U32(0x80000000u))), t.Not(v),
+                         t.Or(v, t.U32(0x80000000u)));
+      };
+      return AtomicCasLoop(t, ptr, [&](Id old) {
+        const Id data_first = is_min ? t.Ult(key(data), key(old))
+                                     : t.Ult(key(old), key(data));
+        Id r = t.SelectB(data_first, data, old);
+        r = t.SelectB(nan(old), data, r);
+        return t.SelectB(nan(data), old, r);
+      });
+    }
+    default:
+      return 0;
+  }
+}
+
+}  // namespace
+
 // Packs two 32-bit channel values (float bits, or integers) into one D16
 // register.
-Id PackD16(Translator& t, Id lo, Id hi, bool integer) {
+static Id PackD16(Translator& t, Id lo, Id hi, bool integer) {
   if (integer)
     return t.Or(t.And(lo, t.U32(0xffff)), t.Shl(hi, t.U32(16)));
   return t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16,
@@ -723,13 +1333,24 @@ void EmitMimg(Translator& t,
               StageContext& sc,
               const Id* address) {
   const u32 w0 = inst.raw[0], w1 = inst.raw[1], op = inst.opcode;
+  // RDNA D16: channels travel as packed 16-bit halves, two per register.
   const bool d16 = t.rdna_sources && ((w1 >> 31) & 1);
   const u32 dmask = (w0 >> 8) & 0xF, vaddr = w1 & 0xFF;
   const u32 vdata = (w1 >> 8) & 0xFF;
-  const bool gather = op >= 0x40 && op <= 0x5f && (op & 0x7) == 7;
-  const bool dref = op == 0x28 || op == 0x2f || (gather && (op & 0x08));
-  const bool offset = op == 0x37 || (gather && (op & 0x10));
-  const bool bias = op == 0x25 || op == 0x26;
+  const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
+  const MimgForm form = DecodeMimgForm(op);
+  const bool gather = form.gather;
+  const bool dref = form.compare;
+  const bool offset = form.offset;
+  const bool bias = form.bias;
+  const bool pck = (op >= 0x02 && op <= 0x05) || op == 0x0a || op == 0x0b;
+  // TFE / LWE append a status dword to the data: 0, every texel resident.
+  const bool status = ((w0 >> 16) & 3) != 0;
+  const bool unnormalized = ((w0 >> 12) & 1) != 0 && !t.rdna_sources;
+  const auto finish = [&](u32 written) {
+    if (status)
+      t.SetVg(vdata + written, t.U32(0));
+  };
   const auto addr_u = [&](u32 index) {
     return address ? address[index] : t.Vg(vaddr + index);
   };
@@ -747,6 +1368,10 @@ void EmitMimg(Translator& t,
     WarnUnsupported("mimg.unplanned", op, w0, w1);
     return;
   }
+  if (pck && t.rdna_sources) {
+    WarnUnsupported("mimg.pck.rdna", op, w0, w1);
+    return;
+  }
 
   const bool is_3d = ((sc.tex_3d_mask >> bind) & 1u) != 0;
   const bool is_cube = ((t.tex_cube_mask >> bind) & 1u) != 0 && !is_3d;
@@ -759,54 +1384,24 @@ void EmitMimg(Translator& t,
     const u32 n = gather ? 4u : (dmask ? 1u : 0u);
     for (u32 i = 0; i < n; i++)
       t.SetVg(vdata + i, t.U32(0));
+    finish(n);
     return;
   }
-
-  if (op == 0x08 || op == 0x09) {
-    const u32 type_idx = arrayed ? 1u : 0u;
-    if (!t.storage_img_types[type_idx]) {
-      t.m.Capability(spv::Capability::StorageImageWriteWithoutFormat);
-      t.storage_img_types[type_idx] =
-          t.m.TypeImage(t.t_f, spv::Dim::Dim2D, 0, arrayed ? 1 : 0, 0, 2,
-                        spv::ImageFormat::Unknown);
-      t.storage_img_ptrs[type_idx] = t.m.TypePointer(
-          spv::StorageClass::UniformConstant, t.storage_img_types[type_idx]);
-    }
-    if (!sc.tex_vars[bind]) {
-      const Id var = t.m.Variable(t.storage_img_ptrs[type_idx],
-                                  spv::StorageClass::UniformConstant);
-      t.m.Decorate(var, spv::Decoration::DescriptorSet, {0});
-      t.m.Decorate(var, spv::Decoration::Binding, {bind});
-      t.m.Name(var, "img" + base::ToString(bind));
-      sc.tex_vars[bind] = var;
-      sc.tex_types[bind] = type_idx;
-    }
+  const auto int_coord = [&] {
     const Id ix = t.m.Bitcast(t.t_i, addr_u(0));
     const Id iy =
         is_1d ? t.m.Bitcast(t.t_i, t.U32(0)) : t.m.Bitcast(t.t_i, addr_u(1));
-    const Id coord =
-        arrayed ? t.m.CompositeConstruct(
-                      t.m.TypeVec(t.t_i, 3),
-                      {ix, iy, t.m.Bitcast(t.t_i, addr_u(is_1d ? 1 : 2))})
-                : t.m.CompositeConstruct(t.m.TypeVec(t.t_i, 2), {ix, iy});
-    Id components[4] = {t.F32(0.f), t.F32(0.f), t.F32(0.f), t.F32(1.f)};
-    u32 source = 0;
-    for (u32 channel = 0; channel < 4; channel++)
-      if (dmask & (1u << channel)) {
-        if (d16) {
-          const Id pair = t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16,
-                                      {t.Vg(vdata + source / 2)});
-          components[channel] = t.m.CompositeExtract(t.t_f, pair, source & 1);
-          source++;
-        } else {
-          components[channel] = t.VgF(vdata + source++);
-        }
-      }
-    const Id texel = t.m.CompositeConstruct(
-        t.t_v4, {components[0], components[1], components[2], components[3]});
-    const Id image = t.m.Load(t.storage_img_types[type_idx], sc.tex_vars[bind]);
+    // A 3D image takes x, y, z like an array takes x, y, slice.
+    return arrayed || is_3d
+               ? t.m.CompositeConstruct(
+                     t.m.TypeVec(t.t_i, 3),
+                     {ix, iy, t.m.Bitcast(t.t_i, addr_u(is_1d ? 1 : 2))})
+               : t.m.CompositeConstruct(t.m.TypeVec(t.t_i, 2), {ix, iy});
+  };
+  // Stores and atomics write only from live lanes.
+  const auto live_only = [&](auto&& body) {
     if (!t.predicate_vector) {
-      t.m.EmitVoid(spv::Op::OpImageWrite, {image, coord, texel});
+      body();
       return;
     }
     const Id live = t.LaneActive(t.Exec());
@@ -814,9 +1409,108 @@ void EmitMimg(Translator& t,
     t.m.SelectionMerge(merge);
     t.m.BranchConditional(live, write, merge);
     t.m.OpenBlock(write);
-    t.m.EmitVoid(spv::Op::OpImageWrite, {image, coord, texel});
+    body();
     t.m.Branch(merge);
     t.m.OpenBlock(merge);
+  };
+  // Storage images (stores, atomics) bind the whole volume of a 3D T#, so
+  // (x, y, z) addresses it directly; a 1D one binds as a one-row 2D image.
+  const u32 storage_kind = is_3d ? 2u : arrayed ? 1u : 0u;
+  const Id dw1 = t.Sg(srsrc + 1), dw3 = t.Sg(srsrc + 3);
+  const Id dfmt = t.And(t.Shr(dw1, t.U32(20)), t.U32(0x3F));
+  const Id nfmt = t.And(t.Shr(dw1, t.U32(26)), t.U32(0xF));
+
+  if (MimgIsAtomic(op)) {
+    // dmask names the data size: one dword (two for cmpswap) is a 32-bit
+    // atomic, twice that a 64-bit one, which no GFX7 image format holds.
+    const bool swap2 = op == 0x10 || op == 0x1d;
+    if (dmask == (swap2 ? 0xFu : 0x3u)) {
+      WarnUnsupported("mimg.atomic64", op, w0, w1);
+      return;
+    }
+    const u32 type_idx = storage_kind;
+    if (!t.atomic_img_types[type_idx]) {
+      t.atomic_img_types[type_idx] = t.m.TypeImage(
+          t.t_u, is_3d ? spv::Dim::Dim3D : spv::Dim::Dim2D, 0, arrayed ? 1 : 0,
+          0, 2, spv::ImageFormat::R32ui);
+      t.atomic_img_ptrs[type_idx] = t.m.TypePointer(
+          spv::StorageClass::UniformConstant, t.atomic_img_types[type_idx]);
+    }
+    if (!sc.atomic_tex_vars[bind]) {
+      const Id var = t.m.Variable(t.atomic_img_ptrs[type_idx],
+                                  spv::StorageClass::UniformConstant);
+      t.m.Decorate(var, spv::Decoration::DescriptorSet, {0});
+      t.m.Decorate(var, spv::Decoration::Binding,
+                   {bind + sc.tex_binding_base});
+      t.m.Name(var, "aimg" + base::ToString(bind + sc.tex_binding_base));
+      sc.atomic_tex_vars[bind] = var;
+      if (sc.iface)
+        sc.iface->push_back(var);
+    }
+    const Id coord = int_coord();
+    live_only([&] {
+      const Id ptr = t.m.Emit(
+          spv::Op::OpImageTexelPointer,
+          t.m.TypePointer(spv::StorageClass::Image, t.t_u),
+          {sc.atomic_tex_vars[bind], coord, t.U32(0)});
+      const Id old = ImageAtomicOp(t, op, ptr, t.Vg(vdata),
+                                   swap2 ? t.Vg(vdata + 1) : t.U32(0));
+      // GLC returns the pre-op value in the first data VGPR.
+      if ((w0 >> 13) & 1)
+        t.SetVg(vdata, old);
+    });
+    if ((w0 >> 13) & 1)
+      finish(1);
+    return;
+  }
+
+  if (MimgIsStore(op)) {
+    const u32 type_idx = storage_kind;
+    if (!t.storage_img_types[type_idx]) {
+      t.m.Capability(spv::Capability::StorageImageWriteWithoutFormat);
+      t.storage_img_types[type_idx] = t.m.TypeImage(
+          t.t_f, is_3d ? spv::Dim::Dim3D : spv::Dim::Dim2D, 0, arrayed ? 1 : 0,
+          0, 2, spv::ImageFormat::Unknown);
+      t.storage_img_ptrs[type_idx] = t.m.TypePointer(
+          spv::StorageClass::UniformConstant, t.storage_img_types[type_idx]);
+    }
+    if (!sc.tex_vars[bind]) {
+      const Id var = t.m.Variable(t.storage_img_ptrs[type_idx],
+                                  spv::StorageClass::UniformConstant);
+      t.m.Decorate(var, spv::Decoration::DescriptorSet, {0});
+      t.m.Decorate(var, spv::Decoration::Binding,
+                   {bind + sc.tex_binding_base});
+      t.m.Name(var, "img" + base::ToString(bind + sc.tex_binding_base));
+      sc.tex_vars[bind] = var;
+      sc.tex_types[bind] = type_idx;
+    }
+    const Id coord = int_coord();
+    Id components[4] = {t.F32(0.f), t.F32(0.f), t.F32(0.f), t.F32(1.f)};
+    u32 source = 0;
+    for (u32 channel = 0; channel < 4; channel++) {
+      if (!(dmask & (1u << channel)))
+        continue;
+      if (d16) {
+        const Id pair = t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16,
+                                    {t.Vg(vdata + source / 2)});
+        components[channel] = t.m.CompositeExtract(t.t_f, pair, source & 1);
+        source++;
+        continue;
+      }
+      const Id raw = t.Vg(vdata + source++);
+      // _pck data is the format's raw channel bits, not values to convert.
+      components[channel] =
+          pck ? t.m.Bitcast(t.t_f,
+                            RawToChannel(t, raw, nfmt,
+                                         ImageChannelBits(t, dfmt, channel),
+                                         channel < 3))
+              : t.m.Bitcast(t.t_f, raw);
+    }
+    const Id texel = t.m.CompositeConstruct(
+        t.t_v4, {components[0], components[1], components[2], components[3]});
+    const Id image = t.m.Load(t.storage_img_types[type_idx], sc.tex_vars[bind]);
+    live_only(
+        [&] { t.m.EmitVoid(spv::Op::OpImageWrite, {image, coord, texel}); });
     return;
   }
 
@@ -851,7 +1545,10 @@ void EmitMimg(Translator& t,
                                  ((w1 >> 21) & 0x1F) * 4, dref)
           : t.m.Load(t.sampled_types[type_idx], sc.tex_vars[bind]);
   const bool int_img = (type_idx & 8u) != 0;
+  const Id comp_ty = int_img ? t.t_u : t.t_f;
   const Id texel_ty = int_img ? t.m.TypeVec(t.t_u, 4) : t.t_v4;
+  const u32 dims = is_3d ? 3u : 2u;  // of the Vulkan image (1D binds as 2D)
+  const Id dims_f_ty = dims == 3 ? t.t_v3 : t.t_v2;
 
   if (op == 0x0e) {
     t.RequireImageQuery();
@@ -870,17 +1567,78 @@ void EmitMimg(Translator& t,
     for (int i = 0; i < 4; i++)
       if (dmask & (1 << i))
         t.SetVg(vdata + out++, comps[i]);
+    finish(out);
     return;
   }
 
-  const u32 bias_index = offset ? 1u : 0u;
-  const u32 dref_index = bias_index + (bias ? 1u : 0u);
-  const bool derivs = op == 0x22 || op == 0x2a || op == 0x68 || op == 0x6a;
+  if (op <= 0x05) {
+    // image_load, _mip, and their _pck / _pck_sgn forms.
+    const bool mip_op = op == 0x01 || op == 0x04 || op == 0x05;
+    const Id img = t.m.Emit(spv::Op::OpImage, img_ty, {si});
+    Id lod = t.U32(0);
+    if (mip_op) {
+      t.RequireImageQuery();
+      const Id levels = t.m.Emit(spv::Op::OpImageQueryLevels, t.t_u, {img});
+      lod = t.UMin(addr_u(addr_components), t.Sub(levels, t.U32(1)));
+    }
+    const Id texel = t.m.Emit(
+        spv::Op::OpImageFetch, texel_ty,
+        {img, int_coord(), static_cast<u32>(spv::ImageOperandsMask::Lod), lod});
+    u32 out = 0;
+    for (u32 i = 0; i < 4; i++) {
+      if (!(dmask & (1u << i)))
+        continue;
+      Id value = int_img ? t.m.CompositeExtract(t.t_u, texel, i)
+                         : t.m.Bitcast(t.t_u, t.m.CompositeExtract(
+                                                  t.t_f, texel, i));
+      if (pck) {
+        // The view applied the T#'s DST_SEL: undo the conversion of whichever
+        // channel this component came from.
+        const Id sel = t.And(t.Shr(dw3, t.U32(3 * i)), t.U32(7));
+        const Id src = t.And(sel, t.U32(3));
+        Id bits = ImageChannelBits(t, dfmt, i);
+        Id color = t.m.ConstBool(i < 3);
+        for (u32 c = 0; c < 4; c++) {
+          const Id from_c = t.LAnd(t.Uge(sel, t.U32(4)), t.Eq(src, t.U32(c)));
+          bits = t.SelectB(from_c, ImageChannelBits(t, dfmt, c), bits);
+          color = t.m.Emit(spv::Op::OpSelect, t.t_bool,
+                           {from_c, t.m.ConstBool(c < 3), color});
+        }
+        const bool sign = op == 0x03 || op == 0x05;
+        value = t.SelectB(color,
+                          ChannelToRaw(t, value, int_img, nfmt, bits, true, sign),
+                          ChannelToRaw(t, value, int_img, nfmt, bits, false,
+                                       sign));
+        // Unconverted data selects the constants as integers.
+        value = t.SelectB(t.Ult(sel, t.U32(4)),
+                          t.SelectB(t.Eq(sel, t.U32(1)), t.U32(1), t.U32(0)),
+                          value);
+      }
+      t.SetVg(vdata + out++, value);
+    }
+    finish(out);
+    return;
+  }
+
+  if (!form.sample && !form.gather && !form.get_lod) {
+    WarnUnsupported("mimg", op, w0, w1);
+    return;
+  }
+
+  // [offset] [bias] [z-compare] [derivatives] coordinates [lod | clamp]
+  u32 next = 0;
+  const u32 offset_index = offset ? next++ : 0;
+  const u32 bias_index = bias ? next++ : 0;
+  const u32 dref_index = dref ? next++ : 0;
+  // User derivatives: d/dx of each coordinate, then d/dy. A cube's are of its
+  // face coordinates, two per direction.
   const u32 deriv_dims = is_1d ? 1u : (is_3d ? 3u : 2u);
-  const u32 deriv_words = derivs ? deriv_dims * 2u : 0u;
-  const u32 deriv_index = dref_index + (dref ? 1u : 0u);
-  const u32 body_addr = vaddr + deriv_index + deriv_words;
-  const u32 body_index = body_addr - vaddr;
+  const u32 deriv_index = next;
+  if (form.derivs)
+    next += deriv_dims * 2;
+  const u32 body_index = next;
+  const u32 lod_index = body_index + addr_components;
+
   // The texture unit addresses with 0 where a coordinate is NaN.
   const auto not_nan = [&](Id v) {
     return t.SelectF(t.m.Emit(spv::Op::OpIsNan, t.t_bool, {v}), t.F32(0.f), v);
@@ -891,28 +1649,38 @@ void EmitMimg(Translator& t,
   // coordinates are face coordinates + 1 and its slice is face + 8 * cube.
   // The T# names a cube even where the bind-time mask could not.
   Id cube = t.m.ConstBool(is_cube);
-  if (!is_cube && arrayed && !t.rdna_sources) {
-    const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
-    cube = t.Eq(t.Shr(t.Sg(srsrc + 3), t.U32(28)), t.U32(11));
-  }
+  if (!is_cube && arrayed && !t.rdna_sources)
+    cube = t.Eq(t.Shr(dw3, t.U32(28)), t.U32(11));
   if (is_cube || (arrayed && !t.rdna_sources)) {
     x = t.SelectF(cube, t.FSub(x, t.F32(1.f)), x);
     y = t.SelectF(cube, t.FSub(y, t.F32(1.f)), y);
   }
+  const Id dw2 = t.Sg(srsrc + 2);
+  const Id base_level = t.And(t.Shr(dw3, t.U32(12)), t.U32(0xF));
+  // The T#'s own extent of one axis at its base level.
+  const auto tsharp_extent = [&](u32 shift) {
+    const Id extent =
+        t.Add(t.And(t.Shr(dw2, t.U32(shift)), t.U32(0x3FFF)), t.U32(1));
+    return t.UMax(t.Shr(extent, base_level), t.U32(1));
+  };
+  if (unnormalized) {
+    // UNORM addresses in texels of the T#'s base level.
+    x = t.FDiv(x, t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {tsharp_extent(0)}));
+    if (!is_1d)
+      y = t.FDiv(y,
+                 t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {tsharp_extent(14)}));
+  }
   Id scale_x = 0, scale_y = 0;
-  if (sc.gcn_tsharp && !is_3d && op != 0x00 && op != 0x01) {
+  if (sc.gcn_tsharp && !is_3d) {
+    // The bound view can be larger than the T# (a render target standing in
+    // for a smaller texture): address within the T#'s part of it.
     t.RequireImageQuery();
-    const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
-    const Id dw2 = t.Sg(srsrc + 2);
-    const Id base_level = t.And(t.Shr(t.Sg(srsrc + 3), t.U32(12)), t.U32(0xF));
     const Id image = t.m.Emit(spv::Op::OpImage, img_ty, {si});
     const Id size =
         t.m.Emit(spv::Op::OpImageQuerySizeLod,
                  t.m.TypeVec(t.t_u, coord_components), {image, t.U32(0)});
     const auto axis = [&](u32 shift, u32 comp) {
-      const Id extent =
-          t.Add(t.And(t.Shr(dw2, t.U32(shift)), t.U32(0x3FFF)), t.U32(1));
-      const Id tex = t.UMax(t.Shr(extent, base_level), t.U32(1));
+      const Id tex = tsharp_extent(shift);
       const Id img = t.m.CompositeExtract(t.t_u, size, comp);
       const Id ratio = t.FDiv(t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {tex}),
                               t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {img}));
@@ -926,13 +1694,20 @@ void EmitMimg(Translator& t,
       y = t.FMul(y, scale_y);
     }
   }
+  Id offset_xyz[3] = {};
   if (offset) {
+    const Id packed = t.m.Bitcast(t.t_i, addr_u(offset_index));
+    for (u32 i = 0; i < 3; i++)
+      offset_xyz[i] = t.m.Emit(spv::Op::OpBitFieldSExtract, t.t_i,
+                               {packed, t.U32(8 * i), t.U32(6)});
+    if (is_1d)
+      offset_xyz[1] = t.m.Bitcast(t.t_i, t.U32(0));
+  }
+  // Level 0 forms take their offset as a coordinate shift; a gather that is
+  // not at level 0 is assembled from texels below, which apply it there.
+  const bool shift_offset = offset && form.lz;
+  if (shift_offset) {
     t.RequireImageQuery();
-    const Id packed = t.m.Bitcast(t.t_i, addr_u(0));
-    const Id ox = t.m.Emit(spv::Op::OpBitFieldSExtract, t.t_i,
-                           {packed, t.U32(0), t.U32(6)});
-    const Id oy = t.m.Emit(spv::Op::OpBitFieldSExtract, t.t_i,
-                           {packed, t.U32(8), t.U32(6)});
     const Id image = t.m.Emit(spv::Op::OpImage, img_ty, {si});
     const Id size_ty = t.m.TypeVec(t.t_u, coord_components);
     const Id size =
@@ -941,9 +1716,13 @@ void EmitMimg(Translator& t,
                            {t.m.CompositeExtract(t.t_u, size, 0)});
     const Id sy = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
                            {t.m.CompositeExtract(t.t_u, size, 1)});
-    x = t.FAdd(x, t.FDiv(t.m.Emit(spv::Op::OpConvertSToF, t.t_f, {ox}), sx));
+    x = t.FAdd(x, t.FDiv(t.m.Emit(spv::Op::OpConvertSToF, t.t_f,
+                                  {offset_xyz[0]}),
+                         sx));
     if (!is_1d)
-      y = t.FAdd(y, t.FDiv(t.m.Emit(spv::Op::OpConvertSToF, t.t_f, {oy}), sy));
+      y = t.FAdd(y, t.FDiv(t.m.Emit(spv::Op::OpConvertSToF, t.t_f,
+                                    {offset_xyz[1]}),
+                           sy));
   }
   Id slice = coord_components == 3
                  ? not_nan(addr_f(body_index + (is_1d ? 1 : 2)))
@@ -958,95 +1737,298 @@ void EmitMimg(Translator& t,
     slice = t.SelectF(cube, t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {layer}),
                       slice);
   }
-  const Id uv = coord_components == 3
-                    ? t.m.CompositeConstruct(t.t_v3, {x, y, slice})
-                    : t.m.CompositeConstruct(t.t_v2, {x, y});
-  const u32 lod_operand = static_cast<u32>(spv::ImageOperandsMask::Lod);
-  const bool query_lod = t.rdna_sources && op == 0x60 && sc.is_ps && !int_img;
-  const bool known = op == 0x00 || op == 0x01 || op == 0x20 || op == 0x21 ||
-                     op == 0x24 || bias || op == 0x27 || op == 0x28 ||
-                     op == 0x2f || op == 0x37 || gather || derivs || query_lod;
-  if (!known)
-    WarnUnsupported("mimg", op, w0, w1);
-  const u32 grad_operand = static_cast<u32>(spv::ImageOperandsMask::Grad);
-  const auto deriv_vec = [&](u32 first) {
-    const auto scaled = [&](u32 i) {
-      const Id v = addr_f(deriv_index + first + i);
+  const auto coord_at = [&](Id cx, Id cy) {
+    return coord_components == 3
+               ? t.m.CompositeConstruct(t.t_v3, {cx, cy, slice})
+               : t.m.CompositeConstruct(t.t_v2, {cx, cy});
+  };
+  const Id uv = coord_at(x, y);
+  // The coordinates the level of detail derives from: no array layer.
+  const Id lod_coord =
+      dims == 3 ? t.m.CompositeConstruct(t.t_v3, {x, y, slice})
+                : t.m.CompositeConstruct(t.t_v2, {x, y});
+  const Id dref_value = dref ? addr_f(dref_index) : 0;
+  const Id bias_value = bias ? addr_f(bias_index) : 0;
+  const Id clamp_value = form.clamp ? addr_f(lod_index) : 0;
+
+  const bool fragment = sc.is_ps;
+  const bool compute = sc.is_cs;
+  const auto image = [&] { return t.m.Emit(spv::Op::OpImage, img_ty, {si}); };
+  const auto level0_size = [&](Id out[3]) {
+    t.RequireImageQuery();
+    const Id size = t.m.Emit(spv::Op::OpImageQuerySizeLod,
+                             t.m.TypeVec(t.t_u, coord_components),
+                             {image(), t.U32(0)});
+    for (u32 i = 0; i < dims; i++)
+      out[i] = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                        {t.m.CompositeExtract(t.t_u, size, i)});
+  };
+  const auto vec = [&](const Id* c) {
+    return dims == 3 ? t.m.CompositeConstruct(t.t_v3, {c[0], c[1], c[2]})
+                     : t.m.CompositeConstruct(t.t_v2, {c[0], c[1]});
+  };
+  // Gradients of the normalized coordinates: the user's (_d / _cd, scaled
+  // like the coordinates), else outside a pixel shader the quad's.
+  Id ddx[3] = {t.F32(0.f), t.F32(0.f), t.F32(0.f)};
+  Id ddy[3] = {t.F32(0.f), t.F32(0.f), t.F32(0.f)};
+  const bool have_grads = form.derivs || (compute && form.Implicit());
+  if (form.derivs) {
+    for (u32 i = 0; i < deriv_dims; i++) {
       const Id scale = i == 0 ? scale_x : i == 1 ? scale_y : 0;
-      return scale ? t.FMul(v, scale) : v;
+      const auto scaled = [&](Id v) { return scale ? t.FMul(v, scale) : v; };
+      ddx[i] = scaled(addr_f(deriv_index + i));
+      ddy[i] = scaled(addr_f(deriv_index + deriv_dims + i));
+    }
+  } else if (have_grads) {
+    const Id coords[3] = {x, is_1d ? t.F32(0.5f) : y, slice};
+    for (u32 i = 0; i < dims; i++)
+      QuadDerivatives(t, sc, coords[i], &ddx[i], &ddy[i]);
+  }
+  if (have_grads && bias) {
+    // A bias of b is the LOD of a footprint 2^b times larger.
+    const Id scale = t.Ext1(GLSLstd450Exp2, bias_value);
+    for (u32 i = 0; i < dims; i++) {
+      ddx[i] = t.FMul(ddx[i], scale);
+      ddy[i] = t.FMul(ddy[i], scale);
+    }
+  }
+  const auto grad_lod = [&] {
+    Id size[3];
+    level0_size(size);
+    return LodFromGradients(t, ddx, ddy, size, dims);
+  };
+  // The LOD of an implicit form in a pixel shader, as the hardware derives it
+  // (bias included).
+  const auto query_lod = [&] {
+    t.RequireImageQuery();
+    const Id q = t.m.Emit(spv::Op::OpImageQueryLod, t.t_v2, {si, lod_coord});
+    Id lod = t.m.CompositeExtract(t.t_f, q, 1);
+    if (bias)
+      lod = t.FAdd(lod, bias_value);
+    return lod;
+  };
+
+  const u32 kBias = static_cast<u32>(spv::ImageOperandsMask::Bias);
+  const u32 kLod = static_cast<u32>(spv::ImageOperandsMask::Lod);
+  const u32 kGrad = static_cast<u32>(spv::ImageOperandsMask::Grad);
+  const auto sample = [&](Id coord, u32 mask, base::Vector<Id> args) {
+    base::Vector<Id> ops{si, coord};
+    if (dref)
+      ops.push_back(dref_value);
+    if (mask) {
+      ops.push_back(mask);
+      ops.insert(ops.end(), args.begin(), args.end());
+    }
+    const bool explicit_lod = (mask & (kLod | kGrad)) != 0;
+    const spv::Op opcode =
+        dref ? (explicit_lod ? spv::Op::OpImageSampleDrefExplicitLod
+                             : spv::Op::OpImageSampleDrefImplicitLod)
+             : (explicit_lod ? spv::Op::OpImageSampleExplicitLod
+                             : spv::Op::OpImageSampleImplicitLod);
+    return t.m.Emit(opcode, dref ? t.t_f : texel_ty, ops);
+  };
+  const u32 texel_n = dref ? 1u : 4u;
+  const Id texel_comp_ty = dref ? t.t_f : comp_ty;
+  // The level the sampler reads for LOD `lambda` (relative to the view's
+  // base level; unless `biased`, still without the sampler's LOD bias): the
+  // S#'s bias and MIN/MAX_LOD applied, clamped to the view's levels.
+  struct LevelPick {
+    Id level, top, mip_filter, sampler_bias;
+  };
+  const auto pick_level = [&](Id lambda, bool biased) {
+    t.RequireImageQuery();
+    const u32 ssamp = ((w1 >> 21) & 0x1F) * 4;
+    const Id s1 = t.Sg(ssamp + 1), s2 = t.Sg(ssamp + 2);
+    const auto fixed8 = [&](Id v) {
+      return t.FMul(t.m.Emit(spv::Op::OpConvertSToF, t.t_f, {v}),
+                    t.F32(1.f / 256.f));
     };
-    if (deriv_dims == 1)
-      return scaled(0);
-    Id c[3];
-    for (u32 i = 0; i < deriv_dims; i++)
-      c[i] = scaled(i);
-    return t.m.CompositeConstruct(t.m.TypeVec(t.t_f, deriv_dims),
-                                  deriv_dims == 2
-                                      ? base::Vector<Id>{c[0], c[1]}
-                                      : base::Vector<Id>{c[0], c[1], c[2]});
+    LevelPick p;
+    p.sampler_bias = fixed8(t.m.Emit(
+        spv::Op::OpShiftRightArithmetic, t.t_i,
+        {t.m.Bitcast(t.t_i, t.Shl(s2, t.U32(18))), t.U32(18)}));
+    const Id min_lod = fixed8(t.m.Bitcast(t.t_i, t.And(s1, t.U32(0xFFF))));
+    const Id max_lod = t.Ext2(
+        GLSLstd450FMax, min_lod,
+        fixed8(t.m.Bitcast(t.t_i, t.And(t.Shr(s1, t.U32(12)), t.U32(0xFFF)))));
+    p.mip_filter = t.And(t.Shr(s2, t.U32(26)), t.U32(3));
+    Id level = biased ? lambda : t.FAdd(lambda, p.sampler_bias);
+    level = t.m.ExtInst(t.t_f, GLSLstd450NClamp, {level, min_lod, max_lod});
+    const Id levels = t.m.Emit(spv::Op::OpImageQueryLevels, t.t_u, {image()});
+    p.top = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                     {t.Sub(t.UMax(levels, t.U32(1)), t.U32(1))});
+    p.level = t.m.ExtInst(t.t_f, GLSLstd450NClamp, {level, t.F32(0.f), p.top});
+    return p;
+  };
+  // Vulkan takes no run-time offset on a sample that is not a gather. Shift
+  // the coordinates by the offset in texels of each level read instead: the
+  // nearest level, or the two around it blended, per the S#'s mip filter.
+  const auto offset_sample = [&](Id lambda, bool biased) {
+    const LevelPick pick = pick_level(lambda, biased);
+    const Id level = pick.level, top = pick.top;
+    const Id mip_filter = pick.mip_filter, sampler_bias = pick.sampler_bias;
+    const Id lower = t.Ext1(GLSLstd450Floor, level);
+    const Id nearest = t.SelectF(t.IsZero(mip_filter), t.F32(0.f),
+                                 t.Ext1(GLSLstd450Floor,
+                                        t.FAdd(level, t.F32(.5f))));
+    const auto at_level = [&](Id l) {
+      const Id size = t.m.Emit(
+          spv::Op::OpImageQuerySizeLod, t.m.TypeVec(t.t_u, coord_components),
+          {image(), t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {l})});
+      const auto shifted = [&](Id c, u32 axis) {
+        const Id extent = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                                   {t.m.CompositeExtract(t.t_u, size, axis)});
+        return t.FAdd(c, t.FDiv(t.m.Emit(spv::Op::OpConvertSToF, t.t_f,
+                                         {offset_xyz[axis]}),
+                                extent));
+      };
+      const Id sx = shifted(x, 0), sy = is_1d ? y : shifted(y, 1);
+      const Id coord =
+          is_3d ? t.m.CompositeConstruct(t.t_v3, {sx, sy, shifted(slice, 2)})
+                : coord_at(sx, sy);
+      // The sampler adds its bias to an explicit LOD too.
+      return sample(coord, kLod, {t.FSub(l, sampler_bias)});
+    };
+    const Id point = at_level(nearest);
+    if (int_img)
+      return point;
+    const Id below = at_level(lower);
+    const Id above = at_level(t.Ext2(GLSLstd450FMin,
+                                     t.FAdd(lower, t.F32(1.f)), top));
+    const Id frac = t.FSub(level, lower);
+    const Id weight = dref ? frac
+                           : t.m.CompositeConstruct(t.t_v4,
+                                                    {frac, frac, frac, frac});
+    const Id blended = t.m.ExtInst(dref ? t.t_f : t.t_v4, GLSLstd450FMix,
+                                   {below, above, weight});
+    return SelectVec(t, t.Eq(mip_filter, t.U32(2)), blended, point,
+                     texel_comp_ty, texel_n);
   };
 
   Id texel;
-  if (query_lod) {
-    t.RequireImageQuery();
-    const Id lod = t.m.Emit(spv::Op::OpImageQueryLod, t.t_v2, {si, uv});
-    texel = t.m.CompositeConstruct(
-        t.t_v4, {t.m.CompositeExtract(t.t_f, lod, 0),
-                 t.m.CompositeExtract(t.t_f, lod, 1), t.F32(0.f), t.F32(0.f)});
-  } else if (op == 0x00 || op == 0x01) {
-    const Id ix = t.m.Bitcast(t.t_i, addr_u(0));
-    const Id iy =
-        is_1d ? t.m.Bitcast(t.t_i, t.U32(0)) : t.m.Bitcast(t.t_i, addr_u(1));
-    const Id ic = coord_components == 3
-                      ? t.m.CompositeConstruct(
-                            t.m.TypeVec(t.t_i, 3),
-                            {ix, iy, t.m.Bitcast(t.t_i, addr_u(is_1d ? 1 : 2))})
-                      : t.m.CompositeConstruct(t.m.TypeVec(t.t_i, 2), {ix, iy});
-    const Id img = t.m.Emit(spv::Op::OpImage, img_ty, {si});
-    Id lod = t.U32(0);
-    if (op == 0x01) {
+  if (form.get_lod) {
+    // {LOD clamped to the view's levels, raw LOD}.
+    Id lod_x = t.F32(0.f), lod_y = t.F32(0.f);
+    if (fragment) {
       t.RequireImageQuery();
-      const Id levels = t.m.Emit(spv::Op::OpImageQueryLevels, t.t_u, {img});
-      lod = t.UMin(addr_u(addr_components), t.Sub(levels, t.U32(1)));
+      const Id q = t.m.Emit(spv::Op::OpImageQueryLod, t.t_v2, {si, lod_coord});
+      lod_x = t.m.CompositeExtract(t.t_f, q, 0);
+      lod_y = t.m.CompositeExtract(t.t_f, q, 1);
+    } else if (compute) {
+      lod_y = grad_lod();
+      const Id levels = t.m.Emit(spv::Op::OpImageQueryLevels, t.t_u, {image()});
+      const Id top = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                              {t.Sub(t.UMax(levels, t.U32(1)), t.U32(1))});
+      lod_x = t.m.ExtInst(t.t_f, GLSLstd450NClamp, {lod_y, t.F32(0.f), top});
     }
-    texel =
-        t.m.Emit(spv::Op::OpImageFetch, texel_ty, {img, ic, lod_operand, lod});
-  } else if (op == 0x24) {
-    texel =
-        t.m.Emit(spv::Op::OpImageSampleExplicitLod, texel_ty,
-                 {si, uv, lod_operand, addr_f(body_index + addr_components)});
-  } else if (derivs && dref) {
-    texel = t.m.Emit(spv::Op::OpImageSampleDrefExplicitLod, t.t_f,
-                     {si, uv, addr_f(dref_index), grad_operand, deriv_vec(0),
-                      deriv_vec(deriv_dims)});
-  } else if (derivs) {
-    texel =
-        t.m.Emit(spv::Op::OpImageSampleExplicitLod, texel_ty,
-                 {si, uv, grad_operand, deriv_vec(0), deriv_vec(deriv_dims)});
-  } else if (op == 0x28) {
-    texel = t.m.Emit(spv::Op::OpImageSampleDrefImplicitLod, t.t_f,
-                     {si, uv, addr_f(dref_index)});
-  } else if (op == 0x2f) {
-    texel = t.m.Emit(spv::Op::OpImageSampleDrefExplicitLod, t.t_f,
-                     {si, uv, addr_f(dref_index), lod_operand, t.F32(0.0f)});
-  } else if (op == 0x27 || op == 0x37) {
-    texel = t.m.Emit(spv::Op::OpImageSampleExplicitLod, texel_ty,
-                     {si, uv, lod_operand, t.F32(0.0f)});
-  } else if (gather && dref) {
-    texel = t.m.Emit(spv::Op::OpImageDrefGather, t.t_v4,
-                     {si, uv, addr_f(dref_index)});
+    // A vertex shader's lanes are no pixel quad: the hardware lands on 0.
+    const Id comps[4] = {lod_x, lod_y, t.F32(0.f), t.F32(0.f)};
+    u32 out = 0;
+    for (u32 i = 0; i < 4; i++)
+      if (dmask & (1u << i))
+        t.SetVgF(vdata + out++, comps[i]);
+    finish(out);
+    return;
+  } else if (gather && form.lz) {
+    texel = dref ? t.m.Emit(spv::Op::OpImageDrefGather, t.t_v4,
+                            {si, uv, dref_value})
+                 : [&] {
+                     u32 component = 0;
+                     while (component < 3 && !(dmask & (1u << component)))
+                       component++;
+                     return t.m.Emit(spv::Op::OpImageGather, texel_ty,
+                                     {si, uv, t.U32(component)});
+                   }();
   } else if (gather) {
+    // Vulkan gathers only from the base level. Elsewhere, gather the 2x2
+    // footprint at the selected level from four point samples at its texel
+    // centres, which return those texels exactly whatever the filter, with
+    // the sampler's addressing.
+    Id lambda = t.F32(0.f);
+    bool biased = false;
+    if (form.lod) {
+      lambda = addr_f(lod_index);
+    } else if (fragment) {
+      lambda = query_lod();  // Vulkan's includes the sampler bias
+      biased = true;
+    } else if (compute) {
+      lambda = grad_lod();
+    }
+    if (form.clamp)
+      lambda = t.Ext2(GLSLstd450NMax, lambda, clamp_value);
+    const LevelPick pick = pick_level(lambda, biased);
+    // One level: the nearest, or the base one under mip filter NONE.
+    const Id mip = t.SelectB(
+        t.IsZero(pick.mip_filter), t.U32(0),
+        t.m.Emit(spv::Op::OpConvertFToU, t.t_u,
+                 {t.Ext1(GLSLstd450Floor, t.FAdd(pick.level, t.F32(.5f)))}));
+    // The sampler adds its bias to an explicit LOD too.
+    const Id mip_f = t.FSub(t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {mip}),
+                            pick.sampler_bias);
+    const Id size = t.m.Emit(spv::Op::OpImageQuerySizeLod,
+                             t.m.TypeVec(t.t_u, coord_components),
+                             {image(), mip});
+    const Id w = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                          {t.m.CompositeExtract(t.t_u, size, 0)});
+    const Id h = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                          {t.m.CompositeExtract(t.t_u, size, 1)});
+    Id i0 = t.Ext1(GLSLstd450Floor, t.FSub(t.FMul(x, w), t.F32(.5f)));
+    Id j0 = t.Ext1(GLSLstd450Floor, t.FSub(t.FMul(y, h), t.F32(.5f)));
+    if (offset) {
+      i0 = t.FAdd(i0, t.m.Emit(spv::Op::OpConvertSToF, t.t_f, {offset_xyz[0]}));
+      j0 = t.FAdd(j0, t.m.Emit(spv::Op::OpConvertSToF, t.t_f, {offset_xyz[1]}));
+    }
     u32 component = 0;
     while (component < 3 && !(dmask & (1u << component)))
       component++;
-    texel =
-        t.m.Emit(spv::Op::OpImageGather, texel_ty, {si, uv, t.U32(component)});
-  } else if (bias) {
-    texel = t.m.Emit(spv::Op::OpImageSampleImplicitLod, texel_ty,
-                     {si, uv, static_cast<u32>(spv::ImageOperandsMask::Bias),
-                      addr_f(bias_index)});
+    // Result order: (i0, j1), (i1, j1), (i1, j0), (i0, j0).
+    static constexpr u32 kCorner[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+    Id parts[4];
+    for (u32 k = 0; k < 4; k++) {
+      const Id cx = t.FDiv(t.FAdd(i0, t.F32(kCorner[k][0] + .5f)), w);
+      const Id cy = t.FDiv(t.FAdd(j0, t.F32(kCorner[k][1] + .5f)), h);
+      const Id s = sample(coord_at(cx, cy), kLod, {mip_f});
+      parts[k] = dref ? s : t.m.CompositeExtract(comp_ty, s, component);
+    }
+    texel = t.m.CompositeConstruct(dref ? t.t_v4 : texel_ty,
+                                   {parts[0], parts[1], parts[2], parts[3]});
+  } else if (offset && !form.lz) {
+    Id lambda = t.F32(0.f);
+    bool biased = false;
+    if (form.lod) {
+      lambda = addr_f(lod_index);
+    } else if (have_grads) {
+      lambda = grad_lod();
+    } else if (fragment) {
+      lambda = query_lod();  // Vulkan's includes the sampler bias
+      biased = true;
+    }
+    if (form.clamp)
+      lambda = t.Ext2(GLSLstd450NMax, lambda, clamp_value);
+    texel = offset_sample(lambda, biased);
+  } else if (form.lz) {
+    texel = sample(uv, kLod, {t.F32(0.f)});
+  } else if (form.lod) {
+    texel = sample(uv, kLod, {addr_f(lod_index)});
+  } else if (have_grads) {
+    texel = sample(uv, kGrad, {vec(ddx), vec(ddy)});
+    if (form.clamp)
+      texel = SelectVec(t, t.FLt(grad_lod(), clamp_value),
+                        sample(uv, kLod, {clamp_value}), texel,
+                        texel_comp_ty, texel_n);
+  } else if (fragment) {
+    texel = bias ? sample(uv, kBias, {bias_value})
+                 : sample(uv, 0, {});
+    if (form.clamp)
+      texel = SelectVec(t, t.FLt(query_lod(), clamp_value),
+                        sample(uv, kLod, {clamp_value}), texel,
+                        texel_comp_ty, texel_n);
   } else {
-    texel = t.m.Emit(spv::Op::OpImageSampleImplicitLod, texel_ty, {si, uv});
+    // A vertex shader's lanes are no pixel quad: implicit forms sample
+    // level 0, or the clamp above it.
+    const Id lod = form.clamp ? t.Ext2(GLSLstd450FMax, clamp_value, t.F32(0.f))
+                              : t.F32(0.f);
+    texel = sample(uv, kLod, {lod});
   }
 
   if (!dref && !gather && (kPsTexBind == 0 || bind == (u32)(kPsTexBind - 1)) &&
@@ -1068,44 +2050,47 @@ void EmitMimg(Translator& t,
         t.t_v4, {t.FMul(x, t.F32(kDebugUv)), t.FMul(y, t.F32(kDebugUv)),
                  t.F32(0.f), t.F32(1.f)});
 
-  if (gather) {
-    Id g[4];
-    for (int i = 0; i < 4; i++)
-      g[i] = int_img ? t.m.CompositeExtract(t.t_u, texel, i)
-                     : t.m.Bitcast(t.t_u, t.m.CompositeExtract(t.t_f, texel, i));
-    if (d16) {
-      t.SetVg(vdata, PackD16(t, g[0], g[1], int_img));
-      t.SetVg(vdata + 1, PackD16(t, g[2], g[3], int_img));
+  const bool int_texel = int_img && !dref;
+  // Packs `values` into D16 registers, or writes them a dword each.
+  const auto write_values = [&](const base::Vector<Id>& values) {
+    if (!d16) {
+      for (u32 k = 0; k < values.size(); k++)
+        t.SetVg(vdata + k, values[k]);
+      finish(static_cast<u32>(values.size()));
       return;
     }
+    for (u32 k = 0; k < values.size(); k += 2)
+      t.SetVg(vdata + k / 2,
+              PackD16(t, values[k],
+                      k + 1 < values.size() ? values[k + 1] : t.U32(0),
+                      int_texel));
+    finish(static_cast<u32>(values.size() + 1) / 2);
+  };
+  if (gather) {
+    base::Vector<Id> values;
     for (int i = 0; i < 4; i++)
-      t.SetVg(vdata + i, g[i]);
+      values.push_back(
+          int_texel ? t.m.CompositeExtract(t.t_u, texel, i)
+                    : t.m.Bitcast(t.t_u, t.m.CompositeExtract(t.t_f, texel, i)));
+    write_values(values);
     return;
   }
   if (dref) {
-    if (dmask)
-      t.SetVgF(vdata, texel);
-    if (dmask && d16)
-      t.SetVg(vdata, PackD16(t, t.Vg(vdata), t.U32(0), false));
+    // The compare result lands in every requested channel's slot.
+    base::Vector<Id> values;
+    for (u32 i = 0; i < 4; i++)
+      if (dmask & (1u << i))
+        values.push_back(t.m.Bitcast(t.t_u, texel));
+    write_values(values);
     return;
   }
   base::Vector<Id> values;
   for (int i = 0; i < 4; i++)
     if (dmask & (1 << i))
-      values.push_back(int_img ? t.m.CompositeExtract(t.t_u, texel, i)
-                               : t.m.Bitcast(t.t_u, t.m.CompositeExtract(
-                                                        t.t_f, texel, i)));
-  if (d16) {
-    // D16 results pack two 16-bit channels per register.
-    for (u32 k = 0; k < values.size(); k += 2)
-      t.SetVg(vdata + k / 2,
-              PackD16(t, values[k],
-                      k + 1 < values.size() ? values[k + 1] : t.U32(0),
-                      int_img));
-    return;
-  }
-  for (u32 k = 0; k < values.size(); k++)
-    t.SetVg(vdata + k, values[k]);
+      values.push_back(
+          int_img ? t.m.CompositeExtract(t.t_u, texel, i)
+                  : t.m.Bitcast(t.t_u, t.m.CompositeExtract(t.t_f, texel, i)));
+  write_values(values);
 }
 
 namespace {
@@ -1130,6 +2115,18 @@ u32 GfxMtbufLoadDwords(u32 opcode) {
   return opcode <= 0x03 ? opcode + 1 : 0;
 }
 
+// Stores (format, byte, short, dword..x4) and atomics.
+bool GfxMubufWrites(u32 op) {
+  AtomicOp kind;
+  bool wide;
+  return (op >= 0x04 && op <= 0x07) || op == 0x18 || op == 0x1a ||
+         (op >= 0x1c && op <= 0x1f) || DecodeVmemAtomic(op, &kind, &wide);
+}
+
+bool GfxMtbufWrites(u32 opcode) {
+  return opcode >= 0x04 && opcode <= 0x07;
+}
+
 }  // namespace
 
 void PlanGfxBuffers(const Program& program,
@@ -1137,7 +2134,10 @@ void PlanGfxBuffers(const Program& program,
                     const base::HashSet<u32>* claimed,
                     base::Vector<ShaderBuffer>& buffers,
                     base::HashMap<u32, u32>& bindings,
-                    const u8* reachable) {
+                    const u8* reachable,
+                    u32 binding_limit) {
+  if (!binding_limit)
+    binding_limit = MaxGfxBuffers();
   struct ScalarLoad {
     u32 sgpr;
     u32 dwords;
@@ -1177,7 +2177,10 @@ void PlanGfxBuffers(const Program& program,
     const bool load = inst.enc == Enc::kMubuf
                           ? GfxMubufLoadDwords((w >> 18) & 0x7F) != 0
                           : GfxMtbufLoadDwords(inst.opcode) != 0;
-    if (!load)
+    const bool write = inst.enc == Enc::kMubuf
+                           ? GfxMubufWrites((w >> 18) & 0x7F)
+                           : GfxMtbufWrites(inst.opcode);
+    if (!load && !write)
       continue;
     if (claimed && claimed->count(inst.pc))
       continue;
@@ -1187,18 +2190,208 @@ void PlanGfxBuffers(const Program& program,
     const auto found = binding_by_descriptor.find(key);
     if (found != binding_by_descriptor.end()) {
       bindings[inst.pc] = found->second;
+      for (ShaderBuffer& buffer : buffers)
+        if (buffer.binding == found->second)
+          buffer.written |= write;
       continue;
     }
     const u32 binding = first_binding + static_cast<u32>(buffers.size());
-    if (binding >= MaxGfxBuffers()) {
+    if (binding >= binding_limit) {
       WarnUnsupported("mubuf.binding-count", binding + 1);
       continue;
     }
     binding_by_descriptor[key] = binding;
     bindings[inst.pc] = binding;
-    buffers.push_back({binding, srsrc, inst.pc});
+    ShaderBuffer buffer{binding, srsrc, inst.pc};
+    buffer.written = write;
+    buffers.push_back(buffer);
   }
 }
+
+namespace {
+
+template <typename Body>
+void IfGfxWrite(Translator& t, Id cond, const Body& body) {
+  const Id run = t.m.NewBlock(), done = t.m.NewBlock();
+  t.m.SelectionMerge(done);
+  t.m.BranchConditional(cond, run, done);
+  t.m.OpenBlock(run);
+  body();
+  t.m.Branch(done);
+  t.m.OpenBlock(done);
+}
+
+// A 64-bit view of a graphics buffer binding for the _x2 atomics.
+Id GfxSsbo64Ptr(Translator& t, u32 binding, Id qword) {
+  t.m.Capability(spv::Capability::Int64);
+  const Id u64 = t.m.TypeInt(64, false);
+  Id& var = t.gfx_buf64_vars[binding];
+  if (!var) {
+    const Id run = t.m.TypeRuntimeArray(u64);
+    t.m.Decorate(run, spv::Decoration::ArrayStride, {8});
+    const Id block = t.m.TypeStruct({run});
+    t.m.Decorate(block, spv::Decoration::Block);
+    t.m.MemberDecorate(block, 0, spv::Decoration::Offset, {0});
+    var = t.m.Variable(t.m.TypePointer(spv::StorageClass::StorageBuffer, block),
+                       spv::StorageClass::StorageBuffer);
+    t.m.Decorate(var, spv::Decoration::DescriptorSet, {2});
+    t.m.Decorate(var, spv::Decoration::Binding, {binding});
+    t.m.Name(var, "rawbuf64_" + base::ToString(binding));
+  }
+  return t.m.AccessChain(t.m.TypePointer(spv::StorageClass::StorageBuffer, u64),
+                         var, {t.U32(0), qword});
+}
+
+}  // namespace
+
+// Buffer stores and atomics in a vertex or pixel shader. The binding is a
+// writable copy of the guest bytes the renderer stages before the draw and
+// publishes after it; an inactive lane does nothing and an access past the
+// guest bytes is dropped (an atomic returns 0), as the hardware drops it.
+// A helper invocation of a pixel quad: its stores are discarded and its
+// atomics return undefined values, so a compare-exchange loop there would
+// never finish. Helpers skip buffer writes altogether.
+Id IsHelper(Translator& t, StageContext& sc) {
+  if (!sc.is_ps)
+    return t.m.ConstBool(false);
+  if (!sc.helper_var) {
+    sc.helper_var = t.m.Variable(
+        t.m.TypePointer(spv::StorageClass::Input, t.t_bool),
+        spv::StorageClass::Input);
+    t.m.Decorate(sc.helper_var, spv::Decoration::BuiltIn,
+                 {static_cast<u32>(spv::BuiltIn::HelperInvocation)});
+    t.m.Name(sc.helper_var, "helper_invocation");
+    sc.iface->push_back(sc.helper_var);
+  }
+  return t.m.Load(t.t_bool, sc.helper_var);
+}
+
+namespace {
+
+void EmitGfxBufferWrite(Translator& t,
+                        const Inst& inst,
+                        StageContext& sc,
+                        u32 binding) {
+  const u32 w = inst.raw[0], w1 = inst.raw[1];
+  const bool mtbuf = inst.enc == Enc::kMtbuf;
+  const u32 op = mtbuf ? inst.opcode : (w >> 18) & 0x7F;
+  const u32 inst_offset = w & 0xFFF;
+  const bool offen = (w >> 12) & 1, idxen = (w >> 13) & 1;
+  const u32 vaddr = w1 & 0xFF, vdata = (w1 >> 8) & 0xFF;
+  const u32 srsrc = ((w1 >> 16) & 0x1F) * 4, soffset = (w1 >> 24) & 0xFF;
+  const spv::StorageClass storage = spv::StorageClass::StorageBuffer;
+  const Id var = t.EnsureGfxBuffer(binding);
+  const Id dwords = GfxSsboDwords(t, var);
+  const Id byte_off = BufferByteOffset(t, inst, inst_offset, idxen, offen,
+                                       vaddr, srsrc, soffset);
+  const Id dword_idx = t.Shr(byte_off, t.U32(2));
+  const Id active =
+      t.LAnd(t.LaneActive(t.Exec()),
+             t.m.Emit(spv::Op::OpLogicalNot, t.t_bool, {IsHelper(t, sc)}));
+  const Id p_u = t.m.TypePointer(storage, t.t_u);
+  const auto ptr = [&](Id idx) {
+    return t.m.AccessChain(p_u, var, {t.U32(0), idx});
+  };
+  const auto writable = [&](Id idx) {
+    return t.LAnd(active, t.Ult(idx, dwords));
+  };
+
+  AtomicOp kind;
+  bool wide = false;
+  if (!mtbuf && DecodeVmemAtomic(op, &kind, &wide)) {
+    const bool glc = (w >> 14) & 1;
+    const bool cmp = kind == AtomicOp::kCmpSwap || kind == AtomicOp::kFCmpSwap;
+    const AtomicPair a{t.Vg(vdata), wide ? t.Vg(vdata + 1) : t.U32(0)};
+    AtomicPair b = a;
+    if (cmp)
+      b = wide ? AtomicPair{t.Vg(vdata + 2), t.Vg(vdata + 3)}
+               : AtomicPair{t.Vg(vdata + 1), t.U32(0)};
+    // The _x2 forms address the aligned qword.
+    const Id first = wide ? t.And(dword_idx, t.U32(~1u)) : dword_idx;
+    const Id ok = writable(wide ? t.Add(first, t.U32(1)) : first);
+    // A lane that skips keeps its VGPRs when inactive, else reads 0.
+    const AtomicPair skipped{t.SelectB(active, t.U32(0), a.lo),
+                             wide ? t.SelectB(active, t.U32(0), a.hi)
+                                  : t.U32(0)};
+    const Id from = t.m.CurrentBlock(), run = t.m.NewBlock(),
+             done = t.m.NewBlock();
+    t.m.SelectionMerge(done);
+    t.m.BranchConditional(ok, run, done);
+    t.m.OpenBlock(run);
+    AtomicPair old;
+    if (!wide) {
+      old.lo = EmitAtomic32(t, ptr(first), storage, spv::Scope::Device, kind,
+                            a.lo, b.lo);
+      old.hi = t.U32(0);
+    } else if (HostInt64Atomics()) {
+      old = EmitAtomic64(t, GfxSsbo64Ptr(t, binding, t.Shr(first, t.U32(1))),
+                         storage, spv::Scope::Device, kind, a, b);
+    } else {
+      const Id slot =
+          t.And(t.Shr(first, t.U32(1)), t.U32(kGfxWriteTailDwords - 1));
+      const Id lock = ptr(t.Add(dwords, slot));
+      old = EmitLockedRmw64(t, ptr(first), ptr(t.Add(first, t.U32(1))), lock,
+                            storage, spv::Scope::Device, kind, a, b);
+    }
+    const Id end = t.m.CurrentBlock();
+    t.m.Branch(done);
+    t.m.OpenBlock(done);
+    const Id lo =
+        t.m.Emit(spv::Op::OpPhi, t.t_u, {old.lo, end, skipped.lo, from});
+    const Id hi =
+        t.m.Emit(spv::Op::OpPhi, t.t_u, {old.hi, end, skipped.hi, from});
+    if (glc) {
+      t.SetVg(vdata, lo);
+      if (wide)
+        t.SetVg(vdata + 1, hi);
+    }
+    return;
+  }
+  if (!mtbuf && op >= 0x1c && op <= 0x1f) {
+    const u32 n = op == 0x1c ? 1 : op == 0x1d ? 2 : op == 0x1e ? 4 : 3;
+    for (u32 i = 0; i < n; i++) {
+      const Id idx = t.Add(dword_idx, t.U32(i));
+      IfGfxWrite(t, writable(idx),
+                 [&] { t.m.Store(ptr(idx), t.Vg(vdata + i)); });
+    }
+    return;
+  }
+  if (!mtbuf && (op == 0x18 || op == 0x1a)) {
+    // Byte and short stores: only their bits of the dword, atomically
+    // against the lanes writing its other bytes.
+    const u32 bits = op == 0x18 ? 8 : 16;
+    const Id shift =
+        t.Shl(t.And(byte_off, t.U32(bits == 8 ? 3 : 2)), t.U32(3));
+    const Id mask = t.Shl(t.U32((1u << bits) - 1), shift);
+    IfGfxWrite(t, writable(dword_idx), [&] {
+      EmitAtomic32(t, ptr(dword_idx), storage, spv::Scope::Device,
+                   AtomicOp::kMskor, mask,
+                   t.And(t.Shl(t.Vg(vdata), shift), mask));
+    });
+    return;
+  }
+  // buffer_store_format_* take the V#'s format, tbuffer_store_format_* the
+  // instruction's.
+  const u32 n = (op & 3) + 1;
+  Id dfmt, nfmt;
+  if (mtbuf) {
+    dfmt = t.U32((w >> 19) & 0xF);
+    nfmt = t.U32((w >> 23) & 0x7);
+  } else {
+    const Id w3 = t.Sg(srsrc + 3);
+    dfmt = t.And(t.Shr(w3, t.U32(15)), t.U32(0xF));
+    nfmt = t.And(t.Shr(w3, t.U32(12)), t.U32(0x7));
+  }
+  const BufferFormat f = DecodeBufferFormat(t, dfmt, nfmt);
+  for (u32 i = 0; i < n; i++) {
+    FormattedStore st = FormatStoreValue(t, f, byte_off, i, t.Vg(vdata + i));
+    st.keep = t.LAnd(st.keep, writable(st.idx));
+    WriteFormatted(t, st, storage, ptr,
+                   [&](Id idx, Id raw) { t.m.Store(ptr(idx), raw); });
+  }
+}
+
+}  // namespace
 
 void EmitGfxMubuf(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 w = inst.raw[0], w1 = inst.raw[1];
@@ -1208,6 +2401,11 @@ void EmitGfxMubuf(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 srsrc = ((w1 >> 16) & 0x1F) * 4, soffset = (w1 >> 24) & 0xFF;
   const u32 n = GfxMubufLoadDwords(op);
   const auto it = sc.gfx_buf_bind.find(inst.pc);
+  if (GfxMubufWrites(op) && it != sc.gfx_buf_bind.end() &&
+      t.gfx_buf_written.count(it->second)) {
+    EmitGfxBufferWrite(t, inst, sc, it->second);
+    return;
+  }
   if (!n || it == sc.gfx_buf_bind.end()) {
     WarnUnsupported(sc.is_ps ? "mubuf.ps" : "mubuf.vs", op, w, w1);
     return;
@@ -1245,26 +2443,27 @@ void EmitGfxMtbuf(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 vaddr = w1 & 0xFF, vdata = (w1 >> 8) & 0xFF;
   const u32 srsrc = ((w1 >> 16) & 0x1F) * 4, soffset = (w1 >> 24) & 0xFF;
   const u32 n = GfxMtbufLoadDwords(inst.opcode);
-  if (!n) {
-    AuditNote("mtbuf.store.gfx", inst.opcode);
+  const auto it = sc.gfx_buf_bind.find(inst.pc);
+  if (!n && it != sc.gfx_buf_bind.end() &&
+      t.gfx_buf_written.count(it->second)) {
+    EmitGfxBufferWrite(t, inst, sc, it->second);
     return;
   }
-  const auto it = sc.gfx_buf_bind.find(inst.pc);
-  if (it == sc.gfx_buf_bind.end()) {
+  if (!n || it == sc.gfx_buf_bind.end()) {
     WarnUnsupported(sc.is_ps ? "mtbuf.ps" : "mtbuf.vs", inst.opcode, w, w1);
     return;
   }
-  if (!MtbufIsRawDwords(inst, n))
-    WarnUnsupported("mtbuf.raw-format", inst.opcode, w, w1);
   const Id var = t.EnsureGfxBuffer(it->second);
   const Id byte_off = t.UMin(BufferByteOffset(t, inst, inst_offset, idxen,
                                               offen, vaddr, srsrc, soffset),
                              t.U32(kGfxBufferDwords * 4 - 4));
-  const Id dword_idx = t.Shr(byte_off, t.U32(2));
+  const BufferFormat format = DecodeBufferFormat(
+      t, t.U32((w >> 19) & 0xF), t.U32((w >> 23) & 0x7));
+  base::Vector<Id> values;
   for (u32 i = 0; i < n; i++)
-    t.SetVg(vdata + i, GfxSsboLoad(t, var,
-                                   t.UMin(t.Add(dword_idx, t.U32(i)),
-                                          t.U32(kGfxBufferDwords - 1))));
+    values.push_back(FormattedComponent(t, format, var, byte_off, i));
+  for (u32 i = 0; i < n; i++)
+    t.SetVg(vdata + i, values[i]);
 }
 
 namespace {
@@ -1278,18 +2477,33 @@ bool ScalarWrites(const Inst& inst, u32& first, u32& count) {
   switch (inst.enc) {
     case Enc::kSop1:
       first = (w >> 16) & 0x7F;
+      if (op == 0x30 || op == 0x31) {  // s_movreld: SGPR[sdst + M0]
+        first = 0;
+        count = 128;
+        return true;
+      }
       if (op == 0x04 || op == 0x06 || op == 0x08 || op == 0x0a || op == 0x0c ||
           op == 0x1f || op == 0x21 || (op >= 0x24 && op <= 0x2b) || op == 0x2d)
         count = 2;
       return true;
     case Enc::kSop2:
       first = (w >> 16) & 0x7F;
+      if (op == 0x2b) {  // s_cbranch_g_fork pushes onto SGPR[CSP * 4]
+        first = 0;
+        count = 32;
+        return true;
+      }
       if ((op >= 0x0b && op <= 0x1f && (op & 1)) || op == 0x21 || op == 0x23 ||
           op == 0x25 || op == 0x29 || op == 0x2a)
         count = 2;
       return true;
     case Enc::kSopk:
       first = (w >> 16) & 0x7F;
+      if (op == 0x11) {  // s_cbranch_i_fork pushes onto SGPR[CSP * 4]
+        first = 0;
+        count = 32;
+        return true;
+      }
       return op == 0x00 || op == 0x02 || op == 0x0f || op == 0x10 ||
              op == 0x12;
     case Enc::kVop1:
@@ -1396,6 +2610,12 @@ bool PlanCsResources(const Program& program,
     switch (inst.enc) {
       case Enc::kSmrd: {
         const u32 op = inst.opcode, sbase = (w >> 9) & 0x3F;
+        if (op == 0x1e) {  // s_memtime: no resource, writes an SGPR pair
+          overwrite((w >> 15) & 0x7F, 2, inst_idx);
+          break;
+        }
+        if (op == 0x1d || op == 0x1f)  // s_dcache_inv(_vol)
+          break;
         if (op > 0x0c)
           return reject("cs.plan.smrd");
         const u32 n = op < 0x08 ? (1u << op) : SmrdLoadCount(op);
@@ -1418,6 +2638,8 @@ bool PlanCsResources(const Program& program,
         const bool store = (op >= 0x04 && op <= 0x07) || op == 0x18 ||
                            op == 0x1a || (op >= 0x1c && op <= 0x1f);
         const bool atomic = MubufAtomic(op);
+        if (MubufCacheOp(op))
+          break;
         if (!load && !store && !atomic)
           return reject("cs.plan.mubuf");
         const u32 store_bytes = op >= 0x04 && op <= 0x07 ? (op - 3) * 4
@@ -1428,6 +2650,11 @@ bool PlanCsResources(const Program& program,
                                 : op == 0x1e             ? 16
                                 : op == 0x1f             ? 12
                                                          : 8;
+        AtomicOp kind;
+        bool wide = false;
+        if (atomic && DecodeVmemAtomic(op, &kind, &wide) && wide &&
+            !HostInt64Atomics())
+          uses_gds = true;  // the 64-bit RMW lock lives in the GDS buffer
         if (!resource(inst.pc, srsrc, 4, 0, store || atomic, 0, load || atomic,
                       atomic  ? kUnknownStoreExtent
                       : store ? store_extent(w, w1, store_bytes)
@@ -1452,26 +2679,33 @@ bool PlanCsResources(const Program& program,
       case Enc::kMimg: {
         const u32 op = (w >> 18) & 0x7F;
         const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
-        const bool r128 = (w & 0x8000) != 0;
-        if (op == 0x0e)
+        const u32 tsharp_dwords = (w & 0x8000) != 0 ? 4 : 8;  // R128
+        // Size queries read only the descriptors.
+        if (op == 0x0e || op == 0x60)
           break;
-        const bool store = op == 0x08 || op == 0x09;
-        const bool load = op == 0x00 || op == 0x01;
-        const bool sample = op >= 0x20 && MimgNamesItsLod(op);
-        if ((!store && !load && !sample) || r128 || srsrc + 7 >= 136)
+        const MimgForm form = DecodeMimgForm(op);
+        const bool store = MimgIsStore(op);
+        const bool atomic = MimgIsAtomic(op);
+        const bool read = op <= 0x05 || form.sample || form.gather;
+        if ((!store && !atomic && !read) || srsrc + tsharp_dwords > 136)
           return reject("cs.plan.mimg");
-        if (!resource(inst.pc, srsrc, 8, 1, store, 0, load || sample))
+        if (!resource(inst.pc, srsrc, tsharp_dwords, 1, store || atomic, 0,
+                      read || atomic))
           return false;
         break;
       }
-      case Enc::kDs:
-        if ((w >> 17) & 1) {
-          if (inst.opcode != 0x3d && inst.opcode != 0x3e)
-            return reject("cs.plan.gds");
+      case Enc::kFlat: {
+        AtomicOp kind;
+        bool wide = false;
+        if (DecodeVmemAtomic((w >> 18) & 0x7F, &kind, &wide) && wide &&
+            !HostInt64Atomics())
           uses_gds = true;
-          break;
-        }
-        if (!lds_dwords && inst.opcode != 0x35)
+        break;
+      }
+      case Enc::kDs:
+        if (DsUsesGds(inst))
+          uses_gds = true;
+        if (!lds_dwords && DsNeedsLds(inst))
           return reject("cs.plan.ds-without-lds");
         break;
       default: {
@@ -1485,6 +2719,36 @@ bool PlanCsResources(const Program& program,
   if (uses_gds)
     r.gds_binding = static_cast<int>(r.resources.size());
   return true;
+}
+
+bool EmitSmrdMisc(Translator& t, const Inst& inst) {
+  switch (inst.opcode) {
+    case 0x1e: {
+      // s_memtime: a 64-bit count that only ever grows within an invocation,
+      // stepping by a nominal 64 clocks per read. Real elapsed time would
+      // need VK_KHR_shader_clock; the ordering and nonzero deltas titles use
+      // it for (spin waits, timing differences) hold either way.
+      const u32 sdst = (inst.raw[0] >> 15) & 0x7F;
+      const Id lo_var = t.HwStateVar(t.clock_var[0], 0);
+      const Id hi_var = t.HwStateVar(t.clock_var[1], 0);
+      const Id lo = t.Add(t.m.Load(t.t_u, lo_var), t.U32(64));
+      const Id hi = t.Add(t.m.Load(t.t_u, hi_var),
+                          t.SelectB(t.Ult(lo, t.U32(64)), t.U32(1), t.U32(0)));
+      t.StoreUncached(lo_var, lo);
+      t.StoreUncached(hi_var, hi);
+      t.SetSg(sdst, lo);
+      t.SetSg(sdst + 1, hi);
+      return true;
+    }
+    case 0x1d:
+    case 0x1f:
+      // There is no scalar data cache in front of guest memory here: every
+      // scalar load reads the buffer, so invalidating it is a no-op.
+      AuditInstTag("dcache-inv: no scalar cache to invalidate");
+      return true;
+    default:
+      return false;
+  }
 }
 
 void EmitCsSmrd(Translator& t, const Inst& inst, StageContext& sc) {
@@ -1504,53 +2768,6 @@ void EmitCsSmrd(Translator& t, const Inst& inst, StageContext& sc) {
   for (u32 i = 0; i < n; i++)
     t.SetSg(sdst + i,
             CsSsboLoad(t, sc, static_cast<u32>(b), t.Add(dword_off, t.U32(i))));
-}
-
-void EmitGdsCounter(Translator& t, const Inst& inst, StageContext& sc) {
-  const u32 w = inst.raw[0], w1 = inst.raw[1];
-  const u32 op = (w >> 18) & 0xFF;
-  const u32 offset = w & 0xFFFF;
-  const u32 vdst = (w1 >> 24) & 0xFF;
-  if (!sc.gds_var)
-    return;
-  const Id p_u = t.m.TypePointer(spv::StorageClass::StorageBuffer, t.t_u);
-  const Id address = t.Add(t.Shr(t.Sg(124), t.U32(16)), t.U32(offset));
-  const Id index = t.UMin(t.Shr(address, t.U32(2)), t.U32(16383));
-  const Id ptr = t.m.AccessChain(p_u, sc.gds_var, {t.U32(0), index});
-  const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
-  const Id relaxed = t.U32(0);
-  if (t.CanExchange() && (t.wave_masks || t.lane_masks || t.full_wave_masks)) {
-    t.WavePublish(t.SelectB(t.LaneActive(t.Exec()), t.U32(1), t.U32(0)));
-    t.Barrier();
-    const Id leader = t.m.NewBlock(), merge = t.m.NewBlock();
-    const Id is_leader = t.Eq(t.WaveLane(), t.U32(0));
-    t.m.SelectionMerge(merge);
-    t.m.BranchConditional(is_leader, leader, merge);
-    t.m.OpenBlock(leader);
-    Id count = t.U32(0);
-    for (u32 lane = 0; lane < base::Min(t.xchg_lanes, t.wave_size); ++lane) {
-      const Id at = t.Add(t.wave_base, t.U32(lane));
-      const Id safe_at = t.UMin(at, t.U32(t.xchg_lanes - 1));
-      const Id active = t.m.Load(t.t_u, t.XchgAt(safe_at));
-      count = t.Add(
-          count, t.SelectB(t.Ult(at, t.U32(t.xchg_lanes)), active, t.U32(0)));
-    }
-    const Id old =
-        t.m.Emit(op == 0x3e ? spv::Op::OpAtomicIAdd : spv::Op::OpAtomicISub,
-                 t.t_u, {ptr, scope, relaxed, count});
-    t.WavePublish(old, 1);
-    t.m.Branch(merge);
-    t.m.OpenBlock(merge);
-    t.Barrier();
-    const Id result = t.WaveFetch(t.U32(0), 1);
-    t.Barrier();
-    t.SetVg(vdst, result);
-    return;
-  }
-  const Id step = t.SelectB(t.LaneActive(t.Exec()), t.U32(1), t.U32(0));
-  t.SetVg(vdst,
-          t.m.Emit(op == 0x3e ? spv::Op::OpAtomicIAdd : spv::Op::OpAtomicISub,
-                   t.t_u, {ptr, scope, relaxed, step}));
 }
 
 void EmitCsGlobal(Translator& t, const Inst& inst, StageContext& sc) {
@@ -1899,6 +3116,10 @@ bool EmitDirectLoad(Translator& t, const Inst& inst, StageContext& sc) {
 void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 w = inst.raw[0], w1 = inst.raw[1];
   const u32 op = (w >> 18) & 0x7F, inst_offset = w & 0xFFF;
+  if (MubufCacheOp(op)) {
+    EmitBufferCacheInvalidate(t);
+    return;
+  }
   const bool offen = (w >> 12) & 1, idxen = (w >> 13) & 1;
   const u32 vaddr = w1 & 0xFF, vdata = (w1 >> 8) & 0xFF;
   const u32 srsrc = ((w1 >> 16) & 0x1F) * 4, soffset = (w1 >> 24) & 0xFF;
@@ -1933,153 +3154,56 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
       value = t.Sar(t.Shl(value, t.U32(32 - bits)), t.U32(32 - bits));
     return value;
   };
-  if (MubufAtomic(op)) {
+  AtomicOp kind;
+  bool wide;
+  if (DecodeVmemAtomic(op, &kind, &wide)) {
     const bool glc = (w >> 14) & 1;
-    // A runtime-addressed buffer is reached through its guest address; an
-    // unmapped one (address 0) skips the atomic and returns 0.
-    const bool runtime = sc.cs_runtime_resources.count(binding) != 0;
-    Id ptr, ptr_hi = 0, result_var = 0, merge = 0;
-    const bool wide_op = kAtomic64 && t.rdna_sources &&
-                         (op == 0x50 || (op >= 0x59 && op <= 0x5b));
-    if (runtime) {
-      const Id wide = t.m.TypeInt(64, false);
-      const Id offset =
-          t.m.Emit(spv::Op::OpShiftLeftLogical, wide,
-                   {t.m.Emit(spv::Op::OpUConvert, wide, {dword_idx}), t.U32(2)});
-      const Id address = CsGuestAddress(
-          t, sc,
-          t.m.Emit(spv::Op::OpIAdd, wide, {CsGuestBase(t, sc, binding), offset}),
-          t.U32(4), true);
-      const Id valid = t.m.Emit(spv::Op::OpINotEqual, t.t_bool,
-                                {address, t.m.ConstNull(wide)});
-      result_var = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
-                                t.m.ConstNull(t.t_u));
-      t.m.Store(result_var, t.U32(0));
-      const Id body = t.m.NewBlock();
-      merge = t.m.NewBlock();
-      t.m.SelectionMerge(merge);
-      t.m.BranchConditional(valid, body, merge);
-      t.m.OpenBlock(body);
-      ptr = t.m.Emit(
-          spv::Op::OpConvertUToPtr,
-          t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u),
-          {address});
-      if (wide_op)
-        ptr_hi = t.m.Emit(
-            spv::Op::OpConvertUToPtr,
-            t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u),
-            {t.m.Emit(spv::Op::OpIAdd, wide,
-                      {address, t.m.Emit(spv::Op::OpUConvert, wide,
-                                         {t.U32(4)})})});
+    const bool cmp = kind == AtomicOp::kCmpSwap || kind == AtomicOp::kFCmpSwap;
+    const AtomicPair a{t.Vg(vdata), wide ? t.Vg(vdata + 1) : 0};
+    AtomicPair b{a.lo, a.hi};
+    if (cmp)
+      b = wide ? AtomicPair{t.Vg(vdata + 2), t.Vg(vdata + 3)}
+               : AtomicPair{t.Vg(vdata + 1), 0};
+    // A dropped (out of range) atomic returns 0.
+    if (glc) {
+      t.SetVg(vdata, t.U32(0));
+      if (wide)
+        t.SetVg(vdata + 1, t.U32(0));
+    }
+    const Id done = BeginCsIndexedStore(t, inst);
+    AtomicPair old;
+    if (sc.cs_runtime_resources.count(binding)) {
+      const Id u64 = t.m.TypeInt(64, false);
+      const Id address = t.m.Emit(
+          spv::Op::OpIAdd, u64,
+          {CsGuestBase(t, sc, binding),
+           t.m.Emit(spv::Op::OpUConvert, u64, {t.And(byte_off, t.U32(~3u))})});
+      old = EmitGuestAtomic(t, sc, address, kind, wide, a, b);
+    } else if (!wide) {
+      old.lo = EmitAtomic32(t, CsSsboPtr(t, sc, binding, dword_idx),
+                            spv::StorageClass::StorageBuffer,
+                            spv::Scope::Device, kind, a.lo, b.lo);
+    } else if (!HostInt64Atomics()) {
+      const Id even = t.And(dword_idx, t.U32(~1u));
+      old = EmitLockedRmw64(
+          t, CsSsboPtr(t, sc, binding, even),
+          CsSsboPtr(t, sc, binding, t.Add(even, t.U32(1))),
+          GdsLock(t, sc, t.Add(t.Shr(even, t.U32(1)), t.U32(binding * 7))),
+          spv::StorageClass::StorageBuffer, spv::Scope::Device, kind, a, b);
     } else {
-      ptr = CsSsboPtr(t, sc, binding, dword_idx);
-      if (wide_op)
-        ptr_hi = CsSsboPtr(t, sc, binding, t.Add(dword_idx, t.U32(1)));
+      old = EmitAtomic64(t, CsSsbo64Ptr(t, sc, binding, dword_idx),
+                         spv::StorageClass::StorageBuffer, spv::Scope::Device,
+                         kind, a, b);
     }
-    const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
-    const Id relaxed = t.U32(0);
-    const Id src = t.Vg(vdata);
-    Id old_value = 0;
-    const auto rmw = [&](spv::Op a) {
-      old_value = t.m.Emit(a, t.t_u, {ptr, scope, relaxed, src});
-    };
-    switch (op) {
-      case 0x30:
-        rmw(spv::Op::OpAtomicExchange);
-        break;
-      case 0x31: {
-        old_value =
-            t.m.Emit(spv::Op::OpAtomicCompareExchange, t.t_u,
-                     {ptr, scope, relaxed, relaxed, src, t.Vg(vdata + 1)});
-        break;
-      }
-      case 0x32:
-        rmw(spv::Op::OpAtomicIAdd);
-        break;
-      case 0x33:
-        rmw(spv::Op::OpAtomicISub);
-        break;
-      case 0x35:
-        rmw(spv::Op::OpAtomicSMin);
-        break;
-      case 0x36:
-        rmw(spv::Op::OpAtomicUMin);
-        break;
-      case 0x37:
-        rmw(spv::Op::OpAtomicSMax);
-        break;
-      case 0x38:
-        rmw(spv::Op::OpAtomicUMax);
-        break;
-      case 0x39:
-        rmw(spv::Op::OpAtomicAnd);
-        break;
-      case 0x3a:
-        rmw(spv::Op::OpAtomicOr);
-        break;
-      case 0x3b:
-        rmw(spv::Op::OpAtomicXor);
-        break;
-      case 0x50:
-      case 0x59:
-      case 0x5a:
-      case 0x5b: {
-        if (!wide_op) {
-          WarnUnsupported("mubuf.atomic", op, w, w1);
-          sc.cs_unsupported = true;
-          return;
-        }
-        // 64-bit swap and bitwise ops as two dword atomics: exact for the
-        // bitwise ops, a swap can tear between its halves.
-        const spv::Op a = op == 0x50   ? spv::Op::OpAtomicExchange
-                          : op == 0x59 ? spv::Op::OpAtomicAnd
-                          : op == 0x5a ? spv::Op::OpAtomicOr
-                                       : spv::Op::OpAtomicXor;
-        old_value = t.m.Emit(a, t.t_u, {ptr, scope, relaxed, src});
-        const Id old_hi = t.m.Emit(a, t.t_u,
-                                   {ptr_hi, scope, relaxed, t.Vg(vdata + 1)});
-        if (glc)
-          t.SetVg(vdata + 1, old_hi);
-        break;
-      }
-      case 0x3f:
-      case 0x40: {
-        // Float min/max as integer atomics: non-negative floats order like
-        // signed ints, negative ones in reverse unsigned order.
-        const bool max = op == 0x40;
-        const Id negative = t.IsNonZero(t.And(src, t.U32(0x80000000u)));
-        const Id var = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
-                                    t.m.ConstNull(t.t_u));
-        const Id neg = t.m.NewBlock(), pos = t.m.NewBlock(),
-                 done = t.m.NewBlock();
-        t.m.SelectionMerge(done);
-        t.m.BranchConditional(negative, neg, pos);
-        t.m.OpenBlock(neg);
-        rmw(max ? spv::Op::OpAtomicUMin : spv::Op::OpAtomicUMax);
-        t.m.Store(var, old_value);
-        t.m.Branch(done);
-        t.m.OpenBlock(pos);
-        rmw(max ? spv::Op::OpAtomicSMax : spv::Op::OpAtomicSMin);
-        t.m.Store(var, old_value);
-        t.m.Branch(done);
-        t.m.OpenBlock(done);
-        old_value = t.m.Load(t.t_u, var);
-        break;
-      }
-      default:
-        WarnUnsupported("mubuf.atomic", op, w, w1);
-        sc.cs_unsupported = true;
-        return;
+    if (glc) {
+      t.SetVg(vdata, old.lo);
+      if (wide)
+        t.SetVg(vdata + 1, old.hi);
     }
-    if (runtime) {
-      if (old_value)
-        t.m.Store(result_var, old_value);
-      t.m.Branch(merge);
-      t.m.OpenBlock(merge);
-      old_value = t.m.Load(t.t_u, result_var);
+    if (done) {
+      t.m.Branch(done);
+      t.m.OpenBlock(done);
     }
-    if (glc && old_value)
-      t.SetVg(vdata, old_value);
     return;
   }
 
@@ -2091,7 +3215,7 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
   const bool d16_format =
       t.rdna_sources && (op == 0x26 || op == 0x27 || (op >= 0x80 && op <= 0x87));
   if (d16_format) {
-    if (store && sc.cs_runtime_resources.count(binding)) {
+    if (sc.cs_runtime_resources.count(binding)) {
       WarnUnsupported("mubuf.runtime-d16", op, w, w1);
       sc.cs_unsupported = true;
       return;
@@ -2243,44 +3367,57 @@ void EmitCsMtbuf(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 binding = static_cast<u32>(b);
   const Id byte_off = BufferByteOffset(t, inst, inst_offset, idxen, offen,
                                        vaddr, srsrc, soffset);
-  const Id dword_idx = t.Shr(byte_off, t.U32(2));
-  if (!MtbufIsRawDwords(inst, n)) {
-    const u32 dfmt = (w >> 19) & 0xF, nfmt = (w >> 23) & 0x7;
-    if (!((kFormatWidth >> (dfmt * 2)) & 3)) {
-      WarnUnsupported("mtbuf.raw-format", op, w, w1);
-      return;
-    }
-    const BufferFormat f = DecodeBufferFormat(t, t.U32(dfmt), t.U32(nfmt));
-    if (op < 4) {
-      for (u32 i = 0; i < n; i++)
-        t.SetVg(vdata + i,
-                FormattedComponentWith(
-                    t, f,
-                    [&](Id idx) { return CsSsboLoad(t, sc, binding, idx); },
-                    byte_off, i));
-      return;
-    }
-    const Id store_done = BeginCsIndexedStore(t, inst);
+  // The instruction names the format (dfmt [22:19], nfmt [25:23]); the
+  // conversion is the one buffer_load/store_format apply with the V#'s.
+  const BufferFormat f = DecodeBufferFormat(t, t.U32((w >> 19) & 0xF),
+                                            t.U32((w >> 23) & 0x7));
+  if (op < 4) {
+    const auto load_word = [&](Id idx) {
+      return CsSsboLoad(t, sc, binding, idx);
+    };
+    base::Vector<Id> values;
     for (u32 i = 0; i < n; i++)
-      StoreFormattedComponent(t, sc, binding, f, byte_off, i, t.Vg(vdata + i));
-    if (store_done) {
-      t.m.Branch(store_done);
-      t.m.OpenBlock(store_done);
-    }
+      values.push_back(FormattedComponentWith(t, f, load_word, byte_off, i));
+    for (u32 i = 0; i < n; i++)
+      t.SetVg(vdata + i, values[i]);
     return;
   }
-  if (op < 4) {
-    for (u32 i = 0; i < n; i++)
-      t.SetVg(vdata + i,
-              CsSsboLoad(t, sc, binding, t.Add(dword_idx, t.U32(i))));
-  } else {
-    const Id store_done = BeginCsIndexedStore(t, inst);
+  const Id store_done = BeginCsIndexedStore(t, inst);
+  if (MtbufIsRawDwords(inst, n)) {
+    const Id dword_idx = t.Shr(byte_off, t.U32(2));
     for (u32 i = 0; i < n; i++)
       CsSsboStore(t, sc, binding, t.Add(dword_idx, t.U32(i)), t.Vg(vdata + i));
-    if (store_done) {
-      t.m.Branch(store_done);
-      t.m.OpenBlock(store_done);
+  } else if (sc.cs_runtime_resources.count(binding)) {
+    // Guest memory reached through the address map: whole dwords go through
+    // the checked store, partial ones through a masked compare-exchange.
+    const Id u64 = t.m.TypeInt(64, false);
+    for (u32 i = 0; i < n; i++) {
+      const FormattedStore st =
+          FormatStoreValue(t, f, byte_off, i, t.Vg(vdata + i));
+      const Id write = t.m.NewBlock(), done = t.m.NewBlock();
+      t.m.SelectionMerge(done);
+      t.m.BranchConditional(st.keep, write, done);
+      t.m.OpenBlock(write);
+      const Id mask = t.SelectB(
+          st.whole, t.U32(~0u),
+          t.Shl(t.Sub(t.Shl(t.U32(1), st.bits), t.U32(1)), st.shift));
+      const Id address = t.m.Emit(
+          spv::Op::OpIAdd, u64,
+          {CsGuestBase(t, sc, binding),
+           t.m.Emit(spv::Op::OpUConvert, u64, {t.Shl(st.idx, t.U32(2))})});
+      CsGuestStoreMasked(t, sc, address,
+                         t.SelectB(st.whole, st.raw, t.Shl(st.raw, st.shift)),
+                         mask);
+      t.m.Branch(done);
+      t.m.OpenBlock(done);
     }
+  } else {
+    for (u32 i = 0; i < n; i++)
+      StoreFormattedComponent(t, sc, binding, f, byte_off, i, t.Vg(vdata + i));
+  }
+  if (store_done) {
+    t.m.Branch(store_done);
+    t.m.OpenBlock(store_done);
   }
 }
 
@@ -2292,38 +3429,42 @@ static void EmitCsMimgStaged(Translator& t,
   const u32 op = (w >> 18) & 0x7F, dmask = (w >> 8) & 0xF;
   const u32 vaddr = w1 & 0xFF, vdata = (w1 >> 8) & 0xFF;
   const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
-  const bool mip_op = op == 0x01 || op == 0x09;
-  const bool store = op == 0x08 || op == 0x09;
-  const bool load = op == 0x00 || op == 0x01;
-  const bool offset = op == 0x37 || op == 0x5f;
-  const bool gradients = op == 0x22;
-  const bool compare = op == 0x2f || op == 0x5f;
-  const bool gather = op == 0x47 || op == 0x5f;
-  const bool sample = !gather && (op == 0x24 || op == 0x27 || offset ||
-                                  gradients || compare);
+  const MimgForm form = DecodeMimgForm(op);
+  const bool mip_op = op == 0x01 || op == 0x04 || op == 0x05 || op == 0x09 ||
+                      op == 0x0b;
+  const bool store = MimgIsStore(op);
+  const bool load = op <= 0x05;
+  // _pck: the format's raw channel bits, no conversion.
+  const bool pck = (op >= 0x02 && op <= 0x05) || op == 0x0a || op == 0x0b;
+  const bool pck_sign = op == 0x03 || op == 0x05;
+  const bool offset = form.offset;
+  const bool gradients = form.derivs;
+  const bool compare = form.compare;
+  const bool gather = form.gather;
+  const bool sample = form.sample;
   const bool resinfo = op == 0x0e;
-  const bool atomic = op >= 0x0f && op <= 0x1a;
-  if (!store && !load && !sample && !gather && !resinfo && !atomic) {
+  const bool atomic = MimgIsAtomic(op);
+  if ((!store && !load && !sample && !gather && !resinfo && !atomic &&
+       !form.get_lod) ||
+      (pck && t.rdna_sources)) {
     WarnUnsupported("mimg.cs", op, w, w1);
+    sc.cs_unsupported = true;
+    return;
+  }
+  if (atomic && dmask == ((op == 0x10 || op == 0x1d) ? 0xFu : 0x3u)) {
+    // A 64-bit atomic: no GFX7 image format holds one.
+    WarnUnsupported("mimg.atomic64", op, w, w1);
     sc.cs_unsupported = true;
     return;
   }
   const bool da = (w & 0x4000) != 0;
   const u32 dim = (w >> 3) & 7;
-  const u32 derivative_dims = dim == 0 || dim == 4 ? 1u : dim == 2 ? 3u : 2u;
-  // The offset, then the depth reference, precede the coordinates.
-  const u32 addr_shift = gradients ? derivative_dims * 2
-                                   : (offset ? 1u : 0u) + (compare ? 1u : 0u);
-  const auto addr_vg = [&](u32 i) {
-    return address ? address[i + addr_shift] : t.Vg(vaddr + i + addr_shift);
-  };
-  // The texture unit addresses with 0 where a coordinate is NaN.
-  const auto addr_vgf = [&](u32 i) {
-    const Id v = t.m.Bitcast(t.t_f, addr_vg(i));
-    return t.SelectF(t.m.Emit(spv::Op::OpIsNan, t.t_bool, {v}), t.F32(0.f), v);
-  };
+  // An R128 T# is the first four dwords; the rest read as zero.
+  const bool r128 = !t.rdna_sources && ((w >> 15) & 1);
 
   const auto field = [&](u32 dword, u32 shift, u32 mask) {
+    if (r128 && dword >= 4)
+      return t.U32(0);
     return t.And(t.Shr(t.Sg(srsrc + dword), t.U32(shift)), t.U32(mask));
   };
   const Id base_width =
@@ -2355,6 +3496,42 @@ static void EmitCsMimgStaged(Translator& t,
       is_rdna_cube, t.UMax(raw_layers, t.U32(6)),
       t.SelectB(is_gcn_cube, t.Mul(raw_layers, t.U32(6)), raw_layers));
 
+  // [offset] [bias] [z-compare] [derivatives] coordinates [lod | clamp]
+  const u32 offset_at = 0;
+  const u32 bias_at = offset ? 1u : 0u;
+  const u32 compare_at = bias_at + (form.bias ? 1u : 0u);
+  const u32 pre = compare_at + (compare ? 1u : 0u);
+  const auto addr_raw = [&](u32 i) {
+    return address ? address[i] : t.Vg(vaddr + i);
+  };
+  // GFX7 sizes the derivatives by the T#'s type (one per direction for 1D,
+  // three for 3D, else two); RDNA by the instruction's DIM.
+  const u32 rdna_derivative_dims =
+      dim == 0 || dim == 4 ? 1u : dim == 2 ? 3u : 2u;
+  const auto addr_vg = [&](u32 i) {
+    if (!gradients)
+      return addr_raw(pre + i);
+    if (t.rdna_sources)
+      return addr_raw(pre + rdna_derivative_dims * 2 + i);
+    return t.SelectB(is_1d_img, addr_raw(pre + 2 + i),
+                     t.SelectB(is_3d_img, addr_raw(pre + 6 + i),
+                               addr_raw(pre + 4 + i)));
+  };
+  // The texture unit addresses with 0 where a coordinate is NaN.
+  const auto not_nan = [&](Id v) {
+    return t.SelectF(t.m.Emit(spv::Op::OpIsNan, t.t_bool, {v}), t.F32(0.f), v);
+  };
+  const auto addr_vgf = [&](u32 i) {
+    return not_nan(t.m.Bitcast(t.t_f, addr_vg(i)));
+  };
+  // The address after the coordinates: an LOD, a clamp, or a mip level.
+  const Id coords_have_slice = da ? t.m.ConstBool(true)
+                                  : logical_or(is_3d_img, is_cube);
+  const auto after_coords = [&] {
+    return t.SelectB(is_1d_img, addr_vg(da ? 2 : 1),
+                     t.SelectB(coords_have_slice, addr_vg(3), addr_vg(2)));
+  };
+
   if (resinfo) {
     const Id mip = t.UMin(addr_vg(0), t.Sub(safe_last_mip, base_mip));
     const Id physical = t.Add(base_mip, mip);
@@ -2368,6 +3545,97 @@ static void EmitCsMimgStaged(Translator& t,
     for (int i = 0; i < 4; i++)
       if (dmask & (1 << i))
         t.SetVg(vdata + out++, comps[i]);
+    return;
+  }
+
+  // The sampler's level-of-detail controls (S# dwords 1 and 2): MIN_LOD and
+  // MAX_LOD are unsigned 4.8 fixed point, LOD_BIAS signed 6.8.
+  const u32 ssamp = ((w1 >> 21) & 0x1F) * 4;
+  const auto samp_field = [&](u32 dword, u32 shift, u32 mask) {
+    return t.And(t.Shr(t.Sg(ssamp + dword), t.U32(shift)), t.U32(mask));
+  };
+  const auto fixed8 = [&](Id v) {
+    return t.FMul(t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {v}),
+                  t.F32(1.f / 256.f));
+  };
+  const Id levels_f = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                               {t.Sub(safe_last_mip, base_mip)});
+  // The level of detail relative to the view's base level: user-given, or
+  // from the user's or the quad's derivatives, plus biases.
+  Id raw_lod = t.F32(0.f), lod = t.F32(0.f);
+  if (sample || gather || form.get_lod) {
+    if (form.lod) {
+      raw_lod = t.m.Bitcast(t.t_f, after_coords());
+    } else if (!form.lz) {
+      Id ddx[3], ddy[3];
+      if (gradients) {
+        const auto d = [&](u32 i) {
+          return t.m.Bitcast(t.t_f, addr_raw(pre + i));
+        };
+        const Id zero = t.F32(0.f);
+        if (t.rdna_sources) {
+          const u32 n = rdna_derivative_dims;
+          for (u32 c = 0; c < 3; c++) {
+            ddx[c] = c < n ? d(c) : zero;
+            ddy[c] = c < n ? d(n + c) : zero;
+          }
+        } else {
+          for (u32 c = 0; c < 3; c++) {
+            const Id x3 = d(c), y3 = d(3 + c);
+            const Id x2 = c < 2 ? d(c) : zero, y2 = c < 2 ? d(2 + c) : zero;
+            const Id x1 = c == 0 ? d(0) : zero, y1 = c == 0 ? d(1) : zero;
+            ddx[c] = t.SelectF(is_1d_img, x1, t.SelectF(is_3d_img, x3, x2));
+            ddy[c] = t.SelectF(is_1d_img, y1, t.SelectF(is_3d_img, y3, y2));
+          }
+        }
+      } else {
+        // No user derivatives: the quad's, as the hardware computes them.
+        for (u32 c = 0; c < 3; c++) {
+          Id v = addr_vgf(c);
+          if (c == 1)
+            v = t.SelectF(is_1d_img, t.F32(0.f), v);
+          if (c == 2)
+            v = t.SelectF(is_3d_img, v, t.F32(0.f));
+          QuadDerivatives(t, sc, v, &ddx[c], &ddy[c]);
+        }
+      }
+      Id size[3];
+      const Id extents[3] = {base_width, base_height, descriptor_layers};
+      for (u32 c = 0; c < 3; c++)
+        size[c] = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
+                           {Max1(t, t.Shr(extents[c], base_mip))});
+      raw_lod = LodFromGradients(t, ddx, ddy, size, 3);
+      if (form.bias)
+        raw_lod = t.FAdd(raw_lod, t.m.Bitcast(t.t_f, addr_raw(bias_at)));
+    }
+    lod = raw_lod;
+    if (!t.rdna_sources) {
+      if (!form.lz) {
+        const Id bias = t.m.Bitcast(
+            t.t_i, t.Shl(samp_field(2, 0, 0x3FFF), t.U32(18)));
+        lod = t.FAdd(
+            lod, t.FMul(t.m.Emit(spv::Op::OpConvertSToF, t.t_f,
+                                 {t.m.Emit(spv::Op::OpShiftRightArithmetic,
+                                           t.t_i, {bias, t.U32(18)})}),
+                        t.F32(1.f / 256.f)));
+      }
+      lod = t.m.ExtInst(t.t_f, GLSLstd450NClamp,
+                        {lod, fixed8(samp_field(1, 0, 0xFFF)),
+                         fixed8(samp_field(1, 12, 0xFFF))});
+    }
+    if (form.clamp)
+      lod = t.Ext2(GLSLstd450NMax, lod,
+                   t.m.Bitcast(t.t_f, after_coords()));
+  }
+  if (form.get_lod) {
+    // {LOD clamped to the view's levels, raw LOD}.
+    const Id comps[4] = {
+        t.m.ExtInst(t.t_f, GLSLstd450NClamp, {lod, t.F32(0.f), levels_f}),
+        raw_lod, t.F32(0.f), t.F32(0.f)};
+    u32 out = 0;
+    for (u32 i = 0; i < 4; i++)
+      if (dmask & (1u << i))
+        t.SetVgF(vdata + out++, comps[i]);
     return;
   }
 
@@ -2579,34 +3847,18 @@ static void EmitCsMimgStaged(Translator& t,
   const Id supported_type = logical_or(
       logical_or(t.Eq(image_type, t.U32(9)), t.Eq(image_type, t.U32(8))),
       has_slices);
-  Id requested_mip =
-      mip_op ? t.SelectB(is_1d_img, addr_vg(da ? 2 : 1), addr_vg(da ? 3 : 2))
-             : t.U32(0);
-  if (op == 0x24) {
-    const Id lod_addr =
-        t.SelectF(is_1d_img, addr_vgf(da ? 2 : 1), addr_vgf(da ? 3 : 2));
-    const Id lod = t.m.ExtInst(t.t_f, GLSLstd450FMax, {lod_addr, t.F32(0.f)});
-    requested_mip = t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {lod});
-  }
-  if (gradients) {
-    Id footprint = t.F32(1.f);
-    for (u32 axis = 0; axis < 2; ++axis) {
-      Id length = t.F32(0.f);
-      for (u32 component = 0; component < derivative_dims; ++component) {
-        const Id extent = component == 0   ? base_width
-                          : component == 1 ? base_height
-                                           : descriptor_layers;
-        const Id size = t.m.Emit(spv::Op::OpConvertUToF, t.t_f,
-                                 {Max1(t, t.Shr(extent, base_mip))});
-        const u32 index = axis * derivative_dims + component;
-        const Id raw = address ? address[index] : t.Vg(vaddr + index);
-        const Id derivative = t.FMul(t.m.Bitcast(t.t_f, raw), size);
-        length = t.FAdd(length, t.FMul(derivative, derivative));
-      }
-      footprint = t.Ext2(GLSLstd450FMax, footprint, length);
-    }
-    const Id lod = t.FMul(t.Ext1(GLSLstd450Log2, footprint), t.F32(.5f));
-    requested_mip = t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {lod});
+  Id requested_mip = mip_op ? after_coords() : t.U32(0);
+  if ((sample || gather) && !form.lz) {
+    // The nearest level; mip filter NONE keeps the base one. (LINEAR's blend
+    // of the two nearest levels is not modelled.)
+    const Id nearest = t.m.Emit(
+        spv::Op::OpConvertFToU, t.t_u,
+        {t.Ext1(GLSLstd450Floor,
+                t.FAdd(t.Ext2(GLSLstd450NMax, lod, t.F32(0.f)), t.F32(.5f)))});
+    requested_mip =
+        t.rdna_sources
+            ? nearest
+            : t.SelectB(t.IsZero(samp_field(2, 26, 3)), t.U32(0), nearest);
   }
   const Id view_mip = t.UMin(requested_mip, t.Sub(safe_last_mip, base_mip));
   const Id physical_mip = t.Add(base_mip, view_mip);
@@ -2615,8 +3867,8 @@ static void EmitCsMimgStaged(Translator& t,
   Id x = addr_vg(0);
   Id y = t.SelectB(is_1d_img, t.U32(0), addr_vg(1));
   Id x1 = 0, y1 = 0, wx = 0, wy = 0;
+  Id is_point = t.m.ConstBool(false);
   // Texel addressing per the sampler's CLAMP_X/Y/Z: wrap, mirror, or clamp.
-  const u32 ssamp = ((w1 >> 21) & 0x1F) * 4;
   const auto texel_address = [&](Id i, Id size, u32 axis) {
     const Id mode = t.And(t.Shr(t.Sg(ssamp), t.U32(axis * 3)), t.U32(7));
     const Id si = t.m.Bitcast(t.t_i, i);
@@ -2642,13 +3894,28 @@ static void EmitCsMimgStaged(Translator& t,
     const Id width_f = t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {width});
     const Id height_f = t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {height});
     const Id cube_bias = t.SelectF(is_cube, t.F32(1.f), t.F32(0.f));
-    Id sample_fx = t.FSub(t.FMul(t.FSub(addr_vgf(0), cube_bias), width_f),
+    // UNORM addresses in texels rather than normalized coordinates.
+    const bool unnormalized = !t.rdna_sources && ((w >> 12) & 1);
+    const Id scale_x = unnormalized ? t.F32(1.f) : width_f;
+    const Id scale_y = unnormalized ? t.F32(1.f) : height_f;
+    Id sample_fx = t.FSub(t.FMul(t.FSub(addr_vgf(0), cube_bias), scale_x),
                           t.F32(0.5f));
-    Id sample_fy = t.FSub(t.FMul(t.FSub(addr_vgf(1), cube_bias), height_f),
+    Id sample_fy = t.FSub(t.FMul(t.FSub(addr_vgf(1), cube_bias), scale_y),
                           t.F32(0.5f));
     if (sample) {
-      sample_fx = t.SelectF(is_int, t.FAdd(sample_fx, t.F32(.5f)), sample_fx);
-      sample_fy = t.SelectF(is_int, t.FAdd(sample_fy, t.F32(.5f)), sample_fy);
+      // Point filtering (the magnification filter up close, else the
+      // minification one) takes the texel under the coordinate.
+      Id point = is_int;
+      if (!t.rdna_sources) {
+        const Id magnified = t.m.Emit(spv::Op::OpFOrdLessThanEqual, t.t_bool,
+                                      {lod, t.F32(0.f)});
+        const Id filter = t.SelectB(magnified, samp_field(2, 20, 3),
+                                    samp_field(2, 22, 3));
+        point = logical_or(point, t.IsZero(filter));
+      }
+      sample_fx = t.SelectF(point, t.FAdd(sample_fx, t.F32(.5f)), sample_fx);
+      sample_fy = t.SelectF(point, t.FAdd(sample_fy, t.F32(.5f)), sample_fy);
+      is_point = point;
     }
     const Id fx0 = t.Ext1(GLSLstd450Floor, sample_fx);
     const Id fy0 = t.Ext1(GLSLstd450Floor, sample_fy);
@@ -2700,11 +3967,15 @@ static void EmitCsMimgStaged(Translator& t,
     const Id rounded = to_u(t.Ext1(GLSLstd450Floor, t.FAdd(f, t.F32(.5f))));
     const Id depth_f =
         t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {descriptor_layers});
-    const Id depth_slice = texel_address(
-        t.m.Bitcast(t.t_u,
-                    t.m.Emit(spv::Op::OpConvertFToS, t.t_i,
-                             {t.Ext1(GLSLstd450Floor, t.FMul(f, depth_f))})),
-        descriptor_layers, 2);
+    Id depth_texel = t.m.Bitcast(
+        t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i,
+                        {t.Ext1(GLSLstd450Floor, t.FMul(f, depth_f))}));
+    if (offset) {
+      const Id oz = t.And(t.Shr(addr_raw(offset_at), t.U32(16)), t.U32(0x3F));
+      depth_texel =
+          t.Add(depth_texel, t.Sub(t.Xor(oz, t.U32(0x20)), t.U32(0x20)));
+    }
+    const Id depth_slice = texel_address(depth_texel, descriptor_layers, 2);
     const Id gcn_face = t.Add(t.Mul(t.Shr(rounded, t.U32(3)), t.U32(6)),
                               t.And(rounded, t.U32(7)));
     addr_slice = t.SelectB(
@@ -2795,7 +4066,9 @@ static void EmitCsMimgStaged(Translator& t,
 
   const auto swizzle = [&](const Id values[4], u32 component) {
     const Id selector = field(3, component * 3, 7);
-    const Id one = t.SelectB(is_int, t.U32(1), t.U32(0x3f800000));
+    // Unconverted (_pck) data selects the constants as integers.
+    const Id one =
+        pck ? t.U32(1) : t.SelectB(is_int, t.U32(1), t.U32(0x3f800000));
     const Id vector = t.m.CompositeConstruct(
         t.m.TypeVec(t.t_u, 4), {values[0], values[1], values[2], values[3]});
     const Id value = t.m.Emit(spv::Op::OpVectorExtractDynamic, t.t_u,
@@ -2864,6 +4137,28 @@ static void EmitCsMimgStaged(Translator& t,
                         i == 0 ? raw : (i == 1 ? raw_hi : t.U32(0)), value);
       value = t.SelectB(is_rgba32_raw, float_component[i], value);
       values[i] = value;
+    }
+    if (pck) {
+      // The channels' stored bits instead, before any conversion. A widened
+      // 11/10-bit float channel is staged as a float: re-encode it.
+      const Id words[4] = {raw, raw_hi, raw_2, raw_3};
+      for (u32 c = 0; c < 4; c++) {
+        const Id bits = ImageChannelBits(t, dfmt, c);
+        Id dword, shift;
+        ImageChannelPlace(t, dfmt, c, &dword, &shift);
+        Id word = words[3];
+        for (u32 d = 3; d-- > 0;)
+          word = t.SelectB(t.Eq(dword, t.U32(d)), words[d], word);
+        Id v = t.Shr(word, shift);
+        if (c < 3) {
+          const Id f = t.m.Bitcast(t.t_f, float_component[c]);
+          v = t.SelectB(f11_wide,
+                        t.SelectB(t.Eq(bits, t.U32(11)), F32ToUfloat(t, f, 6),
+                                  F32ToUfloat(t, f, 5)),
+                        v);
+        }
+        values[c] = ExtendBits(t, v, bits, pck_sign);
+      }
     }
     u32 out = 0;
     for (u32 i = 0; i < 4; i++)
@@ -2934,10 +4229,7 @@ static void EmitCsMimgStaged(Translator& t,
     decode(texel_at(x1, y1), c11);
     if (compare) {
       // Percentage-closer: each texel passes `ref FUNC texel`, then filters.
-      const u32 ref_at = offset ? 1 : 0;
-      const Id ref = t.m.Bitcast(
-          t.t_f, address ? address[ref_at] : t.Vg(vaddr + ref_at));
-      const u32 ssamp = ((w1 >> 21) & 0x1F) * 4;
+      const Id ref = t.m.Bitcast(t.t_f, addr_raw(compare_at));
       const Id func = t.And(t.Shr(t.Sg(ssamp), t.U32(12)), t.U32(7));
       const auto passes = [&](Id texel) {
         const Id lt =
@@ -2990,63 +4282,65 @@ static void EmitCsMimgStaged(Translator& t,
         const Id top = mix(c00[i], c10[i], wx);
         const Id bot = mix(c01[i], c11[i], wx);
         t.SetVg(vdata + out++,
-                t.SelectB(is_int, t.m.Bitcast(t.t_u, c00[i]),
+                t.SelectB(is_point, t.m.Bitcast(t.t_u, c00[i]),
                           t.m.Bitcast(t.t_u, mix(top, bot, wy))));
       }
     }
   } else if (atomic) {
     const bool glc = (w >> 13) & 1;
     const Id ptr = CsSsboPtr(t, sc, binding, dword_idx);
-    const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
-    const Id relaxed = t.U32(0);
-    const Id src = t.Vg(vdata);
-    Id old_value = 0;
-    const auto rmw = [&](spv::Op a) {
-      old_value = t.m.Emit(a, t.t_u, {ptr, scope, relaxed, src});
-    };
-    switch (op) {
-      case 0x0f:
-        rmw(spv::Op::OpAtomicExchange);
-        break;
-      case 0x10:
-        old_value =
-            t.m.Emit(spv::Op::OpAtomicCompareExchange, t.t_u,
-                     {ptr, scope, relaxed, relaxed, src, t.Vg(vdata + 1)});
-        break;
-      case 0x11:
-        rmw(spv::Op::OpAtomicIAdd);
-        break;
-      case 0x12:
-        rmw(spv::Op::OpAtomicISub);
-        break;
-      case 0x14:
-        rmw(spv::Op::OpAtomicSMin);
-        break;
-      case 0x15:
-        rmw(spv::Op::OpAtomicUMin);
-        break;
-      case 0x16:
-        rmw(spv::Op::OpAtomicSMax);
-        break;
-      case 0x17:
-        rmw(spv::Op::OpAtomicUMax);
-        break;
-      case 0x18:
-        rmw(spv::Op::OpAtomicAnd);
-        break;
-      case 0x19:
-        rmw(spv::Op::OpAtomicOr);
-        break;
-      case 0x1a:
-        rmw(spv::Op::OpAtomicXor);
-        break;
-      default:
-        WarnUnsupported("mimg.atomic", op, w, w1);
-        sc.cs_unsupported = true;
-        break;
-    }
+    const bool swap2 = op == 0x10 || op == 0x1d;
+    const Id old_value = ImageAtomicOp(t, op, ptr, t.Vg(vdata),
+                                       swap2 ? t.Vg(vdata + 1) : t.U32(0));
     if (glc && old_value)
       t.SetVg(vdata, old_value);
+  } else if (pck) {
+    // Raw channel bits into their fields of the staged texel; a widened
+    // 11/10-bit float channel is staged as a float.
+    Id words[4] = {CsSsboLoad(t, sc, binding, dword_idx), 0, 0, 0};
+    for (u32 d = 1; d < 4; d++)
+      words[d] = CsSsboLoad(
+          t, sc, binding,
+          t.SelectB(d == 1 ? wide2 : wide4, t.Add(dword_idx, t.U32(d)),
+                    dword_idx));
+    u32 reg = 0;
+    for (u32 c = 0; c < 4; c++) {
+      if (!(dmask & (1u << c)))
+        continue;
+      const Id v = t.Vg(vdata + reg++);
+      const Id bits = ImageChannelBits(t, dfmt, c);
+      Id dword, shift;
+      ImageChannelPlace(t, dfmt, c, &dword, &shift);
+      for (u32 d = 0; d < 4; d++)
+        words[d] = t.SelectB(
+            t.Eq(dword, t.U32(d)),
+            t.m.Emit(spv::Op::OpBitFieldInsert, t.t_u,
+                     {words[d], v, shift, bits}),
+            words[d]);
+      if (c < 3) {
+        const Id field_bits = ExtendBits(t, v, bits, false);
+        const Id f = t.SelectF(t.Eq(bits, t.U32(11)),
+                               UfloatToF32(t, field_bits, 6),
+                               UfloatToF32(t, field_bits, 5));
+        words[c] = t.SelectB(f11_wide, t.m.Bitcast(t.t_u, f), words[c]);
+      }
+    }
+    CsSsboStore(t, sc, binding, dword_idx, words[0]);
+    const Id second = t.m.NewBlock(), second_done = t.m.NewBlock();
+    t.m.SelectionMerge(second_done);
+    t.m.BranchConditional(wide2, second, second_done);
+    t.m.OpenBlock(second);
+    CsSsboStore(t, sc, binding, t.Add(dword_idx, t.U32(1)), words[1]);
+    t.m.Branch(second_done);
+    t.m.OpenBlock(second_done);
+    const Id rest = t.m.NewBlock(), rest_done = t.m.NewBlock();
+    t.m.SelectionMerge(rest_done);
+    t.m.BranchConditional(wide4, rest, rest_done);
+    t.m.OpenBlock(rest);
+    for (u32 d = 2; d < 4; d++)
+      CsSsboStore(t, sc, binding, t.Add(dword_idx, t.U32(d)), words[d]);
+    t.m.Branch(rest_done);
+    t.m.OpenBlock(rest_done);
   } else {
     const auto store_byte = [&](u32 reg, u32 channel) {
       const Id value = t.Vg(reg);
@@ -3252,6 +4546,17 @@ void EmitCsMimg(Translator& t,
   }
   if (!t.rdna_sources || binding < 0 || !sc.cs_runtime_images.count(binding)) {
     EmitCsMimgStaged(t, inst, sc, address);
+    // TFE / LWE append a status dword to returned data: 0, every texel
+    // resident.
+    const u32 w = inst.raw[0], op = inst.opcode;
+    const bool returns = op <= 0x05 || op == 0x0e || op >= 0x20 ||
+                         (MimgIsAtomic(op) && ((w >> 13) & 1));
+    if (!t.rdna_sources && ((w >> 16) & 3) && returns) {
+      const u32 n = DecodeMimgForm(op).gather ? 4u
+                    : MimgIsAtomic(op)        ? 1u
+                                              : __builtin_popcount((w >> 8) & 0xF);
+      t.SetVg(((inst.raw[1] >> 8) & 0xFF) + n, t.U32(0));
+    }
     return;
   }
   const Id eligible = CsLinearImageEligible(t, inst);
@@ -3268,7 +4573,13 @@ void EmitCsMimg(Translator& t,
   t.m.OpenBlock(done);
 }
 
+// What a graphics stage can run on its LDS: everything but the wave-level
+// ops (append/consume/ordered_count/GWS) and the GDS. With the per-invocation
+// private LDS every RMW is a plain load-modify-store, exact for the per-lane
+// addressing a graphics stage can express.
 bool DsGraphicsSupported(u32 op) {
+  if (op == 0x14 || op == 0x35 || DsIsWaveLevel(op))
+    return false;
   switch (op) {
     case 13:
     case 14:
@@ -3278,8 +4589,10 @@ bool DsGraphicsSupported(u32 op) {
     case 56:
     case 77:
     case 78:
+    case 79:
     case 118:
     case 119:
+    case 120:
     case 176:
     case 177:
     case 222:
@@ -3288,8 +4601,15 @@ bool DsGraphicsSupported(u32 op) {
     case 255:
       return true;
     default:
-      return false;
+      break;
   }
+  if (op <= 0x13 || (op >= 0x1e && op <= 0x34) || (op >= 0x39 && op <= 0x3c))
+    return true;
+  if ((op >= 0x40 && op <= 0x53) || (op >= 0x60 && op <= 0x73) || op == 0x7e)
+    return true;
+  const u32 low = op & 0x3f;
+  return op == 0xfd ||
+         (op >= 0x80 && op < 0xe0 && (low <= 0x0c || low == 0x12 || low == 0x13));
 }
 
 bool DsMark() {
@@ -3317,14 +4637,24 @@ u32 GraphicsLdsDwords(const Program& program, const u8* reachable) {
       case 55:
       case 78:
       case 119:
+      case 0x2e:
+      case 0x6e:
         reach = base::Max(w & 0xFF, (w >> 8) & 0xFF) * 8u;
         break;
       case 15:
       case 56:
+      case 79:
+      case 120:
+      case 0x2f:
+      case 0x6f:
         reach = base::Max(w & 0xFF, (w >> 8) & 0xFF) * 8u * 64u;
         break;
       default:
-        reach = w & 0xFFFF;
+        // src2 forms read a second address up to 32K dwords away.
+        if (inst.opcode >= 0x80 && inst.opcode != 0xfd &&
+            inst.opcode < 0xde)
+          return 4096;
+        reach = (w & 0xFFFF) + 16u;
         break;
     }
     max_bytes = base::Max(max_bytes, reach);
@@ -3333,360 +4663,6 @@ u32 GraphicsLdsDwords(const Program& program, const u8* reachable) {
     return 0;
   const u32 dwords = (max_bytes + 64u * 4u + 8u) / 4u;
   return base::Min(dwords, 4096u);
-}
-
-void EmitDs(Translator& t, const Inst& inst, StageContext& sc) {
-  const u32 w = inst.raw[0], w1 = inst.raw[1], op = inst.opcode;
-  if (op != 0x35 && op != 0xb3 &&
-      ((!sc.lds_var && !sc.lds_wave_base) || !sc.lds_dwords)) {
-    sc.cs_unsupported = true;
-    return;
-  }
-  const u32 offset0 = w & 0xFF, offset1 = (w >> 8) & 0xFF;
-  const u32 offset16 = w & 0xFFFF;
-  const u32 addr_reg = w1 & 0xFF, data0 = (w1 >> 8) & 0xFF;
-  const u32 data1 = (w1 >> 16) & 0xFF, vdst = (w1 >> 24) & 0xFF;
-
-  if ((w >> 17) & 1) {
-    WarnUnsupported("ds.gds", op, w, w1);
-    return;
-  }
-  const Id p_lds = t.m.TypePointer(sc.lds_storage, t.t_u);
-  const auto lds_at = [&](Id byte_addr, bool store = false) {
-    const Id idx = t.UMin(t.Shr(byte_addr, t.U32(2)), t.U32(sc.lds_dwords - 1));
-    if (sc.lds_wave_base) {
-      Id abs = t.Add(sc.lds_wave_base, idx);
-      if (store && t.wave_masks)
-        abs = t.SelectB(t.LaneActive(t.Exec()), abs, t.U32(kLdsTrashDword));
-      return t.m.AccessChain(p_lds, t.lds_buf_var, {t.U32(0), abs});
-    }
-    return t.m.AccessChain(p_lds, sc.lds_var, {idx});
-  };
-  const Id addr = t.Vg(addr_reg);
-  if (DsMark() && sc.lds_wave_base) {
-    const Id p = t.m.TypePointer(spv::StorageClass::StorageBuffer, t.t_u);
-    const u32 slot = kLdsTraceBase + (inst.pc & 0x1FF) * 2;
-    t.m.Store(t.m.AccessChain(p, t.lds_buf_var, {t.U32(0), t.U32(slot)}),
-              t.U32(0xD5000000u | (inst.pc & 0xFFFF)));
-    t.m.Store(t.m.AccessChain(p, t.lds_buf_var, {t.U32(0), t.U32(slot + 1)}),
-              t.Sg(106));
-  }
-  const auto single_addr = [&] { return t.Add(addr, t.U32(offset16)); };
-  const auto pair_addr = [&](u32 which, u32 elem_bytes, bool st64) {
-    const u32 off =
-        (which == 0 ? offset0 : offset1) * elem_bytes * (st64 ? 64u : 1u);
-    return t.Add(addr, t.U32(off));
-  };
-
-  const auto lds_atomic = [&](spv::Op atomic) {
-    const Id old = t.m.Emit(
-        atomic, t.t_u,
-        {lds_at(single_addr()), t.U32(static_cast<u32>(spv::Scope::Workgroup)),
-         t.U32(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease) |
-               static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory)),
-         t.Vg(data0)});
-    if (op >= 32)
-      t.SetVg(vdst, old);
-  };
-  switch (op) {
-    case 0:
-    case 32:
-      lds_atomic(spv::Op::OpAtomicIAdd);
-      break;
-    case 1:
-    case 33:
-      lds_atomic(spv::Op::OpAtomicISub);
-      break;
-    case 5:
-    case 37:
-      lds_atomic(spv::Op::OpAtomicSMin);
-      break;
-    case 6:
-    case 38:
-      lds_atomic(spv::Op::OpAtomicSMax);
-      break;
-    case 7:
-    case 39:
-      lds_atomic(spv::Op::OpAtomicUMin);
-      break;
-    case 8:
-    case 40:
-      lds_atomic(spv::Op::OpAtomicUMax);
-      break;
-    case 9:
-    case 41:
-      lds_atomic(spv::Op::OpAtomicAnd);
-      break;
-    case 10:
-    case 42:
-      lds_atomic(spv::Op::OpAtomicOr);
-      break;
-    case 11:
-    case 43:
-      lds_atomic(spv::Op::OpAtomicXor);
-      break;
-    case 53: {
-      if (!sc.subgroup_local_id) {
-        if (sc.is_cs)
-          sc.cs_unsupported = true;
-        break;
-      }
-      const Id lane = t.CanExchange() ? t.WaveLane()
-                                      : t.m.Load(t.t_u, sc.subgroup_local_id);
-      Id source_lane;
-      if (offset16 & 0x8000) {
-        const Id quad_lane = t.And(lane, t.U32(3));
-        const Id selector =
-            t.And(t.Shr(t.U32(offset16), t.Mul(quad_lane, t.U32(2))), t.U32(3));
-        source_lane = t.Or(t.And(lane, t.U32(~3u)), selector);
-      } else {
-        const u32 and_mask = offset16 & 0x1f;
-        const u32 or_mask = (offset16 >> 5) & 0x1f;
-        const u32 xor_mask = (offset16 >> 10) & 0x1f;
-        Id low = t.And(lane, t.U32(and_mask));
-        low = t.Or(low, t.U32(or_mask));
-        low = t.Xor(low, t.U32(xor_mask));
-        source_lane = t.Or(t.And(lane, t.U32(~31u)), low);
-      }
-      const Id scope = t.U32(static_cast<u32>(spv::Scope::Subgroup));
-      const Id own_exec = t.SelectB(t.LaneActive(t.Exec()), t.U32(1), t.U32(0));
-      Id value, source_exec;
-      if (t.CanExchange()) {
-        t.WavePublish(t.Vg(addr_reg), 0);
-        t.WavePublish(own_exec, 1);
-        t.Barrier();
-        value = t.WaveFetch(source_lane, 0);
-        source_exec = t.WaveFetch(source_lane, 1);
-        t.Barrier();
-      } else {
-        value = t.m.Emit(spv::Op::OpGroupNonUniformShuffle, t.t_u,
-                         {scope, t.Vg(addr_reg), source_lane});
-        source_exec = t.m.Emit(spv::Op::OpGroupNonUniformShuffle, t.t_u,
-                               {scope, own_exec, source_lane});
-      }
-      t.SetVg(vdst, t.SelectB(t.IsNonZero(source_exec), value, t.U32(0)));
-      break;
-    }
-    case 179: {
-      if (!sc.subgroup_local_id) {
-        if (sc.is_cs)
-          sc.cs_unsupported = true;
-        break;
-      }
-      const Id source_lane =
-          t.And(t.Shr(t.Add(addr, t.U32(offset16)), t.U32(2)), t.U32(63));
-      const Id own_exec = t.SelectB(t.LaneActive(t.Exec()), t.U32(1), t.U32(0));
-      Id value, source_exec;
-      if (t.CanExchange()) {
-        t.WavePublish(t.Vg(data0), 0);
-        t.WavePublish(own_exec, 1);
-        t.Barrier();
-        value = t.WaveFetch(source_lane, 0);
-        source_exec = t.WaveFetch(source_lane, 1);
-        t.Barrier();
-      } else {
-        value = t.SubgroupShuffle(t.Vg(data0), source_lane);
-        source_exec = t.SubgroupShuffle(own_exec, source_lane);
-      }
-      t.SetVg(vdst, t.SelectB(t.IsNonZero(source_exec), value, t.U32(0)));
-      break;
-    }
-    case 45: {
-      const Id old_value =
-          t.m.Emit(spv::Op::OpAtomicExchange, t.t_u,
-                   {lds_at(single_addr(), true),
-                    t.U32(static_cast<u32>(spv::Scope::Workgroup)), t.U32(0),
-                    t.Vg(data0)});
-      t.SetVg(vdst, old_value);
-      break;
-    }
-    case 16:
-    case 48: {
-      // DS_CMPST: data0 is the comparator, data1 the value stored on a match.
-      const Id sem =
-          t.U32(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease) |
-                static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory));
-      const Id old = t.m.Emit(
-          spv::Op::OpAtomicCompareExchange, t.t_u,
-          {lds_at(single_addr(), true),
-           t.U32(static_cast<u32>(spv::Scope::Workgroup)), sem,
-           t.U32(static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory)),
-           t.Vg(data1), t.Vg(data0)});
-      if (op == 48)
-        t.SetVg(vdst, old);
-      break;
-    }
-    case 13:
-      t.m.Store(lds_at(single_addr(), true), t.Vg(data0));
-      break;
-    case 14:
-    case 15: {
-      const bool st64 = op == 15;
-      t.m.Store(lds_at(pair_addr(0, 4, st64), true), t.Vg(data0));
-      t.m.Store(lds_at(pair_addr(1, 4, st64), true), t.Vg(data1));
-      break;
-    }
-    case 54:
-      t.SetVg(vdst, t.m.Load(t.t_u, lds_at(single_addr())));
-      break;
-    case 55:
-    case 56: {
-      const bool st64 = op == 56;
-      t.SetVg(vdst, t.m.Load(t.t_u, lds_at(pair_addr(0, 4, st64))));
-      t.SetVg(vdst + 1, t.m.Load(t.t_u, lds_at(pair_addr(1, 4, st64))));
-      break;
-    }
-    case 77: {
-      const Id a = single_addr();
-      t.m.Store(lds_at(a, true), t.Vg(data0));
-      t.m.Store(lds_at(t.Add(a, t.U32(4)), true), t.Vg(data0 + 1));
-      break;
-    }
-    case 222:
-    case 223: {
-      const u32 n = op == 222 ? 3u : 4u;
-      const Id a = single_addr();
-      for (u32 i = 0; i < n; i++)
-        t.m.Store(lds_at(t.Add(a, t.U32(i * 4)), true), t.Vg(data0 + i));
-      break;
-    }
-    case 254:
-    case 255: {
-      const u32 n = op == 254 ? 3u : 4u;
-      const Id a = single_addr();
-      for (u32 i = 0; i < n; i++)
-        t.SetVg(vdst + i, t.m.Load(t.t_u, lds_at(t.Add(a, t.U32(i * 4)))));
-      break;
-    }
-    case 118: {
-      const Id a = single_addr();
-      t.SetVg(vdst, t.m.Load(t.t_u, lds_at(a)));
-      t.SetVg(vdst + 1, t.m.Load(t.t_u, lds_at(t.Add(a, t.U32(4)))));
-      break;
-    }
-    case 78:
-    case 79: {
-      const u32 src[2] = {data0, data1};
-      for (u32 i = 0; i < 2; i++) {
-        const Id a = t.And(pair_addr(i, 8, op == 79), t.U32(~7u));
-        t.m.Store(lds_at(a, true), t.Vg(src[i]));
-        t.m.Store(lds_at(t.Add(a, t.U32(4)), true), t.Vg(src[i] + 1));
-      }
-      break;
-    }
-    case 119:
-    case 120: {
-      for (u32 i = 0; i < 2; i++) {
-        const Id a = t.And(pair_addr(i, 8, op == 120), t.U32(~7u));
-        t.SetVg(vdst + i * 2, t.m.Load(t.t_u, lds_at(a)));
-        t.SetVg(vdst + i * 2 + 1, t.m.Load(t.t_u, lds_at(t.Add(a, t.U32(4)))));
-      }
-      break;
-    }
-    case 176:
-    case 177: {
-      const Id a = t.Add(t.And(t.Sg(124), t.U32(0xffff)),
-                         t.Add(t.U32(offset16), t.Mul(t.WaveLane(), t.U32(4))));
-      if (op == 176)
-        t.m.Store(lds_at(a, true), t.Vg(data0));
-      else
-        t.SetVg(vdst, t.m.Load(t.t_u, lds_at(a)));
-      break;
-    }
-    case 18:
-    case 19:
-    case 50:
-    case 51: {
-      // Float min/max as integer atomics: non-negative floats order like
-      // signed ints, negative ones in reverse unsigned order.
-      const bool max = op == 19 || op == 51;
-      const Id negative =
-          t.IsNonZero(t.And(t.Vg(data0), t.U32(0x80000000u)));
-      const Id var = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
-                                  t.m.ConstNull(t.t_u));
-      const Id neg = t.m.NewBlock(), pos = t.m.NewBlock(),
-               done = t.m.NewBlock();
-      const auto apply = [&](spv::Op atomic) {
-        const Id old = t.m.Emit(
-            atomic, t.t_u,
-            {lds_at(single_addr(), true),
-             t.U32(static_cast<u32>(spv::Scope::Workgroup)),
-             t.U32(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease) |
-                   static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory)),
-             t.Vg(data0)});
-        t.m.Store(var, old);
-      };
-      t.m.SelectionMerge(done);
-      t.m.BranchConditional(negative, neg, pos);
-      t.m.OpenBlock(neg);
-      apply(max ? spv::Op::OpAtomicUMin : spv::Op::OpAtomicUMax);
-      t.m.Branch(done);
-      t.m.OpenBlock(pos);
-      apply(max ? spv::Op::OpAtomicSMax : spv::Op::OpAtomicSMin);
-      t.m.Branch(done);
-      t.m.OpenBlock(done);
-      if (op >= 32)
-        t.SetVg(vdst, t.m.Load(t.t_u, var));
-      break;
-    }
-    case 30:
-    case 31:
-    case 160:
-    case 161: {
-      // Sub-dword stores clear then set their bytes atomically, so lanes
-      // writing neighbouring bytes of one dword do not lose each other.
-      const u32 bits = op == 30 || op == 160 ? 8 : 16;
-      const u32 mask = bits == 8 ? 0xffu : 0xffffu;
-      const Id a = single_addr();
-      const Id shift = t.Mul(t.And(a, t.U32(bits == 8 ? 3u : 2u)), t.U32(8));
-      Id value = t.Vg(data0);
-      if (op >= 160)
-        value = t.Shr(value, t.U32(16));
-      value = t.Shl(t.And(value, t.U32(mask)), shift);
-      const Id ptr = lds_at(a, true);
-      const Id scope = t.U32(static_cast<u32>(spv::Scope::Workgroup));
-      const Id sem =
-          t.U32(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease) |
-                static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory));
-      t.m.Emit(spv::Op::OpAtomicAnd, t.t_u,
-               {ptr, scope, sem, t.Not(t.Shl(t.U32(mask), shift))});
-      t.m.Emit(spv::Op::OpAtomicOr, t.t_u, {ptr, scope, sem, value});
-      break;
-    }
-    case 57:
-    case 58:
-    case 59:
-    case 60:
-    case 162:
-    case 163:
-    case 164:
-    case 165:
-    case 166:
-    case 167: {
-      const bool byte = op == 57 || op == 58 || (op >= 162 && op <= 165);
-      const bool sign = op == 57 || op == 59 || op == 164 || op == 165;
-      const Id a = single_addr();
-      const Id shift = t.Mul(t.And(a, t.U32(byte ? 3u : 2u)), t.U32(8));
-      Id v = t.And(t.Shr(t.m.Load(t.t_u, lds_at(a)), shift),
-                   t.U32(byte ? 0xffu : 0xffffu));
-      if (sign)
-        v = t.m.Emit(spv::Op::OpBitFieldSExtract, t.t_u,
-                     {v, t.U32(0), t.U32(byte ? 8 : 16)});
-      if (op < 162) {
-        t.SetVg(vdst, v);
-        break;
-      }
-      const bool high = op == 163 || op == 165 || op == 167;
-      v = t.And(v, t.U32(0xffff));
-      const Id keep = t.And(t.Vg(vdst), t.U32(high ? 0xffffu : 0xffff0000u));
-      t.SetVg(vdst, t.Or(keep, high ? t.Shl(v, t.U32(16)) : v));
-      break;
-    }
-    default:
-      WarnUnsupported("ds", op, w, w1);
-      sc.cs_unsupported = true;
-      break;
-  }
 }
 
 }  // namespace gpu::gcn

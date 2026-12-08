@@ -7,6 +7,8 @@
 #include "base/arch.h"
 #include "base/containers/hash_map.h"
 #include "base/containers/set.h"
+#include "gpu/gcn/gcn_audit.h"
+#include "gpu/gcn/spirv/translate_f64.h"
 #include "gpu/gcn/spirv/translator.h"
 
 namespace gpu::gcn {
@@ -203,6 +205,82 @@ bool EmitGfx10Sop1(Translator& t, u32 op, u32 sdst, Id a, Id a_hi) {
   }
 }
 
+struct Scalar64 {
+  Id lo, hi;
+};
+
+// A 64-bit scalar operand. The hardware widens an inline constant to the
+// operand size, so a float constant denotes the double (1.0 is
+// 0x3ff00000_00000000, not 0x00000000_3f800000), an integer one is
+// sign-extended, and a 32-bit literal is zero-extended.
+Scalar64 ScalarSrc64(Translator& t, u32 field, u32 literal) {
+  static constexpr u32 kDoubleHi[8] = {0x3fe00000u, 0xbfe00000u, 0x3ff00000u,
+                                       0xbff00000u, 0x40000000u, 0xc0000000u,
+                                       0x40100000u, 0xc0100000u};
+  if (field >= 240 && field <= 247)
+    return {t.U32(0), t.U32(kDoubleHi[field - 240])};
+  if (field == 248)  // 1 / (2 * pi)
+    return {t.U32(0x6dc9c882u), t.U32(0x3fc45f30u)};
+  return {t.SrcRaw(field, literal), t.SrcRawHi(field, literal, false)};
+}
+
+bool Sop1Source64(u32 op) {
+  switch (op) {
+    case 0x04:
+    case 0x06:
+    case 0x08:
+    case 0x0a:
+    case 0x0c:
+    case 0x0e:
+    case 0x10:
+    case 0x12:
+    case 0x14:
+    case 0x16:
+    case 0x18:
+    case 0x2d:
+    case 0x31:
+      return true;
+    default:
+      return (op >= 0x24 && op <= 0x2b) || (op >= 0x37 && op <= 0x3a);
+  }
+}
+
+// Whole quad mode: every quad of bits with any bit set becomes 0xF.
+Id WholeQuad(Translator& t, Id x) {
+  const Id any = t.Or(t.Or(x, t.Shr(x, t.U32(1))),
+                      t.Or(t.Shr(x, t.U32(2)), t.Shr(x, t.U32(3))));
+  const Id low = t.And(any, t.U32(0x11111111u));
+  return t.Mul(low, t.U32(0xF));
+}
+
+// One bit per quad of x: bit i = any of bits 4i..4i+3 (8 bits out).
+Id QuadMask(Translator& t, Id x) {
+  Id q = t.And(t.Or(t.Or(x, t.Shr(x, t.U32(1))),
+                    t.Or(t.Shr(x, t.U32(2)), t.Shr(x, t.U32(3)))),
+               t.U32(0x11111111u));
+  q = t.And(t.Or(q, t.Shr(q, t.U32(3))), t.U32(0x03030303u));
+  q = t.And(t.Or(q, t.Shr(q, t.U32(6))), t.U32(0x000F000Fu));
+  return t.And(t.Or(q, t.Shr(q, t.U32(12))), t.U32(0xFFu));
+}
+
+// Count of leading bits equal to the sign bit (the position of the first
+// bit that differs from it, from the MSB); -1 when every bit matches.
+Id LeadingSignBits64(Translator& t, Id lo, Id hi) {
+  const Id sign = t.Sar(hi, t.U32(31));
+  const Id hx = t.Xor(hi, sign), lx = t.Xor(lo, sign);
+  const Id hmsb = t.m.ExtInst(t.t_u, GLSLstd450FindUMsb, {hx});
+  const Id lmsb = t.m.ExtInst(t.t_u, GLSLstd450FindUMsb, {lx});
+  const Id from_lo =
+      t.SelectB(t.IsZero(lx), t.U32(0xFFFFFFFFu), t.Sub(t.U32(63), lmsb));
+  return t.SelectB(t.IsZero(hx), from_lo, t.Sub(t.U32(31), hmsb));
+}
+
+// Bit n (0..63) of a 64-bit value, as 0/1.
+Id Bit64(Translator& t, Id lo, Id hi, Id n) {
+  const Id word = t.SelectB(t.Uge(n, t.U32(32)), hi, lo);
+  return t.And(t.Shr(word, n), t.U32(1));
+}
+
 Id ApplyOutputModifier(Translator& t, Id value, u32 omod) {
   switch (omod) {
     case 1:
@@ -216,17 +294,116 @@ Id ApplyOutputModifier(Translator& t, Id value, u32 omod) {
   }
 }
 
+// Float to integer the way the VALU converts: NaN gives `nan_value`, values
+// past the range saturate, and in-range values truncate toward zero.
+Id F32ToI32Sat(Translator& t, Id f, Id nan_value) {
+  const Id in_range = t.m.Bitcast(
+      t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i,
+                      {t.m.ExtInst(t.t_f, GLSLstd450FClamp,
+                                   {f, t.F32(-2147483648.0f),
+                                    t.F32(2147483520.0f)})}));
+  Id r = t.SelectB(t.m.Emit(spv::Op::OpFOrdGreaterThanEqual, t.t_bool,
+                            {f, t.F32(2147483648.0f)}),
+                   t.U32(0x7fffffffu), in_range);
+  return t.SelectB(t.m.Emit(spv::Op::OpIsNan, t.t_bool, {f}), nan_value, r);
+}
+
+Id F32ToU32Sat(Translator& t, Id f) {
+  const Id in_range = t.m.Emit(
+      spv::Op::OpConvertFToU, t.t_u,
+      {t.m.ExtInst(t.t_f, GLSLstd450FClamp,
+                   {f, t.F32(0.0f), t.F32(4294967040.0f)})});
+  Id r = t.SelectB(t.m.Emit(spv::Op::OpFOrdGreaterThanEqual, t.t_bool,
+                            {f, t.F32(4294967296.0f)}),
+                   t.U32(0xffffffffu), in_range);
+  return t.SelectB(t.m.Emit(spv::Op::OpIsNan, t.t_bool, {f}), t.U32(0), r);
+}
+
+// f32_to_u8 of the pack ops: round to nearest even, clamp to [0, 255],
+// NaN to 0.
+Id F32ToU8(Translator& t, Id f) {
+  const Id rounded = t.m.ExtInst(
+      t.t_f, GLSLstd450FClamp,
+      {t.Ext1(GLSLstd450RoundEven, f), t.F32(0.0f), t.F32(255.0f)});
+  return t.SelectB(t.m.Emit(spv::Op::OpIsNan, t.t_bool, {f}), t.U32(0),
+                   t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {rounded}));
+}
+
+// log2 the hardware way: no denormal inputs (they read as zero, giving -inf),
+// a negative input gives -NaN, exactly 1 gives 0.
+Id Log2F32(Translator& t, Id f) {
+  const Id bits = t.m.Bitcast(t.t_u, f);
+  const Id magnitude = t.And(bits, t.U32(0x7fffffff));
+  Id r = t.Ext1(GLSLstd450Log2, f);
+  r = t.SelectF(t.Eq(bits, t.U32(0x3f800000)), t.F32(0.0f), r);
+  r = t.SelectF(t.Ult(magnitude, t.U32(0x00800000)),
+                t.m.Bitcast(t.t_f, t.U32(0xff800000)), r);
+  const Id negative = t.LAnd(t.IsNonZero(t.And(bits, t.U32(0x80000000))),
+                             t.Uge(magnitude, t.U32(0x00800000)));
+  r = t.SelectF(t.LAnd(negative, t.Ult(magnitude, t.U32(0x7f800001))),
+                t.m.Bitcast(t.t_f, t.U32(0xffc00000)), r);
+  return r;
+}
+
+// exp2 returns 0 below 2^-126 instead of a denormal.
+Id Exp2F32(Translator& t, Id f) {
+  return t.SelectF(t.FLt(f, t.F32(-126.0f)), t.F32(0.0f),
+                   t.Ext1(GLSLstd450Exp2, f));
+}
+
+Id AbsDiff(Translator& t, Id a, Id b) {
+  return t.Sub(t.UMax(a, b), t.UMin(a, b));
+}
+
+// v_sad_u8 / v_msad_u8 (masked: bytes of `ref` equal to 0 count nothing).
+Id SadU8(Translator& t, Id src, Id ref, Id acc, bool masked) {
+  for (u32 i = 0; i < 4; i++) {
+    const Id a = t.And(t.Shr(src, t.U32(i * 8)), t.U32(0xff));
+    const Id b = t.And(t.Shr(ref, t.U32(i * 8)), t.U32(0xff));
+    Id d = AbsDiff(t, a, b);
+    if (masked)
+      d = t.SelectB(t.IsZero(b), t.U32(0), d);
+    acc = t.Add(acc, d);
+  }
+  return acc;
+}
+
 }  // namespace
 
 bool IsVop3b(u32 op) {
   return (op >= 0x125 && op <= 0x12a) || op == 0x16d || op == 0x16e;
 }
 
+void CodeAddress(Translator& t, u32 pc, Id* lo, Id* hi) {
+  const u32 off = pc * 4u;
+  if (t.pc_base_var) {
+    const Id p_u = t.m.TypePointer(spv::StorageClass::PushConstant, t.t_u);
+    const auto half = [&](u32 i) {
+      return t.m.Load(t.t_u, t.m.AccessChain(p_u, t.pc_base_var,
+                                             {t.U32(t.pc_base_member + i)}));
+    };
+    *lo = t.Add(half(0), t.U32(off));
+    const Id carry = t.SelectB(t.Ult(*lo, t.U32(off)), t.U32(1), t.U32(0));
+    *hi = t.Add(half(1), carry);
+    return;
+  }
+  const u64 at = t.program_base + off;
+  *lo = t.U32(static_cast<u32>(at));
+  *hi = t.U32(static_cast<u32>(at >> 32));
+}
+
 void EmitSop1(Translator& t, const Inst& inst) {
   const u32 w = inst.raw[0];
   const u32 op = inst.opcode, sdst = (w >> 16) & 0x7F, ssrc0 = w & 0xFF;
-  const Id a = t.SrcRaw(ssrc0, inst.literal);
-  const Id a_hi = t.SrcRawHi(ssrc0, inst.literal, false);
+  const Scalar64 src = Sop1Source64(op)
+                           ? ScalarSrc64(t, ssrc0, inst.literal)
+                           : Scalar64{t.SrcRaw(ssrc0, inst.literal),
+                                      t.SrcRawHi(ssrc0, inst.literal, false)};
+  const Id a = src.lo, a_hi = src.hi;
+  // One lane per invocation keeps EXEC and VCC as this lane's 0/1 flag;
+  // whole quad mode cannot widen that, the helper lanes are the host's.
+  const bool lane_flag = !t.wave_masks && !t.lane_masks &&
+                         (ssrc0 == 106 || ssrc0 == 126);
   switch (op) {
     case 0x03:
       t.SetSdst(sdst, 0, a);
@@ -255,18 +432,29 @@ void EmitSop1(Translator& t, const Inst& inst) {
       t.SetSccBool(t.IsNonZero(t.Or(lo, hi)));
       break;
     }
-    case 0x09:
-      t.SetSdst(sdst, 0, a);
-      t.SetSccBool(t.IsNonZero(a));
+    case 0x09: {
+      const Id r = lane_flag ? a : WholeQuad(t, a);
+      t.SetSdst(sdst, 0, r);
+      t.SetSccBool(t.IsNonZero(r));
       break;
-    case 0x0a:
-      t.SetSdst(sdst, 0, a);
-      t.SetSdst(sdst, 1, a_hi);
-      t.SetSccBool(t.IsNonZero(t.Or(a, a_hi)));
+    }
+    case 0x0a: {
+      const Id lo = lane_flag ? a : WholeQuad(t, a);
+      const Id hi = lane_flag ? a_hi : WholeQuad(t, a_hi);
+      t.SetSdst(sdst, 0, lo);
+      t.SetSdst(sdst, 1, hi);
+      t.SetSccBool(t.IsNonZero(t.Or(lo, hi)));
       break;
+    }
     case 0x0b:
       t.SetSdst(sdst, 0, t.BitRev(a));
       break;
+    case 0x0c: {
+      const Id lo = t.BitRev(a_hi), hi = t.BitRev(a);
+      t.SetSdst(sdst, 0, lo);
+      t.SetSdst(sdst, 1, hi);
+      break;
+    }
     case 0x0d: {
       const Id r = t.Sub(t.U32(32), t.PopCount(a));
       t.SetSdst(sdst, 0, r);
@@ -321,6 +509,9 @@ void EmitSop1(Translator& t, const Inst& inst) {
                           t.Sub(t.U32(31), smsb)));
       break;
     }
+    case 0x18:
+      t.SetSdst(sdst, 0, LeadingSignBits64(t, a, a_hi));
+      break;
     case 0x19:
     case 0x1a:
       t.SetSdst(sdst, 0,
@@ -364,6 +555,49 @@ void EmitSop1(Translator& t, const Inst& inst) {
     case 0x2b:
       SaveExec(t, static_cast<ExecOp>(op - 0x24), sdst, a, true, false, a_hi);
       break;
+    case 0x2c: {
+      const Id r = QuadMask(t, a);
+      t.SetSdst(sdst, 0, r);
+      t.SetSccBool(t.IsNonZero(r));
+      break;
+    }
+    case 0x2d: {
+      const Id r = t.Or(QuadMask(t, a), t.Shl(QuadMask(t, a_hi), t.U32(8)));
+      t.SetSdst(sdst, 0, r);
+      t.SetSdst(sdst, 1, t.U32(0));
+      t.SetSccBool(t.IsNonZero(r));
+      break;
+    }
+    case 0x2e:
+    case 0x2f:
+    case 0x30:
+    case 0x31: {
+      // SGPR[base + M0]; the 64-bit forms move an aligned pair.
+      if (ssrc0 > 127 && op <= 0x2f) {
+        WarnUnsupported("sop1.movrels.source", op, w);
+        break;
+      }
+      const bool wide = op == 0x2f || op == 0x31;
+      const Id m0 = t.Sg(124);
+      if (op <= 0x2f) {
+        const Id at = t.Add(t.U32(ssrc0), m0);
+        const Id lo = t.SgDyn(at);
+        const Id hi = wide ? t.SgDyn(t.Add(at, t.U32(1))) : 0;
+        t.SetSdst(sdst, 0, lo);
+        if (wide)
+          t.SetSdst(sdst, 1, hi);
+      } else {
+        const Id at = t.Add(t.U32(sdst), m0);
+        t.SetSgDyn(at, a);
+        if (wide)
+          t.SetSgDyn(t.Add(at, t.U32(1)), a_hi);
+      }
+      break;
+    }
+    case 0x35:
+      // s_mov_fed_b32 also injects an EDC error, which has no host analogue.
+      t.SetSdst(sdst, 0, a);
+      break;
     case 0x34: {
       const Id r = t.m.Bitcast(
           t.t_u, t.m.ExtInst(t.t_i, GLSLstd450SAbs, {t.m.Bitcast(t.t_i, a)}));
@@ -372,24 +606,10 @@ void EmitSop1(Translator& t, const Inst& inst) {
       break;
     }
     case 0x1f: {
-      const u32 next_off = (inst.pc + 1) * 4u;
-      if (t.pc_base_var) {
-        const Id p_u = t.m.TypePointer(spv::StorageClass::PushConstant, t.t_u);
-        const auto half = [&](u32 i) {
-          return t.m.Load(t.t_u,
-                          t.m.AccessChain(p_u, t.pc_base_var,
-                                          {t.U32(t.pc_base_member + i)}));
-        };
-        const Id lo = t.Add(half(0), t.U32(next_off));
-        const Id carry =
-            t.SelectB(t.Ult(lo, t.U32(next_off)), t.U32(1), t.U32(0));
-        t.SetSdst(sdst, 0, lo);
-        t.SetSdst(sdst, 1, t.Add(half(1), carry));
-      } else {
-        const u64 next = t.program_base + next_off;
-        t.SetSdst(sdst, 0, t.U32(static_cast<u32>(next)));
-        t.SetSdst(sdst, 1, t.U32(static_cast<u32>(next >> 32)));
-      }
+      Id lo, hi;
+      CodeAddress(t, inst.pc + inst.size, &lo, &hi);
+      t.SetSdst(sdst, 0, lo);
+      t.SetSdst(sdst, 1, hi);
       break;
     }
     default:
@@ -403,9 +623,18 @@ void EmitSop2(Translator& t, const Inst& inst) {
   const u32 w = inst.raw[0];
   const u32 op = inst.opcode, sdst = (w >> 16) & 0x7F;
   const u32 s0f = w & 0xFF, s1f = (w >> 8) & 0xFF;
-  const Id a = t.SrcRaw(s0f, inst.literal), b = t.SrcRaw(s1f, inst.literal);
-  const Id a_hi = t.SrcRawHi(s0f, inst.literal, op == 0x23);
-  const Id b_hi = t.SrcRawHi(s1f, inst.literal, false);
+  // S0 is 64-bit for the b64 logic ops, cselect, the 64-bit shifts and
+  // s_bfe_*64; S1 only for the logic ops and cselect.
+  const bool wide_a = op == 0x0b || (op >= 0x0f && op <= 0x23 && (op & 1)) ||
+                      op == 0x29 || op == 0x2a;
+  const bool wide_b = op == 0x0b || (op >= 0x0f && op <= 0x1d && (op & 1));
+  const Scalar64 sa = wide_a ? ScalarSrc64(t, s0f, inst.literal)
+                             : Scalar64{t.SrcRaw(s0f, inst.literal),
+                                        t.SrcRawHi(s0f, inst.literal, false)};
+  const Scalar64 sb = wide_b ? ScalarSrc64(t, s1f, inst.literal)
+                             : Scalar64{t.SrcRaw(s1f, inst.literal),
+                                        t.SrcRawHi(s1f, inst.literal, false)};
+  const Id a = sa.lo, b = sb.lo, a_hi = sa.hi, b_hi = sb.hi;
   Id r = 0, r_hi = 0;
   bool scc = false, wide_scc = false;
 
@@ -626,7 +855,8 @@ void EmitSop2(Translator& t, const Inst& inst) {
       scc = true;
       break;
     }
-    case 0x29: {
+    case 0x29:
+    case 0x2a: {
       const Id off = t.And(b, t.U32(63));
       const Id width = t.UMin(t.And(t.Shr(b, t.U32(16)), t.U32(0x7F)),
                               t.Sub(t.U32(64), off));
@@ -644,9 +874,19 @@ void EmitSop2(Translator& t, const Inst& inst) {
       const Id hi_width = t.SelectB(wge32, t.Sub(width, t.U32(32)), t.U32(0));
       const Id hi_part =
           t.Sub(t.Shl(t.U32(1), t.And(hi_width, t.U32(31))), t.U32(1));
-      r = t.And(sh_lo, t.SelectB(wge32, t.U32(0xFFFFFFFFu), low_part));
-      r_hi = t.And(sh_hi, t.SelectB(wge64, t.U32(0xFFFFFFFFu),
-                                    t.SelectB(wge32, hi_part, t.U32(0))));
+      const Id mask_lo = t.SelectB(wge32, t.U32(0xFFFFFFFFu), low_part);
+      const Id mask_hi = t.SelectB(wge64, t.U32(0xFFFFFFFFu),
+                                   t.SelectB(wge32, hi_part, t.U32(0)));
+      r = t.And(sh_lo, mask_lo);
+      r_hi = t.And(sh_hi, mask_hi);
+      if (op == 0x2a) {
+        // Sign-extend from the field's top bit (bit width-1).
+        const Id top = t.Sub(width, t.U32(1));
+        const Id sign = t.LAnd(t.IsNonZero(width),
+                               t.IsNonZero(Bit64(t, r, r_hi, t.And(top, t.U32(63)))));
+        r = t.SelectB(sign, t.Or(r, t.Not(mask_lo)), r);
+        r_hi = t.SelectB(sign, t.Or(r_hi, t.Not(mask_hi)), r_hi);
+      }
       scc = wide_scc = true;
       break;
     }
@@ -759,15 +999,35 @@ void EmitSopc(Translator& t, const Inst& inst) {
       c = t.IsNonZero(t.And(t.Shr(a, b), t.U32(1)));
       break;
     }
+    case 0x0e:
+    case 0x0f: {
+      const Scalar64 a64 = ScalarSrc64(t, s0f, inst.literal);
+      const Id bit = Bit64(t, a64.lo, a64.hi, t.And(b, t.U32(63)));
+      c = op == 0x0e ? t.IsZero(bit) : t.IsNonZero(bit);
+      break;
+    }
+    case 0x10: {
+      if (t.rdna_sources) {
+        WarnUnsupported("sopc", op);
+        break;
+      }
+      // s_setvskip: MODE.VSKIP = S0[S1[4:0]]; SCC is untouched.
+      const Id bit = t.And(t.Shr(a, b), t.U32(1));
+      const Id keep = t.U32(~(1u << Translator::kModeVskip));
+      t.SetMode(t.Or(t.And(t.Mode(), keep),
+                     t.Shl(bit, t.U32(Translator::kModeVskip))));
+      break;
+    }
     case 0x12:
     case 0x13: {
       if (!t.rdna_sources) {
         WarnUnsupported("sopc", op);
         break;
       }
-      const Id ahi = t.SrcRawHi(s0f, inst.literal, false);
-      const Id bhi = t.SrcRawHi(s1f, inst.literal, false);
-      const Id equal = t.LAnd(t.Eq(a, b), t.Eq(ahi, bhi));
+      const Scalar64 a64 = ScalarSrc64(t, s0f, inst.literal);
+      const Scalar64 b64 = ScalarSrc64(t, s1f, inst.literal);
+      const Id equal =
+          t.LAnd(t.Eq(a64.lo, b64.lo), t.Eq(a64.hi, b64.hi));
       c = op == 0x12 ? equal
                      : t.m.Emit(spv::Op::OpLogicalNot, t.t_bool, {equal});
       break;
@@ -779,6 +1039,79 @@ void EmitSopc(Translator& t, const Inst& inst) {
   if (c)
     t.SetSccBool(c);
 }
+
+namespace {
+
+// GFX7 hardware register ids (SIMM16[5:0] of s_getreg / s_setreg).
+enum HwReg : u32 {
+  kHwMode = 1,
+  kHwStatus = 2,
+  kHwTrapsts = 3,
+  kHwHwId = 4,
+  kHwGprAlloc = 5,
+  kHwLdsAlloc = 6,
+  kHwIbSts = 7,
+  kHwPcLo = 8,
+  kHwPcHi = 9,
+  kHwInstDw0 = 10,
+  kHwInstDw1 = 11,
+};
+
+// The whole 32-bit register. MODE and TRAPSTS are variables. STATUS
+// assembles SCC/EXECZ/VCCZ live, plus EXPORT_RDY and VALID (always set for a
+// running wave) and the priority/halt bits the SOPP ops store. HW_ID reads as
+// wave 0 of SIMD 0 on CU 0 of SE 0 (no title-visible id is modelled);
+// GPR_ALLOC as the full 256 VGPRs / 104 SGPRs from base 0; IB_STS as nothing
+// outstanding, since every memory op completes before the next instruction.
+Id ReadHwReg(Translator& t, u32 id, const Inst& inst) {
+  switch (id) {
+    case kHwMode:
+      return t.Mode();
+    case kHwStatus: {
+      const Id execz = t.SelectB(t.IsZero(t.WaveMask(126)), t.U32(1u << 9),
+                                 t.U32(0));
+      const Id vccz = t.SelectB(t.IsZero(t.WaveMask(106)), t.U32(1u << 10),
+                                t.U32(0));
+      const Id stored = t.m.Load(t.t_u, t.HwStateVar(t.status_var, 0));
+      return t.Or(t.Or(t.And(t.Scc(), t.U32(1)), t.Or(execz, vccz)),
+                  t.Or(stored, t.U32((1u << 8) | (1u << 16))));
+    }
+    case kHwTrapsts:
+      return t.m.Load(t.t_u, t.HwStateVar(t.trapsts_var, 0));
+    case kHwGprAlloc:
+      return t.U32((63u << 8) | (12u << 24));
+    case kHwLdsAlloc:
+      return t.U32(((t.lds_alloc_dwords + 127) / 128) << 12);
+    case kHwPcLo:
+    case kHwPcHi: {
+      Id lo, hi;
+      CodeAddress(t, inst.pc, &lo, &hi);
+      return id == kHwPcLo ? lo : hi;
+    }
+    case kHwInstDw0:
+      return t.U32(inst.raw[0]);
+    case kHwInstDw1:
+      return t.U32(inst.size > 1 ? inst.raw[1] : 0);
+    default:  // HW_ID, IB_STS, IB_DBG0 and the reserved ids
+      return t.U32(0);
+  }
+}
+
+// s_setreg: only MODE and TRAPSTS are writable outside a trap handler.
+bool WriteHwReg(Translator& t, u32 id, u32 offset, u32 mask, Id value) {
+  Id* var = id == kHwMode      ? &t.mode_var
+            : id == kHwTrapsts ? &t.trapsts_var
+                               : nullptr;
+  if (!var)
+    return false;
+  const Id ptr = t.HwStateVar(*var, id == kHwMode ? Translator::kInitialMode : 0);
+  const Id old = t.m.Load(t.t_u, ptr);
+  const Id field = t.And(t.Shl(value, t.U32(offset)), t.U32(mask << offset));
+  t.StoreUncached(ptr, t.Or(t.And(old, t.U32(~(mask << offset))), field));
+  return true;
+}
+
+}  // namespace
 
 void EmitSopk(Translator& t, const Inst& inst) {
   const u32 w = inst.raw[0];
@@ -855,18 +1188,37 @@ void EmitSopk(Translator& t, const Inst& inst) {
           t.m.Emit(spv::Op::OpSMulExtended, t.PairType(), {lhs, imm_i});
       const Id lo = t.m.CompositeExtract(t.t_u, product, 0);
       const Id hi = t.m.CompositeExtract(t.t_u, product, 1);
+      (void)hi;
+      // s_mulk_i32 leaves SCC alone (unlike s_addk_i32), as LLVM models it.
       t.SetSdst(sdst, 0, lo);
-      t.SetSccBool(
-          t.m.Emit(spv::Op::OpINotEqual, t.t_bool, {hi, t.Sar(lo, t.U32(31))}));
       break;
     }
     case 0x12:
-      t.SetSdst(sdst, 0, t.U32(0));
-      WarnUnsupported("sopk", op);
-      break;
     case 0x13:
-      // s_setreg_b32: mode bits (rounding, denormals) are not modelled.
+    case 0x15: {
+      if (t.rdna_sources) {
+        if (op == 0x12)
+          t.SetSdst(sdst, 0, t.U32(0));
+        // s_setreg_b32: mode bits (rounding, denormals) are not modelled.
+        if (op != 0x13)
+          WarnUnsupported("sopk", op);
+        break;
+      }
+      // SIMM16 = {size - 1 [15:11], offset [10:6], id [5:0]}.
+      const u32 id = simm_bits & 0x3F, offset = (simm_bits >> 6) & 0x1F;
+      const u32 size = ((simm_bits >> 11) & 0x1F) + 1;
+      const u32 mask = size >= 32 ? ~0u : (1u << size) - 1;
+      if (op == 0x12) {
+        t.SetSdst(sdst, 0,
+                  t.And(t.Shr(ReadHwReg(t, id, inst), t.U32(offset)),
+                        t.U32(mask)));
+        break;
+      }
+      const Id value = op == 0x13 ? t.Sg(sdst) : t.U32(inst.literal);
+      if (!WriteHwReg(t, id, offset, mask, value))
+        AuditInstTag("setreg of a read-only hardware register");
       break;
+    }
     default:
       WarnUnsupported("sopk", op);
       break;
@@ -1011,20 +1363,27 @@ void EmitVop1(Translator& t, u32 op, u32 vdst, Id s0, bool clamp, u32 omod) {
       set_f(t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {u0}));
       break;
     case 0x07:
-      set_u(t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {s0}));
+      set_u(F32ToU32Sat(t, s0));
       break;
     case 0x08:
-      set_u(t.m.Bitcast(t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i, {s0})));
+      set_u(F32ToI32Sat(t, s0, t.U32(0)));
+      break;
+    case 0x09:  // v_mov_fed_b32: a move that also injects an EDC error
+      if (t.rdna_sources)
+        goto unsupported;
+      set_u(u0);
       break;
     case 0x0c:
-      set_u(t.m.Bitcast(
-          t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i,
-                          {t.Ext1(GLSLstd450Floor, t.FAdd(s0, t.F32(0.5f)))})));
+    case 0x0d: {
+      // NaN saturates by its sign here, unlike v_cvt_i32_f32.
+      const Id nan_value = t.SelectB(t.IsNonZero(t.And(u0, t.U32(0x80000000))),
+                                     t.U32(0x80000000u), t.U32(0x7fffffffu));
+      set_u(F32ToI32Sat(
+          t,
+          t.Ext1(GLSLstd450Floor, op == 0x0c ? t.FAdd(s0, t.F32(0.5f)) : s0),
+          nan_value));
       break;
-    case 0x0d:
-      set_u(t.m.Bitcast(t.t_u, t.m.Emit(spv::Op::OpConvertFToS, t.t_i,
-                                        {t.Ext1(GLSLstd450Floor, s0)})));
-      break;
+    }
     case 0x0e: {
       const Id nibble = t.m.Emit(spv::Op::OpBitFieldSExtract, t.t_i,
                                  {t.m.Bitcast(t.t_i, u0), t.U32(0), t.U32(4)});
@@ -1053,9 +1412,17 @@ void EmitVop1(Translator& t, u32 op, u32 vdst, Id s0, bool clamp, u32 omod) {
       set_f(t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {b}));
       break;
     }
-    case 0x20:
-      set_f(t.Ext1(GLSLstd450Fract, s0));
+    case 0x20: {
+      // x - floor(x), kept below 1.0; infinities and NaN give NaN.
+      const Id fract = t.Ext2(
+          GLSLstd450NMin, t.FSub(s0, t.Ext1(GLSLstd450Floor, s0)),
+          t.m.Bitcast(t.t_f, t.U32(0x3f7fffff)));
+      const Id nan = t.m.Bitcast(
+          t.t_f, t.Or(t.And(u0, t.U32(0x80000000)), t.U32(0x7fc00000)));
+      Id r = t.SelectF(t.IsInf(s0), nan, fract);
+      set_f(t.SelectF(t.m.Emit(spv::Op::OpIsNan, t.t_bool, {s0}), s0, r));
       break;
+    }
     case 0x21:
       set_f(t.Ext1(GLSLstd450Trunc, s0));
       break;
@@ -1068,14 +1435,23 @@ void EmitVop1(Translator& t, u32 op, u32 vdst, Id s0, bool clamp, u32 omod) {
     case 0x24:
       set_f(t.Ext1(GLSLstd450Floor, s0));
       break;
+    // GCN's exp/log do not produce or read denormals (see Exp2F32/Log2F32);
+    // the RDNA callers keep the host functions.
     case 0x25:
-      set_f(t.Ext1(GLSLstd450Exp2, s0));
+      set_f(t.rdna_sources ? t.Ext1(GLSLstd450Exp2, s0) : Exp2F32(t, s0));
       break;
     case 0x26:
-      set_f(t.ClampInfToFltMax(t.Ext1(GLSLstd450Log2, s0)));
+      set_f(t.ClampInfToFltMax(t.rdna_sources ? t.Ext1(GLSLstd450Log2, s0)
+                                              : Log2F32(t, s0)));
       break;
     case 0x27:
-      set_f(t.Ext1(GLSLstd450Log2, s0));
+      set_f(t.rdna_sources ? t.Ext1(GLSLstd450Log2, s0) : Log2F32(t, s0));
+      break;
+    case 0x45:  // v_log_legacy_f32 (GFX7 only)
+    case 0x46:  // v_exp_legacy_f32
+      if (t.rdna_sources)
+        goto unsupported;
+      set_f(op == 0x45 ? Log2F32(t, s0) : Exp2F32(t, s0));
       break;
     case 0x28:
       set_f(t.ClampInfToFltMax(t.FDiv(t.F32(1.0f), s0)));
@@ -1119,6 +1495,23 @@ void EmitVop1(Translator& t, u32 op, u32 vdst, Id s0, bool clamp, u32 omod) {
     case 0x3a:
       set_u(t.m.ExtInst(t.t_u, GLSLstd450FindILsb, {u0}));
       break;
+    case 0x3f: {  // v_frexp_exp_i32_f32 (denormals read as zero)
+      const Id e = t.And(t.Shr(u0, t.U32(23)), t.U32(0xff));
+      set_u(t.SelectB(t.LAnd(t.IsNonZero(e), t.m.Emit(spv::Op::OpINotEqual,
+                                                      t.t_bool,
+                                                      {e, t.U32(0xff)})),
+                      t.Sub(e, t.U32(126)), t.U32(0)));
+      break;
+    }
+    case 0x40: {  // v_frexp_mant_f32
+      const Id e = t.And(t.Shr(u0, t.U32(23)), t.U32(0xff));
+      Id r = t.Or(t.And(u0, t.U32(0x807fffff)), t.U32(0x3f000000));
+      r = t.SelectB(t.IsZero(e), t.And(u0, t.U32(0x80000000)), r);
+      set_f(t.m.Bitcast(t.t_f, t.SelectB(t.Eq(e, t.U32(0xff)), u0, r)));
+      break;
+    }
+    case 0x41:  // v_clrexcp: exception state is not modelled
+      break;
     case 0x3b: {
       const Id smsb = t.m.Bitcast(t.t_u, t.m.ExtInst(t.t_i, GLSLstd450FindSMsb,
                                                      {t.m.Bitcast(t.t_i, u0)}));
@@ -1127,6 +1520,7 @@ void EmitVop1(Translator& t, u32 op, u32 vdst, Id s0, bool clamp, u32 omod) {
       break;
     }
     default:
+    unsupported:
       WarnUnsupported("vop1", op);
       set_u(u0);
       break;
@@ -1318,6 +1712,12 @@ void EmitVop2(Translator& t,
     case 0x2b:
       set_f(t.m.ExtInst(t.t_f, GLSLstd450Ldexp, {s0, i1}));
       break;
+    case 0x2c: {  // v_cvt_pkaccum_u8_f32: one byte of vdst, others kept
+      const Id shift = t.Mul(t.And(u1, t.U32(3)), t.U32(8));
+      const Id mask = t.Shl(t.U32(0xff), shift);
+      set_u(t.Or(t.And(t.Vg(vdst), t.Not(mask)), t.Shl(F32ToU8(t, s0), shift)));
+      break;
+    }
     case 0x2d:
       set_u(t.m.ExtInst(t.t_u, GLSLstd450PackSnorm2x16,
                         {t.m.CompositeConstruct(t.t_v2, {s0, s1})}));
@@ -1326,10 +1726,14 @@ void EmitVop2(Translator& t,
       set_u(t.m.ExtInst(t.t_u, GLSLstd450PackUnorm2x16,
                         {t.m.CompositeConstruct(t.t_v2, {s0, s1})}));
       break;
-    case 0x2f:
-      if (clamp || omod)
-        WarnUnsupported("vop2.cvt_pkrtz-output-modifier", op);
-    {
+    case 0x2f: {
+      // OMOD then clamp apply to each converted value (VOP3 form).
+      const auto out_mod = [&](Id v) {
+        v = ApplyOutputModifier(t, v, omod);
+        return clamp ? t.FClamp01(v) : v;
+      };
+      s0 = out_mod(s0);
+      s1 = out_mod(s1);
       // Round toward zero: a value past the half range packs as the largest
       // half. Infinity does too, and NaN packs as 0: the targets these feed
       // blend with CB SIMPLE_FLOAT, where such a colour times a zero factor
@@ -1609,6 +2013,8 @@ void EmitVopc(Translator& t,
   Id cond = 0;
   if (op == 0x88 || op == 0x98) {
     cond = FloatClassPredicate(t, s0u, s1u);
+  } else if (op == 0xa8 || op == 0xb8) {
+    cond = F64ClassPredicate(t, {a.lo, a.hi}, s1u);
   } else if (op <= 0x3F) {
     cond = op >= 0x20 ? Float64Predicate(t, op & 0xF, a, b)
                       : FloatPredicate(t, op & 0xF, s0f, s1f);
@@ -1834,26 +2240,34 @@ void EmitVop3(Translator& t,
       set_u(t.Add(t.Sub(t.UMax(u0, u1), t.UMin(u0, u1)), u2));
       break;
     case 0x15e: {
-      const Id sat = t.m.ExtInst(t.t_f, GLSLstd450NClamp,
-                                 {s0, t.F32(0.0f), t.F32(255.0f)});
-      const Id byte =
-          t.And(t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {sat}), t.U32(0xFF));
+      const Id byte = F32ToU8(t, s0);
       const Id shift = t.Mul(t.And(u1, t.U32(3)), t.U32(8));
       const Id mask = t.Shl(t.U32(0xFF), shift);
       set_u(t.Or(t.And(u2, t.Not(mask)), t.And(t.Shl(byte, shift), mask)));
       break;
     }
+    case 0x150: {  // v_mullit_f32 (GFX7 only)
+      if (t.rdna_sources) {
+        WarnUnsupported("vop3", op);
+        set_f(s0);
+        break;
+      }
+      // S2 > 0 gates the DX9 product (0 * x = 0); otherwise -FLT_MAX.
+      const Id gate = t.FGt(s2, t.F32(0.0f));
+      set_f(t.SelectF(gate, t.LegacyMul(s0, s1), t.F32(-Translator::kFltMax)));
+      break;
+    }
     case 0x15f:
-      WarnUnsupported("vop3.div-fixup", op);
-      set_f(t.FDiv(s2, s1));
+      set_f(t.m.Bitcast(t.t_f, DivFixupF32(t, u0, u1, u2)));
       break;
-    case 0x16d:
-      WarnUnsupported("vop3.div-scale", op);
-      set_f(s0);
-      t.SetSdst(sdst, 0, t.U32(0));
+    case 0x16d: {
+      const DivScaleResult r = DivScaleF32(t, u0, u1, u2);
+      set_u(r.value);
+      t.SetLaneFlag(sdst, r.flag);
       break;
+    }
     case 0x16f:
-      set_f(t.m.ExtInst(t.t_f, GLSLstd450Fma, {s0, s1, s2}));
+      set_f(t.m.Bitcast(t.t_f, DivFmasF32(t, u0, u1, u2, t.LaneFlag(106))));
       break;
     case 0x169:
     case 0x16b:
@@ -1947,6 +2361,79 @@ void EmitVop3(Translator& t,
       set_f(s0);
       break;
   }
+}
+
+bool EmitVop3Sad(Translator& t,
+                 u32 op,
+                 u32 vdst,
+                 const u32 fields[3],
+                 u32 literal) {
+  if ((!(op >= 0x15a && op <= 0x15c) && !(op >= 0x171 && op <= 0x175)) ||
+      op == 0x174)
+    return false;
+  const auto set = [&](u32 i, Id v) {
+    if (vdst + i < 256)
+      t.SetVg(vdst + i, v);
+  };
+  const Id s0 = t.SrcRaw(fields[0], literal), s1 = t.SrcRaw(fields[1], literal);
+  const Id s2 = t.SrcRaw(fields[2], literal);
+  switch (op) {
+    case 0x15a:  // v_sad_u8
+      set(0, SadU8(t, s0, s1, s2, false));
+      return true;
+    case 0x15b:  // v_sad_hi_u8
+      set(0, t.Add(t.Shl(SadU8(t, s0, s1, t.U32(0), false), t.U32(16)), s2));
+      return true;
+    case 0x15c: {  // v_sad_u16
+      Id acc = s2;
+      for (u32 i = 0; i < 2; i++)
+        acc = t.Add(acc, AbsDiff(t, t.And(t.Shr(s0, t.U32(i * 16)),
+                                          t.U32(0xffff)),
+                                 t.And(t.Shr(s1, t.U32(i * 16)),
+                                       t.U32(0xffff))));
+      set(0, acc);
+      return true;
+    }
+    case 0x171:  // v_msad_u8
+      set(0, SadU8(t, s0, s1, s2, true));
+      return true;
+    default:
+      break;
+  }
+  // The quad SADs slide a 4-byte window over the 64-bit S0 (byte offsets
+  // 0..3) against S1 and accumulate into the matching lane of S2.
+  const Bits64 a = Src64(t, fields[0], literal, false, false);
+  const Bits64 acc64 = Src64(t, fields[2], literal, false, false);
+  const auto window = [&](u32 k) {
+    return k ? t.Or(t.Shr(a.lo, t.U32(8 * k)), t.Shl(a.hi, t.U32(32 - 8 * k)))
+             : a.lo;
+  };
+  if (op == 0x175) {  // v_mqsad_u32_u8: four dword accumulators
+    Id acc[4] = {acc64.lo, acc64.hi, 0, 0};
+    if (fields[2] >= 256) {
+      acc[2] = t.Vg(base::Min(fields[2] - 254, 255u));
+      acc[3] = t.Vg(base::Min(fields[2] - 253, 255u));
+    } else if (fields[2] <= 125) {
+      acc[2] = t.Sg(fields[2] + 2);
+      acc[3] = t.Sg(base::Min(fields[2] + 3, 127u));
+    } else {
+      acc[2] = acc[3] = t.Sar(acc64.hi, t.U32(31));
+    }
+    for (u32 k = 0; k < 4; k++)
+      set(k, SadU8(t, window(k), s1, acc[k], true));
+    return true;
+  }
+  const bool masked = op == 0x173;
+  Id lanes[4];
+  for (u32 k = 0; k < 4; k++) {
+    const Id acc = t.And(t.Shr(k < 2 ? acc64.lo : acc64.hi,
+                               t.U32((k & 1) * 16)),
+                         t.U32(0xffff));
+    lanes[k] = t.And(SadU8(t, window(k), s1, acc, masked), t.U32(0xffff));
+  }
+  set(0, t.Or(lanes[0], t.Shl(lanes[1], t.U32(16))));
+  set(1, t.Or(lanes[2], t.Shl(lanes[3], t.U32(16))));
+  return true;
 }
 
 }  // namespace gpu::gcn

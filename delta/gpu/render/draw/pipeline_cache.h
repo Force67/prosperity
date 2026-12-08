@@ -38,6 +38,8 @@ struct RecompPipe {
   u64 cbuf_mask = 0;
   u32 raw_count = 0;
   u32 raw_mask = 0;
+  // Raw bindings a shader stores to: bound writable, staged per draw.
+  u32 raw_written_mask = 0;
   bool shared_lds = false;
 };
 

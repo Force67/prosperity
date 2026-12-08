@@ -39,6 +39,7 @@ struct DrawInfo {
   u32 index_count = 0;
   u32 index_type = 0;
   u32 instance_count = 1;
+  u32 packet_op = 0;  // the PM4 draw opcode, for captures
   u64 indirect_args = 0;
   float mvp[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   u64 cbuf_base = 0;
@@ -161,6 +162,9 @@ struct DrawInfo {
 
   u32 cull_mode = 0;
   bool front_ccw = true;
+  // Polygon offset in the host's float depth units (Vulkan depth bias terms);
+  // all zero when the guest has it off.
+  float depth_bias_constant = 0, depth_bias_slope = 0, depth_bias_clamp = 0;
 
   float viewport_x_scale = 0, viewport_x_offset = 0;
   float viewport_y_scale = 0, viewport_y_offset = 0;
@@ -185,6 +189,40 @@ struct DrawInfo {
 };
 
 static_assert(base::is_trivially_copyable_v<DrawInfo>);
+
+// GCN polygon offset (PA_SU_SC_MODE_CNTL's enables and the PA_SU_POLY_OFFSET
+// registers) as depth bias terms for the host's float depth target. The
+// offset counts steps of the guest Z format: RADV writes a Vulkan constant c
+// as 4c for Z16, 2c for Z24 and c for float, and the scale as 16 x the slope.
+// A fixed-point step is the same everywhere while a float one grows with
+// depth, so a fixed-point offset becomes float steps at depths in [0.5, 1).
+inline void SetPolyOffset(DrawInfo& d,
+                          u32 mode,
+                          u32 z_info,
+                          u32 db_fmt,
+                          u32 clamp,
+                          const u32 front[2],
+                          const u32 back[2]) {
+  d.depth_bias_constant = d.depth_bias_slope = d.depth_bias_clamp = 0;
+  const u32* terms = (mode >> 11) & 1u   ? front
+                     : (mode >> 12) & 1u ? back
+                                         : nullptr;
+  if (!terms)
+    return;
+  float scale, offset;
+  std::memcpy(&scale, &terms[0], 4);
+  std::memcpy(&offset, &terms[1], 4);
+  const int neg_bits = static_cast<signed char>(db_fmt & 0xFF);
+  const u32 z_format = z_info & 3;
+  const bool is_float = (db_fmt >> 8) & 1u || (!neg_bits && z_format == 3);
+  const int bits = neg_bits ? -neg_bits : z_format == 1 ? 16 : 24;
+  float steps = 1.0f;  // host float steps per guest step
+  if (!is_float)
+    steps = bits == 16 ? 64.0f : bits == 24 ? 0.5f : 16777216.0f / (1u << bits);
+  d.depth_bias_constant = offset * steps;
+  d.depth_bias_slope = scale / 16.0f;
+  std::memcpy(&d.depth_bias_clamp, &clamp, 4);
+}
 
 inline void DrawInfo::Reset() {
   static const DrawInfo kDefault{};

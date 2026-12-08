@@ -4,12 +4,18 @@
 #pragma once
 
 #include "base/arch.h"
+#include "base/containers/span.h"
+#include "base/containers/vector.h"
 #include "gpu/gcn/gcn_detile.h"
 #include "gpu/rhi/device.h"
 
 namespace gpu::render {
 
 bool MirrorUsesImport(rhi::Buffer* buffer);
+// Nonzero while no CPU store can have reached [first, end) unseen: every block
+// is owned by the mirror and write-protected. It changes once a store faults a
+// block open. Owned memory cannot be write-tracked, so this stands in for it.
+u64 MirrorOwnedStamp(u64 first, u64 end);
 
 bool CsSupplyTexture(u64 base,
                      const gcn::TextureLayout32& layout,
@@ -71,6 +77,56 @@ bool CsHoldsGeometry(u64 base, u64 bytes);
 
 void PrepareDirectGuestRead();
 
+// A draw's writable view of guest bytes [base, base + bytes) for shader
+// buffer stores and atomics: the buffer of `slot` (one per binding) staged
+// from guest memory with `tail` zeroed bytes after the guest bytes, and a
+// copy of what was staged. Finishing publishes the words the draw changed to
+// guest memory. Both record on the frame list, outside a render pass.
+struct GuestBufferWrite {
+  rhi::Buffer* buffer = nullptr;
+  rhi::Buffer* shadow = nullptr;
+  u64 base = 0, bytes = 0;
+};
+bool StageGuestBufferWrite(u32 slot,
+                           u64 base,
+                           u64 bytes,
+                           u64 tail,
+                           GuestBufferWrite* out);
+bool FinishGuestBufferWrite(GuestBufferWrite& write);
+
+// A draw's view of guest memory for FLAT: windows of guest bytes staged into
+// one device-addressable buffer, and the guest address map over them the
+// shaders search (PrepareGuestMemory's records; the first carries the
+// address of lock words for 64-bit atomics). Finishing publishes the words
+// the draw changed. Both record on the frame list, outside a render pass.
+struct GuestFlatWindow {
+  u64 base = 0, bytes = 0;
+};
+struct GuestFlatView {
+  rhi::Buffer* table = nullptr;
+  u64 table_bytes = 0;
+  rhi::Buffer* arena = nullptr;
+  rhi::Buffer* shadow = nullptr;
+  base::Vector<GuestFlatWindow> windows;
+  base::Vector<u64> offsets;  // of each window in the arena
+};
+// A guest range the map points at another buffer of the draw: a written
+// buffer view (StageGuestBufferWrite), so a buffer store and a FLAT access
+// to the same bytes meet in one copy. Its own finishing publishes it.
+struct GuestFlatAlias {
+  u64 base = 0, bytes = 0;
+  rhi::Buffer* buffer = nullptr;
+};
+// Windows sorted by base, disjoint from each other and the aliases,
+// dword-aligned.
+bool StageGuestFlatView(base::Span<const GuestFlatWindow> windows,
+                        base::Span<const GuestFlatAlias> aliases,
+                        GuestFlatView* out);
+bool FinishGuestFlatView(GuestFlatView& view, bool written);
+// Guest addresses draws' FLAT accesses found outside their windows, from
+// frames the GPU has finished.
+base::Vector<u64> TakeGuestFlatMisses();
+
 rhi::CommandList* FrameOrBatchList();
 
 void ReleaseRetiredCsBuffers();
@@ -107,6 +163,7 @@ rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
                                rhi::Buffer* args,
                                u64 args_offset,
                                bool indexed,
+                               bool vertex_attrs,
                                u64* offset);
 
 }  // namespace gpu::render

@@ -7,8 +7,10 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <cstring>
 
 #include "base/algorithm.h"
+#include "base/containers/array.h"
 #include "base/logging.h"
 #include "base/math/value_bounds.h"
 #include "gpu/gcn/gcn_resource.h"
@@ -299,6 +301,23 @@ void MirrorReportCapped() {
 bool MirrorOwned(u64 block) {
   return g_cs.own && InMirror(block) &&
          OwnAt(block).state.load(base::memory_order_acquire) != 0;
+}
+
+u64 MirrorOwnedStamp(u64 first, u64 end) {
+  if (!g_cs.own || first >= end)
+    return 0;
+  u64 stamp = 1;
+  for (u64 block = first & ~(kMirrorBlock - 1); block < end;
+       block += kMirrorBlock) {
+    if (!InMirror(block))
+      return 0;
+    const OwnBlock& o = OwnAt(block);
+    if (!(o.state.load(base::memory_order_acquire) & kOwnProtected))
+      return 0;
+    stamp = stamp * 0x100000001b3ull + block +
+            o.faults.load(base::memory_order_relaxed);
+  }
+  return stamp;
 }
 
 bool InMirror(u64 address) {
@@ -942,7 +961,23 @@ bool RecordWordMerge(u64 run, u64 to, const MirrorShadow& shadow) {
                              const base::Vector<base::Pair<u64, u64>>& skip,
                              u64 src_off = 0,
                              const MergeOperand* shadow = nullptr) {
-  const WordMergePipe* merge = shadow ? WordMerge() : nullptr;
+  const WordMergePipe* const publish_merge = shadow ? WordMerge() : nullptr;
+  const WordMergePipe* merge = publish_merge;
+  // A merge pass leaves its shadow equal to what it wrote. The mirror is
+  // published against the staged shadow afterwards, so merge into the mirror
+  // against a copy: against the shadow itself, every word the dispatch
+  // changed would compare equal there and the guest's old word would win.
+  MergeOperand mirror_before{nullptr, 0};
+  if (merge && mirrored) {
+    const u64 padded = (n + 3) & ~u64(3);
+    if (rhi::Buffer* copy = AcquireScratch(padded)) {
+      c->Barrier(kAccessComputeRW | kAccessCopyRW, kAccessCopyRW);
+      c->CopyBuffer(copy, 0, shadow->buffer, shadow->offset, padded);
+      mirror_before = {copy, 0};
+    } else {
+      merge = nullptr;  // Copy into the mirror; publishing still merges.
+    }
+  }
   c->Barrier(kAccessComputeRW | kAccessCopyRW,
              kAccessComputeRW | kAccessCopyRW);
   const auto copy = [&](u64 lo, u64 hi) {
@@ -950,7 +985,8 @@ bool RecordWordMerge(u64 run, u64 to, const MirrorShadow& shadow) {
       const MergeOperand result{src, src_off + lo - base};
       const MergeOperand before{shadow->buffer, shadow->offset + lo - base};
       if (mirrored) {
-        RecordMergePass(c, *merge, result, before,
+        RecordMergePass(c, *merge, result,
+                        {mirror_before.buffer, mirror_before.offset + lo - base},
                         {g_cs.mirror, MirrorOffset(lo)}, hi - lo);
         return;
       }
@@ -993,9 +1029,9 @@ bool RecordWordMerge(u64 run, u64 to, const MirrorShadow& shadow) {
     // Publish from the mirror against the same staged shadow, or every word
     // the dispatch left alone goes out as the mirror's own copy of the guest,
     // which can predate the CPU's stores (SotC's freed heap chunks).
-    const MirrorShadow staged{merge ? shadow->buffer : nullptr, base,
-                              merge ? shadow->offset : 0, n};
-    MirrorWriteBack(base, n, true, merge ? &staged : nullptr);
+    const MirrorShadow staged{publish_merge ? shadow->buffer : nullptr, base,
+                              publish_merge ? shadow->offset : 0, n};
+    MirrorWriteBack(base, n, true, publish_merge ? &staged : nullptr);
   } else if (kMirror && g_cs.mirror && MirrorCovers(base, n)) {
     MirrorBypassWritten(base, n);
   } else {
@@ -1460,6 +1496,281 @@ bool GpuWriteGuest(u64 dst, u64 bytes, rhi::Buffer* src, u64 src_off) {
   return true;
 }
 
+// The compute batch recording on the frame list, so what it records orders
+// against the draws around it.
+static bool InFrameBatch() {
+  if (!g_frame.recording)
+    return false;
+  CsBatchBeginImpl();
+  if (g_cs.batch_open && !g_cs.batches[g_cs.batch_cur].in_frame) {
+    if (!CsBatchSubmit())
+      return false;
+    CsBatchBeginImpl();
+  }
+  return g_cs.batch_open && g_cs.batches[g_cs.batch_cur].in_frame;
+}
+
+namespace {
+// Per slot, the buffers of the draws' writable guest views. They persist so
+// the draws' cached bind groups stay valid; the frame list orders one
+// draw's use against the next one's staging.
+struct WriteViewBuffers {
+  rhi::Buffer* buffer = nullptr;
+  rhi::Buffer* shadow = nullptr;
+  u64 cap = 0;
+};
+WriteViewBuffers g_write_views[32];
+const guest::SessionReset g_write_views_reset([] {
+  for (WriteViewBuffers& v : g_write_views)
+    v = {};
+});
+}  // namespace
+
+bool StageGuestBufferWrite(u32 slot,
+                           u64 base,
+                           u64 bytes,
+                           u64 tail,
+                           GuestBufferWrite* out) {
+  *out = {};
+  if (!bytes || slot >= base::ArraySize(g_write_views) ||
+      ((base | bytes | tail) & 3) || !InFrameBatch())
+    return false;
+  WriteViewBuffers& view = g_write_views[slot];
+  if (view.cap < bytes + tail) {
+    for (rhi::Buffer* b : {view.buffer, view.shadow})
+      if (b)
+        g_cs.frame_retired.push_back(b);
+    view = {};
+    constexpr u32 kUsage =
+        rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc;
+    const u64 cap = (bytes + tail + 0xFFFFF) & ~u64(0xFFFFF);
+    // With a device address a draw's FLAT map can point into the view.
+    view.buffer = CreateCsBuffer(
+        cap,
+        kUsage | (Device().caps().buffer_address ? rhi::kBufferAddress : 0u),
+        rhi::MemoryKind::kDevice);
+    view.shadow = view.buffer
+                      ? CreateCsBuffer(cap, kUsage, rhi::MemoryKind::kDevice)
+                      : nullptr;
+    if (!view.shadow) {
+      if (view.buffer)
+        g_cs.frame_retired.push_back(view.buffer);
+      view = {};
+      return false;
+    }
+    view.cap = cap;
+  }
+  rhi::CommandList* const c = g_cs.list;
+  if (!RecordGuestRead(c, base, bytes, view.buffer, 0))
+    return false;
+  c->Barrier(kAccessCopyRW, kAccessCopyRW);
+  if (tail)
+    c->FillBuffer(view.buffer, bytes, tail, 0);
+  c->CopyBuffer(view.shadow, 0, view.buffer, 0, bytes);
+  c->Barrier(rhi::kAccessCopyWrite,
+             rhi::kAccessShaderRead | rhi::kAccessShaderWrite | kAccessCopyRW);
+  *out = {view.buffer, view.shadow, base, bytes};
+  return true;
+}
+
+bool FinishGuestBufferWrite(GuestBufferWrite& write) {
+  bool published = false;
+  GuestWriteVia via;
+  if (write.buffer && InFrameBatch() &&
+      PrepareGuestWrite(write.base, write.bytes, &via)) {
+    rhi::CommandList* const c = g_cs.list;
+    c->Barrier(rhi::kAccessShaderWrite, kAccessComputeRW | kAccessCopyRW);
+    // Only the words the draw changed go out: the rest of the guest range
+    // keeps whatever the CPU or the GPU put there since the staging.
+    const MergeOperand shadow{write.shadow, 0};
+    RecordPreparedGuestWrite(c, via, write.base, write.bytes, write.buffer, {},
+                             0, WordMerge() ? &shadow : nullptr);
+    published = true;
+  }
+  write = {};
+  return published;
+}
+
+namespace {
+// The draws' FLAT views. Like the writable buffer views they persist and
+// are reused draw after draw: the frame list orders one draw's use against
+// the next one's staging.
+constexpr u64 kFlatHeader = 512;  // dirty word at 0, lock words at 256
+constexpr u64 kFlatLocks = 256;
+constexpr u32 kFlatMissSlots = 63;
+struct FlatBuffers {
+  rhi::Buffer* table = nullptr;
+  rhi::Buffer* arena = nullptr;
+  rhi::Buffer* shadow = nullptr;
+  u64 arena_cap = 0;
+  // Per frame slot, where the shaders report addresses outside the windows,
+  // and the frame that last used it.
+  rhi::Buffer* misses[2] = {};
+  u64 misses_frame[2] = {};
+};
+FlatBuffers g_flat;
+base::Vector<u64> g_flat_misses;
+const guest::SessionReset g_flat_reset([] {
+  g_flat = {};
+  guest::ResetResource(g_flat_misses);
+});
+
+// Collects what the slot's buffer holds once the frame that used it is done.
+// False while that frame may still be writing it.
+bool HarvestFlatMisses(u32 slot) {
+  rhi::Buffer* const buffer = g_flat.misses[slot];
+  if (!buffer)
+    return true;
+  if (g_flat.misses_frame[slot] == g_frame.num)
+    return true;
+  if (!Device().IsComplete(g_frame.slots[slot].submission))
+    return false;
+  auto* words = reinterpret_cast<u32*>(buffer->mapped());
+  const u32 count = base::Min(words[0], kFlatMissSlots);
+  for (u32 i = 0; i < count; i++)
+    g_flat_misses.push_back(words[2 + i * 2] | (u64(words[3 + i * 2]) << 32));
+  words[0] = 0;
+  return true;
+}
+}  // namespace
+
+bool StageGuestFlatView(base::Span<const GuestFlatWindow> windows,
+                        base::Span<const GuestFlatAlias> aliases,
+                        GuestFlatView* out) {
+  *out = {};
+  // The map goes in with one buffer update, at most 64 KiB.
+  constexpr size_t kMaxWindows = 65536 / sizeof(base::Array<u64, 4>) - 1;
+  if (windows.size() + aliases.size() > kMaxWindows ||
+      !Device().caps().buffer_address || !InFrameBatch())
+    return false;
+  for (const GuestFlatAlias& a : aliases)
+    if (!a.buffer || !a.buffer->address())
+      return false;
+  u64 need = kFlatHeader;
+  for (const GuestFlatWindow& w : windows) {
+    if ((w.base | w.bytes) & 3)
+      return false;
+    out->offsets.push_back(need);
+    need += (w.bytes + 255) & ~u64(255);
+  }
+  if (g_flat.arena_cap < need) {
+    for (rhi::Buffer* b : {g_flat.arena, g_flat.shadow})
+      if (b)
+        g_cs.frame_retired.push_back(b);
+    g_flat.arena = g_flat.shadow = nullptr;
+    g_flat.arena_cap = 0;
+    constexpr u32 kUsage =
+        rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc;
+    const u64 cap = (need + 0xFFFFF) & ~u64(0xFFFFF);
+    g_flat.arena = CreateCsBuffer(cap, kUsage | rhi::kBufferAddress,
+                                  rhi::MemoryKind::kDevice);
+    g_flat.shadow = g_flat.arena
+                        ? CreateCsBuffer(cap, kUsage, rhi::MemoryKind::kDevice)
+                        : nullptr;
+    if (!g_flat.shadow || !g_flat.arena->address()) {
+      for (rhi::Buffer* b : {g_flat.arena, g_flat.shadow})
+        if (b)
+          g_cs.frame_retired.push_back(b);
+      g_flat.arena = g_flat.shadow = nullptr;
+      return false;
+    }
+    g_flat.arena_cap = cap;
+  }
+  if (!g_flat.table) {
+    g_flat.table = CreateCsBuffer(
+        65536, rhi::kBufferStorage | rhi::kBufferCopyDst,
+        rhi::MemoryKind::kDevice);
+    if (!g_flat.table)
+      return false;
+  }
+  const u32 slot = g_frame.slot_idx & 1;
+  if (!g_flat.misses[slot]) {
+    rhi::BufferDesc desc;
+    desc.size = 8 + kFlatMissSlots * 8;
+    desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
+    desc.memory = rhi::MemoryKind::kReadback;
+    g_flat.misses[slot] = Device().CreateBuffer(desc);
+    if (rhi::Buffer* b = g_flat.misses[slot];
+        b && (!b->mapped() || !b->address())) {
+      Device().Destroy(b);
+      g_flat.misses[slot] = nullptr;
+    }
+    if (g_flat.misses[slot])
+      std::memset(g_flat.misses[slot]->mapped(), 0, desc.size);
+  }
+  // A frame still running may report into the slot's buffer: this draw then
+  // reports nothing.
+  const bool report = g_flat.misses[slot] && HarvestFlatMisses(slot);
+  if (report)
+    g_flat.misses_frame[slot] = g_frame.num;
+
+  const u64 arena = g_flat.arena->address();
+  base::Vector<base::Array<u64, 4>> table;
+  table.push_back({0, 0, report ? g_flat.misses[slot]->address() : 0,
+                   arena + kFlatLocks});
+  for (size_t i = 0; i < windows.size(); i++)
+    table.push_back({windows[i].base, windows[i].base + windows[i].bytes,
+                     arena + out->offsets[i], arena});
+  for (const GuestFlatAlias& a : aliases)
+    table.push_back({a.base, a.base + a.bytes, a.buffer->address(), arena});
+  // The shaders binary-search the records past the first by base.
+  base::Sort(table.begin() + 1, table.end(),
+             [](const auto& x, const auto& y) { return x[0] < y[0]; });
+
+  rhi::CommandList* const c = g_cs.list;
+  // The previous draw's view may still be read: by its shaders, by the
+  // publishing of its writes.
+  c->Barrier(kAccessAll, kAccessCopyRW);
+  c->FillBuffer(g_flat.arena, 0, kFlatHeader, 0);
+  for (size_t i = 0; i < windows.size(); i++)
+    if (!RecordGuestRead(c, windows[i].base, windows[i].bytes, g_flat.arena,
+                         out->offsets[i]))
+      return false;
+  c->Barrier(kAccessCopyRW, kAccessCopyRW);
+  c->CopyBuffer(g_flat.shadow, 0, g_flat.arena, 0, need);
+  const u64 table_bytes = table.size() * sizeof(table[0]);
+  c->UpdateBuffer(g_flat.table, 0, table_bytes, table.data());
+  c->Barrier(rhi::kAccessCopyWrite,
+             rhi::kAccessShaderRead | rhi::kAccessShaderWrite | kAccessCopyRW);
+  out->table = g_flat.table;
+  out->table_bytes = table_bytes;
+  out->arena = g_flat.arena;
+  out->shadow = g_flat.shadow;
+  out->windows.assign(windows.begin(), windows.end());
+  return true;
+}
+
+bool FinishGuestFlatView(GuestFlatView& view, bool written) {
+  bool published = true;
+  if (written && view.arena && InFrameBatch()) {
+    rhi::CommandList* const c = g_cs.list;
+    c->Barrier(rhi::kAccessShaderWrite, kAccessComputeRW | kAccessCopyRW);
+    for (size_t i = 0; i < view.windows.size(); i++) {
+      const GuestFlatWindow& w = view.windows[i];
+      GuestWriteVia via;
+      if (!PrepareGuestWrite(w.base, w.bytes, &via)) {
+        published = false;
+        continue;
+      }
+      // Only the words the draw changed go out, as for buffer views.
+      const MergeOperand shadow{view.shadow, view.offsets[i]};
+      RecordPreparedGuestWrite(c, via, w.base, w.bytes, view.arena, {},
+                               view.offsets[i],
+                               WordMerge() ? &shadow : nullptr);
+    }
+  } else if (written) {
+    published = false;
+  }
+  view = {};
+  return published;
+}
+
+base::Vector<u64> TakeGuestFlatMisses() {
+  for (u32 slot = 0; slot < 2; slot++)
+    HarvestFlatMisses(slot);
+  return base::move(g_flat_misses);
+}
+
 static bool MirrorWatch(u64 first, u64 end) {
   if (GuestWriteTracker().Arm(first, end - first, true))
     return true;
@@ -1583,6 +1894,13 @@ rhi::Buffer* StageIndirectArgs(rhi::CommandList* list,
 }
 
 DELTA_OPTION(bool, kIndirectZeroBase, "DELTA_GPU_INDIRECT_ZERO_BASE", true);
+// With draw parameters the shader reads the bases from BaseVertex and
+// BaseInstance, so they stay. But GCN fetches vertex inputs by the raw index
+// (the CP writes the base vertex only to a user SGPR), while Vulkan adds
+// vertexOffset to the attribute fetch: a draw with vertex attributes still
+// needs the vertex offset zeroed.
+DELTA_OPTION(bool, kIndirectZeroVertexOffset,
+             "DELTA_GPU_INDIRECT_ZERO_VERTEX_OFFSET", true);
 
 // GCN never adds an indirect draw's start vertex or start instance to the
 // vertex and instance ids a shader sees: the CP writes them into user SGPRs
@@ -1594,8 +1912,11 @@ rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
                                rhi::Buffer* args,
                                u64 args_offset,
                                bool indexed,
+                               bool vertex_attrs,
                                u64* offset) {
-  if (!kIndirectZeroBase || gcn::g_draw_parameters)
+  const bool offset_only =
+      gcn::g_draw_parameters && kIndirectZeroVertexOffset && vertex_attrs;
+  if (!kIndirectZeroBase || (gcn::g_draw_parameters && !offset_only))
     return args;
   u64 slot;
   if (!IndirectRingSlot(&slot))
@@ -1604,7 +1925,8 @@ rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
   list->Barrier(rhi::kAccessAllWrite, rhi::kAccessCopyRead);
   list->CopyBuffer(g_cs.indirect_ring, slot, args, args_offset, bytes);
   list->Barrier(rhi::kAccessCopyWrite, rhi::kAccessCopyWrite);
-  list->FillBuffer(g_cs.indirect_ring, slot + (indexed ? 12 : 8), 8, 0);
+  list->FillBuffer(g_cs.indirect_ring, slot + (indexed ? 12 : 8),
+                   offset_only ? 4 : 8, 0);
   list->Barrier(rhi::kAccessCopyWrite, rhi::kAccessIndirectRead);
   *offset = slot;
   return g_cs.indirect_ring;

@@ -2,6 +2,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <cstdlib>
 #include <cstring>
 
 #include "base/containers/array.h"
@@ -67,6 +68,12 @@ struct GuestMemory {
 };
 
 TEST(VkGuestDirect, AttachesLatePoolWithoutChangingShaderTable) {
+  // GCN direct reads went opt-in, pipelines now build off the render thread
+  // (a draw is skipped until its pipeline exists), and a frame is read back
+  // only when something will look at it. This test needs all three.
+  setenv("DELTA_GPU_DIRECT_GCN", "1", 0);
+  setenv("DELTA_GPU_ASYNC_PIPELINES", "0", 0);
+  setenv("DELTA_GPU_SNAPEVERY", "1000000000", 0);
   options::Init();
   auto& renderer = gpu::render::DefaultRenderer();
   if (!gpu::render::Init(renderer))

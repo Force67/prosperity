@@ -39,15 +39,31 @@ const base::String& UnsupportedOps();
 
 bool TraceEnabled();
 
+// v_movrels/v_movreld/v_movrelsd in either encoding, as VOP1 opcode + fields.
+inline bool MovrelFields(const Inst& inst, u32& op, u32& vdst, u32& src0) {
+  if (inst.enc == Enc::kVop1) {
+    op = inst.opcode;
+    vdst = (inst.raw[0] >> 17) & 0xFF;
+    src0 = inst.raw[0] & 0x1FF;
+  } else if (inst.enc == Enc::kVop3 && inst.opcode >= 0x1c2 &&
+             inst.opcode <= 0x1c4) {
+    op = inst.opcode - 0x180;
+    vdst = inst.raw[0] & 0xFF;
+    src0 = inst.raw[1] & 0x1FF;
+  } else {
+    return false;
+  }
+  return op >= 0x42 && op <= 0x44;
+}
+
 inline u32 RelativeVgprFloor(
     const Program& program,
     const base::HashMap<u32, base::Vector<u32>>& known = {}) {
   u32 lo = 256;
   for (const Inst& inst : program) {
-    if (inst.enc != Enc::kVop1 || known.count(inst.pc))
+    u32 op, vdst, src0;
+    if (!MovrelFields(inst, op, vdst, src0) || known.count(inst.pc))
       continue;
-    const u32 w = inst.raw[0], op = inst.opcode;
-    const u32 vdst = (w >> 17) & 0xFF, src0 = w & 0x1FF;
     if (op == 0x42 || op == 0x44)
       lo = base::Min(lo, vdst);
     if ((op == 0x43 || op == 0x44) && src0 >= 256)
@@ -60,24 +76,24 @@ inline void BoundMovrels(const Program& program,
                          base::HashMap<u32, base::Vector<u32>>& known) {
   u32 lo = 256;
   for (const Inst& inst : program) {
-    if (inst.enc != Enc::kVop1 || inst.opcode < 0x42 || inst.opcode > 0x44 ||
-        known.count(inst.pc))
+    u32 op, vdst, src0;
+    if (!MovrelFields(inst, op, vdst, src0) || known.count(inst.pc))
       continue;
-    const u32 w = inst.raw[0];
-    if (inst.opcode != 0x43)
-      lo = base::Min(lo, (w >> 17) & 0xFF);
-    if (inst.opcode != 0x42 && (w & 0x1FF) >= 256)
-      lo = base::Min(lo, (w & 0x1FF) - 256);
+    if (op != 0x43)
+      lo = base::Min(lo, vdst);
+    if (op != 0x42 && src0 >= 256)
+      lo = base::Min(lo, src0 - 256);
   }
   if (lo == 256)
     return;
   base::Vector<u32> values;
   for (u32 v = 0; lo + v < 256; v++)
     values.push_back(v);
-  for (const Inst& inst : program)
-    if (inst.enc == Enc::kVop1 && inst.opcode >= 0x42 && inst.opcode <= 0x44 &&
-        !known.count(inst.pc))
+  for (const Inst& inst : program) {
+    u32 op, vdst, src0;
+    if (MovrelFields(inst, op, vdst, src0) && !known.count(inst.pc))
       known[inst.pc] = values;
+  }
 }
 
 struct Translator {
@@ -90,6 +106,20 @@ struct Translator {
   base::HashMap<u32, base::Vector<u32>> movrel_m0;
   bool predicate_vector = false;
   Id vector_write_guard = 0;
+  // Source fields that stand, while one instruction emits, for a value made
+  // outside the register file: an SDWA/DPP-adjusted operand, the
+  // LDS_DIRECT word. SrcRaw answers them before decoding the field.
+  struct OperandOverride {
+    u32 field = ~0u;
+    Id value = 0;
+  };
+  static constexpr u32 kMaxOperandOverrides = 3;
+  OperandOverride operand_overrides[kMaxOperandOverrides];
+  u32 operand_override_count = 0;
+  void OverrideOperand(u32 field, Id value) {
+    if (operand_override_count < kMaxOperandOverrides)
+      operand_overrides[operand_override_count++] = {field, value};
+  }
   Id block_active = 0;
   bool rdna_sources = false;
   u64 program_base = 0;
@@ -106,16 +136,44 @@ struct Translator {
   Id gfx_buf_type = 0;
   Id lds_buf_var = 0;
   base::HashMap<u32, Id> gfx_buf_vars;
+  // Graphics buffer bindings the shader writes, and their variables.
+  base::HashSet<u32> gfx_buf_written;
+  base::HashSet<Id> gfx_written_vars;
+  base::HashMap<u32, Id> gfx_buf64_vars;
   Id img_types[16] = {};
   Id sampled_types[16] = {};
   Id sampled_ptrs[16] = {};
-  Id storage_img_types[2] = {};
-  Id storage_img_ptrs[2] = {};
+  // Storage images by kind: 2D, 2D array, 3D.
+  Id storage_img_types[3] = {};
+  Id storage_img_ptrs[3] = {};
+  // R32ui storage images of the same kinds, for image atomics.
+  Id atomic_img_types[3] = {};
+  Id atomic_img_ptrs[3] = {};
   bool image_query = false;
+  bool float64 = false;  // OpCapability Float64 declared
   Id last_texel = 0;
   Id last_texel_var = 0;
   Id probe_var = 0;
   Id dbg_file = 0;
+
+  // Scalar-unit hardware state that s_getreg / s_setreg read back, the
+  // fork/join stack pointer (MODE.CSP) and MODE.VSKIP, created on first use.
+  // MODE starts as the Orbis default (round to nearest even, fp32 denormals
+  // flushed, fp64/fp16 denormals kept, DX10 clamp). Writing its rounding or
+  // denormal fields is recorded but does not change how later float ops
+  // round: SPIR-V float controls are fixed per module.
+  static constexpr u32 kInitialMode = 0x1C0;
+  static constexpr u32 kModeVskip = 28, kModeCspShift = 29;
+  Id mode_var = 0, status_var = 0, trapsts_var = 0, clock_var[2] = {};
+  bool vskip_possible = false;  // some reachable op can set MODE.VSKIP
+  u32 lds_alloc_dwords = 0;     // the dispatch's LDS allocation, for LDS_ALLOC
+  Id HwStateVar(Id& var, u32 initial) {
+    if (!var)
+      var = m.Variable(p_priv_u, spv::StorageClass::Private, U32(initial));
+    return var;
+  }
+  Id Mode() { return m.Load(t_u, HwStateVar(mode_var, kInitialMode)); }
+  void SetMode(Id v) { StoreUncached(HwStateVar(mode_var, kInitialMode), v); }
 
   void InitTypes(const Program* program = nullptr,
                  const Program* second = nullptr) {
@@ -437,6 +495,18 @@ struct Translator {
   void SetStateId(Id s) { StoreReg(kRegState, state_var, s); }
 
   Id SgPtr(u32 i) { return m.AccessChain(p_priv_u, sgpr, {U32(i)}); }
+  // An SGPR picked at run time (s_movrels / s_movreld). The file is then no
+  // longer promoted to SSA, so only these ops index it dynamically.
+  Id SgDynPtr(Id index) {
+    return m.AccessChain(p_priv_u, sgpr, {UMin(index, U32(135))});
+  }
+  Id SgDyn(Id index) { return m.Load(t_u, SgDynPtr(index)); }
+  void SetSgDyn(Id index, Id v) {
+    for (u32 i = 0; i < kRegVgpr; i++)
+      known_regs[i] = {};
+    exec_memo = {};
+    StoreUncached(SgDynPtr(index), v);
+  }
   Id VgPtr(u32 i) {
     if (i >= vgpr_dyn_lo || i >= 256)
       return m.AccessChain(p_priv_u, vgpr, {U32(i)});
@@ -474,7 +544,18 @@ struct Translator {
     if (!rdna_sources || base != 125)
       SetSg(base + offset, v);
   }
+  // While set, SetVg records the write instead of performing it (vertex
+  // inputs captured at entry and replayed where their load sits).
+  struct VgWrite {
+    u32 reg;
+    Id value;
+  };
+  base::Vector<VgWrite>* vg_capture = nullptr;
   void SetVg(u32 i, Id v) {
+    if (vg_capture) {
+      vg_capture->push_back({i, v});
+      return;
+    }
     if (vector_write_guard)
       v = SelectB(vector_write_guard, v, Vg(i));
     if (predicate_vector)
@@ -741,13 +822,19 @@ struct Translator {
         spv::StorageClass::StorageBuffer);
     m.Decorate(v, spv::Decoration::DescriptorSet, {2});
     m.Decorate(v, spv::Decoration::Binding, {binding});
-    m.Decorate(v, spv::Decoration::NonWritable);
+    if (gfx_buf_written.count(binding))
+      gfx_written_vars.insert(v);
+    else
+      m.Decorate(v, spv::Decoration::NonWritable);
     m.Name(v, "rawbuf" + base::ToString(binding));
     gfx_buf_vars[binding] = v;
     return v;
   }
 
   Id SrcRaw(u32 field, u32 literal) {
+    for (u32 i = 0; i < operand_override_count; i++)
+      if (operand_overrides[i].field == field)
+        return operand_overrides[i].value;
     if (field <= 127)
       return Sg(field);
     if (field == 128)
@@ -811,6 +898,20 @@ struct Translator {
       f = FNeg(f);
     return f;
   }
+};
+
+// Drops the operand overrides added while it lives.
+class OperandOverrideScope {
+ public:
+  explicit OperandOverrideScope(Translator& t)
+      : t_(t), saved_(t.operand_override_count) {}
+  ~OperandOverrideScope() { t_.operand_override_count = saved_; }
+  OperandOverrideScope(const OperandOverrideScope&) = delete;
+  OperandOverrideScope& operator=(const OperandOverrideScope&) = delete;
+
+ private:
+  Translator& t_;
+  u32 saved_;
 };
 
 inline void SeedPsInputVgprs(Translator& t, u32 ena, base::Vector<Id>& iface) {
@@ -899,6 +1000,10 @@ struct StageContext {
   base::HashMap<u32, Id> param_outs;
   base::HashSet<u32> direct_vfetch;
   u32 max_param = 0;
+  // A load the renderer turned into a vertex input writes its VGPRs where it
+  // sits in the program: code before it may use them as temporaries.
+  base::HashMap<u32, base::Vector<Translator::VgWrite>> vfetch_writes;
+  // The RDNA translator's form of the same: the input it loads at the pc.
   struct VfetchSeed {
     Id in_var;
     u32 dest_vgpr, num_comps;
@@ -919,6 +1024,8 @@ struct StageContext {
   Id depth_out = 0;
   base::HashMap<u32, Id> in_vars;
   bool wrote_color = false;
+  // The PS has a done export with the vm bit: EXEC there is the valid mask.
+  bool vm_export = false;
   Id color_written_var = 0;
   const base::HashSet<u32>* flat_attrs = nullptr;
   const MimgBindingPlan* mimg_plan = nullptr;
@@ -927,6 +1034,8 @@ struct StageContext {
   // Textures of all stages of one draw together.
   static constexpr u32 kMaxDrawTextures = 128;
   Id tex_vars[kMaxPsSamplers] = {};
+  // The same storage bindings typed R32ui, which image atomics require.
+  Id atomic_tex_vars[kMaxPsSamplers] = {};
   bool bindless = false;
   Id bindless_images[kBindlessKinds] = {};
   Id bindless_samplers = 0;
@@ -945,8 +1054,12 @@ struct StageContext {
   base::HashMap<u32, u32> cs_bind;
   u32 cs_cur_pc = 0;
   base::Vector<Id> cs_ssbo;
+  base::HashMap<u32, Id> cs_ssbo64;
   Id cs_bounds_var = 0;
   Id cs_guest_table = 0, cs_guest_translate = 0;
+  // A graphics stage's guest address map for FLAT, apart from the direct
+  // map a direct-mode stage keeps in cs_guest_translate for its loads.
+  Id gfx_guest_table = 0, gfx_guest_translate = 0;
   base::HashMap<u32, base::Pair<u32, u32>> cs_runtime_resources;
   // Compute: the runtime resources are read through the direct table.
   bool cs_direct = false;
@@ -969,6 +1082,9 @@ struct StageContext {
   Id vgpr_snap_var = 0;
 
   Id gds_var = 0;
+  Id lds_lock_var = 0;
+  // BuiltIn HelperInvocation of a pixel shader, once declared.
+  Id helper_var = 0;
   Id lds_var = 0;
   u32 lds_dwords = 0;
   spv::StorageClass lds_storage = spv::StorageClass::Workgroup;
@@ -1045,6 +1161,12 @@ void EmitVopc(Translator& t,
               Id s0_hi = 0,
               Id s1_hi = 0);
 bool IsVop3b(u32 op);
+// v_sad_u8/hi_u8/u16, v_msad_u8, v_qsad/mqsad family (multi-dword sources).
+bool EmitVop3Sad(Translator& t,
+                 u32 op,
+                 u32 vdst,
+                 const u32 fields[3],
+                 u32 literal);
 base::HashSet<u32> PlanLaneSpills(const Program& program,
                                   const u8* reachable = nullptr);
 bool EmitLaneSpill(Translator& t,
@@ -1093,6 +1215,19 @@ u32 GraphicsLdsDwords(const Program& program, const u8* reachable);
 base::HashSet<u32> PlanDsOwnLane(const Program& program, const u8* reachable);
 void EnableDsSwizzle(Translator& t, StageContext& sc, base::Vector<Id>& iface);
 bool UsesDsSwizzle(const Program& program, const u8* reachable);
+// Neo SDWA / DPP forms of VOP1, VOP2 and VOPC (translate_sdwa_dpp.cc): the
+// operands are selected / fetched across lanes, the instruction is emitted
+// through `emit` as its plain VOP3 form, and the result is placed per
+// dst_sel / the DPP write mask.
+using InstEmitter = void (*)(Translator&, const Inst&, StageContext&);
+void EmitSdwaDpp(Translator& t,
+                 const Inst& inst,
+                 StageContext& sc,
+                 InstEmitter emit);
+// The dword an LDS_DIRECT source (254) reads, from the LDS address and
+// data type in M0; 0 where the stage cannot express it (declined).
+Id LdsDirectValue(Translator& t, StageContext& sc, u32 op);
+bool UsesLdsDirect(const Inst& inst);
 Id BindlessLookup(Translator& t, StageContext& sc, u32 which);
 void EmitMimg(Translator& t,
               const Inst& inst,
@@ -1103,7 +1238,10 @@ void PlanGfxBuffers(const Program& program,
                     const base::HashSet<u32>* claimed,
                     base::Vector<ShaderBuffer>& buffers,
                     base::HashMap<u32, u32>& bindings,
-                    const u8* reachable = nullptr);
+                    const u8* reachable = nullptr,
+                    u32 binding_limit = 0);
+// Whether the pixel shader invocation is a helper (false in other stages).
+Id IsHelper(Translator& t, StageContext& sc);
 void EmitGfxMubuf(Translator& t, const Inst& inst, StageContext& sc);
 void EmitGfxMtbuf(Translator& t, const Inst& inst, StageContext& sc);
 bool PlanCsResources(const Program& program,
@@ -1112,6 +1250,12 @@ bool PlanCsResources(const Program& program,
                      RecompiledCs& r,
                      base::HashMap<u32, u32>& bind);
 void EmitCsSmrd(Translator& t, const Inst& inst, StageContext& sc);
+// s_memtime / s_dcache_inv / s_dcache_inv_vol: the SMRD ops that are not
+// loads. False for a load.
+bool EmitSmrdMisc(Translator& t, const Inst& inst);
+// The guest address of the code at dword `pc` of this program, as s_getpc
+// and s_swappc produce it.
+void CodeAddress(Translator& t, u32 pc, Id* lo, Id* hi);
 void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc);
 void EmitCsGlobal(Translator& t, const Inst& inst, StageContext& sc);
 void EmitGdsCounter(Translator& t, const Inst& inst, StageContext& sc);
@@ -1121,11 +1265,114 @@ void EmitCsMimg(Translator& t,
                 StageContext& sc,
                 const Id* address = nullptr);
 void EmitDs(Translator& t, const Inst& inst, StageContext& sc);
+bool DsMark();
+
+// Read-modify-write kinds shared by the DS, MUBUF and FLAT atomics. For the
+// compare forms `a` is the value stored on a match and `b` the comparand;
+// mskor takes the mask in `a` and the bits to set in `b`; wrap subtracts `a`
+// or adds `b`.
+enum class AtomicOp : u8 {
+  kSwap,
+  kCmpSwap,
+  kAdd,
+  kSub,
+  kRsub,
+  kSMin,
+  kUMin,
+  kSMax,
+  kUMax,
+  kAnd,
+  kOr,
+  kXor,
+  kInc,
+  kDec,
+  kFCmpSwap,
+  kFMin,
+  kFMax,
+  kMskor,
+  kWrap,
+  kCondXchg,
+};
+struct AtomicPair {
+  Id lo = 0, hi = 0;
+};
+// LDS locks serialising 64-bit RMW in workgroup memory, hashed by qword.
+constexpr u32 kLdsLockCount = 16;
+u32 AtomicMemorySemantics(spv::StorageClass storage);
+// MUBUF/FLAT atomic opcode -> kind; `wide` for the _x2 forms.
+bool DecodeVmemAtomic(u32 op, AtomicOp* kind, bool* wide);
+// Atomic RMW of the dword at `ptr`; returns the prior value. `ordering` is 0
+// (relaxed) or an Acquire/Release/AcquireRelease bit. Private storage is
+// updated non-atomically.
+Id EmitAtomic32(Translator& t,
+                Id ptr,
+                spv::StorageClass storage,
+                spv::Scope scope,
+                AtomicOp op,
+                Id a,
+                Id b,
+                u32 ordering = 0);
+// Atomic RMW through a pointer to a 64-bit integer (Int64Atomics).
+AtomicPair EmitAtomic64(Translator& t,
+                        Id ptr64,
+                        spv::StorageClass storage,
+                        spv::Scope scope,
+                        AtomicOp op,
+                        AtomicPair a,
+                        AtomicPair b);
+// 64-bit RMW of two dwords under `lock_ptr` (0: unlocked load/store).
+AtomicPair EmitLockedRmw64(Translator& t,
+                           Id lo_ptr,
+                           Id hi_ptr,
+                           Id lock_ptr,
+                           spv::StorageClass storage,
+                           spv::Scope scope,
+                           AtomicOp op,
+                           AtomicPair a,
+                           AtomicPair b);
+// Declares and clears the LDS locks when the program has 64-bit LDS RMW. Run
+// at entry, after v0..v2 hold the local invocation id.
+void PrepareDsLocks(Translator& t,
+                    StageContext& sc,
+                    const Program& program,
+                    const u8* reachable);
+// Atomic RMW of guest memory at a 64-bit guest address (FLAT, runtime
+// buffers), through the guest address map; an unmapped address returns 0.
+AtomicPair EmitGuestAtomic(Translator& t,
+                           StageContext& sc,
+                           Id address,
+                           AtomicOp op,
+                           bool wide,
+                           AtomicPair a,
+                           AtomicPair b);
+void EmitFlat(Translator& t, const Inst& inst, StageContext& sc);
+// The GDS lock word serialising 64-bit RMW of `qword` where the device has
+// no Int64 atomics.
+Id GdsLock(Translator& t, StageContext& sc, Id qword);
+// FLAT instructions a stage can run against the guest address map.
+bool FlatTranslatable(u32 op);
+bool FlatWrites(u32 op);
+void EmitBufferCacheInvalidate(Translator& t);
+// VGPRs a DS instruction returns into vdst; whether it reads / writes LDS.
+u32 DsReturnDwords(u32 op);
+bool DsReadsLds(u32 op);
+bool DsWritesLds(u32 op);
+// The DS instruction addresses the LDS (not GDS/GWS/ds_nop/lane swizzles).
+bool DsNeedsLds(const Inst& inst);
+// The instruction touches the GDS buffer (gds bit, ordered count, GWS).
+bool DsUsesGds(const Inst& inst);
+// append/consume/ordered_count/GWS: one effect per wave.
+bool DsIsWaveLevel(u32 op);
 
 Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx);
 Id CsSsboLoad(Translator& t, StageContext& sc, u32 binding, Id dword_idx);
 Id CsSsboBound(Translator& t, StageContext& sc, u32 binding);
-void DeclareGuestMemory(Translator& t, StageContext& sc, u32 binding);
+// Declares the guest address map at (`set`, `binding`) and the function
+// translating through it into cs_guest_table / cs_guest_translate.
+void DeclareGuestMemory(Translator& t,
+                        StageContext& sc,
+                        u32 binding,
+                        u32 set = 0);
 void DeclareDirectMemory(Translator& t, StageContext& sc);
 bool EmitDirectLoad(Translator& t, const Inst& inst, StageContext& sc);
 Id CsGuestBase(Translator& t, StageContext& sc, u32 binding);

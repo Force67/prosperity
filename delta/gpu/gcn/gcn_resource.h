@@ -64,6 +64,62 @@ VBuffer DecodeVBuffer(const u32* dwords);
 
 TImage DecodeTImage(const u32* dwords);
 
+// What a GCN MIMG opcode does with its address VGPRs. The address is laid out
+// [offset] [bias] [z-compare] [derivatives] coordinates [lod | clamp].
+struct MimgForm {
+  bool sample = false;   // image_sample*
+  bool gather = false;   // image_gather4*
+  bool get_lod = false;  // image_get_lod
+  bool compare = false;  // _c: a depth reference precedes the coordinates
+  bool offset = false;   // _o: x/y/z texel offsets packed 6 bits apart
+  bool bias = false;     // _b
+  bool lod = false;      // _l: an explicit LOD follows the coordinates
+  bool lz = false;       // _lz: level 0
+  bool clamp = false;    // _cl: a minimum LOD follows the coordinates
+  bool derivs = false;   // _d / _cd: user derivatives
+  // The LOD comes from the quad's implicit derivatives.
+  bool Implicit() const {
+    return (sample || gather || get_lod) && !lod && !lz && !derivs;
+  }
+};
+
+inline MimgForm DecodeMimgForm(u32 op) {
+  MimgForm f;
+  if (op >= 0x20 && op <= 0x5f) {
+    const u32 mode = op & 7;
+    f.sample = op < 0x40;
+    f.gather = !f.sample;
+    f.compare = (op & 0x08) != 0;
+    f.offset = (op & 0x10) != 0;
+    f.clamp = mode == 1 || mode == 3 || mode == 6;
+    f.derivs = mode == 2 || mode == 3;
+    f.lod = mode == 4;
+    f.bias = mode == 5 || mode == 6;
+    f.lz = mode == 7;
+  } else if (op >= 0x68 && op <= 0x6f) {
+    f.sample = f.derivs = true;
+    f.clamp = (op & 1) != 0;
+    f.compare = (op & 2) != 0;
+    f.offset = (op & 4) != 0;
+  } else if (op == 0x60) {
+    f.get_lod = true;
+  }
+  return f;
+}
+
+// image_store, _mip, _pck, _mip_pck.
+inline bool MimgIsStore(u32 op) {
+  return op >= 0x08 && op <= 0x0b;
+}
+// image_atomic_swap .. image_atomic_fmax (0x13 is not an opcode on GFX7).
+inline bool MimgIsAtomic(u32 op) {
+  return op >= 0x0f && op <= 0x1f && op != 0x13;
+}
+// Bound as a storage image rather than a sampled one.
+inline bool MimgIsStorage(u32 op) {
+  return MimgIsStore(op) || MimgIsAtomic(op);
+}
+
 struct MimgBindingPlan {
   base::HashMap<u32, u32> binding_by_pc;
   base::Vector<u32> binding_srsrc;

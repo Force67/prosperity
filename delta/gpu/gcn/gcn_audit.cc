@@ -50,6 +50,11 @@ bool ExpectedSilent(const Inst& inst) {
   switch (inst.enc) {
     case Enc::kSopp:
       return true;
+    case Enc::kVop1:
+      // v_nop; v_clrexcp (the exception state is not modelled)
+      return inst.opcode == 0x00 || inst.opcode == 0x41;
+    case Enc::kVop3:
+      return inst.opcode == 0x1c1;  // v_clrexcp
     case Enc::kVintrp:
       return inst.opcode == 0;
     case Enc::kExp:
@@ -73,6 +78,7 @@ struct EventStat {
 
 struct Active {
   bool on = false;
+  base::Vector<base::String> inst_notes;
   const char* stage = "";
   const u32* code = nullptr;
   const Program* program = nullptr;
@@ -98,6 +104,7 @@ struct ShaderRecord {
 };
 
 Active g_active;
+base::Vector<AuditedInst> g_last_shader;
 base::Vector<ShaderRecord> g_records;
 base::HashMap<u64, size_t> g_by_key;
 bool g_atexit_registered = false;
@@ -207,6 +214,10 @@ void WriteDumpFiles(const ShaderRecord& rec,
 
 }  // namespace
 
+const base::Vector<AuditedInst>& LastAuditedShader() {
+  return g_last_shader;
+}
+
 bool ShaderDebugEnabled() {
   static const bool kEnabled = DumpDir() != nullptr || AuditEnv() != nullptr;
   return kEnabled;
@@ -265,6 +276,12 @@ void AuditNote(const char* what, u32 op) {
     std::snprintf(key, sizeof(key), "%s op=0x%x (%s)", what, op,
                   Mnemonic(inst).c_str());
     g_active.insts[cur].notes++;
+    if (g_active.inst_notes.size() < g_active.insts.size())
+      g_active.inst_notes.resize(g_active.insts.size());
+    base::String& notes = g_active.inst_notes[cur];
+    if (!notes.empty())
+      notes += "; ";
+    notes += key;
     EventStat& st = g_active.events[key];
     st.sites++;
     if (st.first_pc == ~0u)
@@ -292,6 +309,25 @@ void AuditEnd(const base::Vector<u32>* spirv) {
   g_active = Active{};
 
   const Program& program = *a.program;
+  g_last_shader.clear();
+  for (u32 i = 0; i < program.size(); i++) {
+    AuditedInst ai;
+    ai.pc = program[i].pc;
+    const InstRecord& ir = a.insts[i];
+    if (i < a.reachable.size() && !a.reachable[i])
+      ai.fate = InstFate::kDead;
+    else if (!ir.visited)
+      ai.fate = InstFate::kUnvisited;
+    else if (ir.notes) {
+      ai.fate = InstFate::kNoted;
+      if (i < a.inst_notes.size())
+        ai.notes = a.inst_notes[i];
+    } else if (ir.words == 0 && !ir.tag && !ExpectedSilent(program[i]))
+      ai.fate = InstFate::kSilent;
+    else
+      ai.fate = InstFate::kEmitted;
+    g_last_shader.push_back(base::move(ai));
+  }
   const u32 dwords =
       program.empty() ? 0 : program.back().pc + program.back().size;
   const u64 hash = Fnv1a(a.code, dwords * 4ull);

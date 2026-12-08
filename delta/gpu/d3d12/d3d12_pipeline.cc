@@ -493,6 +493,9 @@ rhi::Pipeline* D3D12Device::CreateGraphicsPipeline(
                                                     : D3D12_CULL_MODE_NONE;
   rs.FrontCounterClockwise = desc.front_ccw;
   rs.DepthClipEnable = !desc.depth_clamp;
+  rs.DepthBias = static_cast<INT>(desc.depth_bias_constant);
+  rs.SlopeScaledDepthBias = desc.depth_bias_slope;
+  rs.DepthBiasClamp = desc.depth_bias_clamp;
   D3D12_DEPTH_STENCIL_DESC& ds = pd.DepthStencilState;
   ds.DepthEnable = desc.depth_test && !cull_all;
   ds.DepthWriteMask = desc.depth_write ? D3D12_DEPTH_WRITE_MASK_ALL

@@ -29,4 +29,14 @@ void AuditEnd(const base::Vector<u32>* spirv);
 
 void WriteAuditReport(std::FILE* f);
 
+// What the most recently audited shader did with each instruction, kept even
+// when the shader was audited before. For tests (the ISA coverage sweep).
+enum class InstFate : u8 { kDead, kUnvisited, kEmitted, kSilent, kNoted };
+struct AuditedInst {
+  u32 pc = 0;
+  InstFate fate = InstFate::kUnvisited;
+  base::String notes;
+};
+const base::Vector<AuditedInst>& LastAuditedShader();
+
 }  // namespace gpu::gcn

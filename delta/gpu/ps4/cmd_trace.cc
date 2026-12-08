@@ -459,13 +459,29 @@ void TracePsInputCntl(const Regs& regs,
   bool non_identity = false;
   for (u32 i = 0; i < 16; i++)
     non_identity |= (ps_in_cntl[i] & 0x1F) != i;
-  if (kPsInCntl == 1 ? !non_identity : ps_addr != (u64)kPsInCntl)
+  // 2: once for every distinct (ps, control words) whose words carry more
+  // than a plain OFFSET (flat shading, defaults, sprite coordinates).
+  if (kPsInCntl == 2) {
+    const u32 n_interp = regs[mmSPI_PS_IN_CONTROL] & 0x3F;
+    u64 h = ps_addr;
+    bool special = false;
+    for (u32 i = 0; i < n_interp && i < 32; i++) {
+      h = (h ^ ps_in_cntl[i]) * 0x100000001b3ull;
+      special |= (ps_in_cntl[i] & ~0x1Fu) != 0;
+    }
+    static base::HashSet<u64> seen;
+    if (!special || !seen.insert(h).second || seen.size() > 200)
+      return;
+  } else if (kPsInCntl == 1 ? !non_identity : ps_addr != (u64)kPsInCntl) {
     return;
-  static int n = 0;
-  if (n++ >= 30)
-    return;
+  } else {
+    static int n = 0;
+    if (n++ >= 30)
+      return;
+  }
   base::String slots;
-  for (u32 i = 0; i < 8; i++)
+  const u32 shown = base::Max(8u, regs[mmSPI_PS_IN_CONTROL] & 0x3F);
+  for (u32 i = 0; i < shown && i < 32; i++)
     base::FormatTo(slots, " {}:off={}(raw={:#x})", i,
                    regs[mmSPI_PS_INPUT_CNTL_0 + i] & 0x3F,
                    regs[mmSPI_PS_INPUT_CNTL_0 + i]);

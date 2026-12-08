@@ -124,11 +124,12 @@ rhi::PipelineLayout* CsPipelineLayout(rhi::BindGroupLayout* set_layout) {
 }
 
 rhi::Pipeline* CreateCsPipeline(rhi::PipelineLayout* layout,
-                                const base::Vector<u32>& spirv) {
+                                const base::Vector<u32>& spirv,
+                                bool dispatch_base) {
   rhi::ComputePipelineDesc desc;
   desc.layout = layout;
   desc.code = rhi::Code(spirv);
-  desc.dispatch_base = true;
+  desc.dispatch_base = dispatch_base;
   return Device().CreateComputePipeline(desc);
 }
 
@@ -278,19 +279,27 @@ bool CsFrameReferenced(const CsRange& e) {
 bool EnsureGdsBuffer() {
   if (g_cs.gds.buf)
     return true;
+  // Shader atomics on GDS stay on the card; host memory would make each one
+  // a PCIe round trip on a discrete GPU.
+  const bool vram = kCsVram && SplitVram();
   g_cs.gds.buf = CreateCsBuffer(
-      GdsBuffer::kBytes,
+      GdsBuffer::kAllocBytes,
       rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc,
-      rhi::MemoryKind::kReadback);
-  if (!g_cs.gds.buf)
-    return false;
-  g_cs.gds.map = g_cs.gds.buf->mapped();
-  if (!g_cs.gds.map) {
-    Device().Destroy(g_cs.gds.buf);
+      vram ? rhi::MemoryKind::kUploadDevice : rhi::MemoryKind::kReadback);
+  if (g_cs.gds.buf && vram)
+    g_cs.gds.readback = CreateCsBuffer(
+        GdsBuffer::kBytes, rhi::kBufferCopyDst, rhi::MemoryKind::kReadback);
+  g_cs.gds.map = g_cs.gds.buf ? g_cs.gds.buf->mapped() : nullptr;
+  if (!g_cs.gds.map ||
+      (vram && (!g_cs.gds.readback || !g_cs.gds.readback->mapped()))) {
+    if (g_cs.gds.buf)
+      Device().Destroy(g_cs.gds.buf);
+    if (g_cs.gds.readback)
+      Device().Destroy(g_cs.gds.readback);
     g_cs.gds = {};
     return false;
   }
-  std::memset(g_cs.gds.map, 0, GdsBuffer::kBytes);
+  std::memset(g_cs.gds.map, 0, GdsBuffer::kAllocBytes);
   return true;
 }
 

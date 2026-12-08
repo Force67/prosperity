@@ -559,7 +559,10 @@ void ResolveComputeTexture(const DrawInfo::DrawTex& t,
   if (rt_eligible) {
     ActivateSampledRtVariant(base, t.w, t.h);
     ActivateSampledDepthVariant(base, t.w, t.h);
-    if (!g_rts.count(base) && !g_depths.count(base)) {
+    // A stencil surface resolves to its depth target's stencil aspect
+    // (below), never to a colour target that merely overlaps it.
+    if (!g_rts.count(base) && !g_depths.count(base) &&
+        !StencilSurfaceAt(base)) {
       const bool depth_format = t.dfmt == 4 && t.nfmt == 7;
       u64 resolved = depth_format ? ResolveSampledDepth(base, t.w, t.h) : 0;
       if (!resolved)
@@ -630,7 +633,9 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     renderer.state = nullptr;
     return CsDeclined(ci, "1");
   }
-  if (!renderer.available() || !ci.recomp || !ci.recomp->ok || !ci.num_res)
+  // A CS may reach memory through FLAT alone.
+  if (!renderer.available() || !ci.recomp || !ci.recomp->ok ||
+      (!ci.num_res && ci.recomp->guest_memory_binding < 0))
     return CsDeclined(ci, "2");
   const bool capture_dispatch = trace::CaptureDispatchInputs(renderer, ci);
   IndirectArgs indirect;
@@ -1372,7 +1377,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
   if (ci.gds_binding >= 0 && EnsureGdsBuffer()) {
     wr[nwrite].binding = static_cast<u32>(ci.gds_binding);
     wr[nwrite].buffer = g_cs.gds.buf;
-    wr[nwrite].range = GdsBuffer::kBytes;
+    wr[nwrite].range = GdsBuffer::kAllocBytes;
     nwrite++;
   }
   if (ci.recomp->guest_memory_binding >= 0) {
@@ -1431,7 +1436,15 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
   }
   if (ci.gds_binding >= 0)
     g_cs.list->Barrier(rhi::kAccessComputeWrite, kAccessComputeRW);
-  g_cs.list->SetPipeline(cp->pipe);
+  rhi::Pipeline* pipe = cp->pipe;
+  if (!indirect.buffer &&
+      (ci.group_base[0] || ci.group_base[1] || ci.group_base[2])) {
+    if (!cp->based_pipe)
+      cp->based_pipe = CreateCsPipeline(cp->layout, ci.recomp->spirv, true);
+    if (cp->based_pipe)
+      pipe = cp->based_pipe;
+  }
+  g_cs.list->SetPipeline(pipe);
   g_cs.list->PushBindGroup(0, cp->set_layout, wr, nwrite);
   constexpr u32 kCsPushDwords = 64;
   static_assert(16 + 48 == kCsPushDwords);

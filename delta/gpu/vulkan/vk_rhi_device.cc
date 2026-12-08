@@ -7,7 +7,9 @@
 #include "host_memory/host_memory.h"
 #include "guest/session.h"
 
+#include <fcntl.h>
 #include <unistd.h>
+#include <cstdlib>
 #include "base/logging.h"
 
 #include "base/algorithm.h"
@@ -250,7 +252,65 @@ VkPrimitiveTopology ToVkTopology(rhi::Topology t) {
   return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 }
 
+// DELTA_GPU_PIPE_TRACE=<dir>: every shader module is written there as
+// <fnv64>.spv and every pipeline build is bracketed by BEGIN/END lines in
+// <dir>/pipes.log (plain write(2), so a crash inside the driver's compiler
+// leaves the culprit as the last BEGIN without its END).
+const char* PipeTraceDir() {
+  static const char* kDir = [] {
+    const char* d = std::getenv("DELTA_GPU_PIPE_TRACE");
+    return d && *d ? d : nullptr;
+  }();
+  return kDir;
+}
+thread_local base::String t_pipe_modules;
+
+void PipeTraceLine(const base::String& line) {
+  static const int kFd = [] {
+    const base::String path = base::String(PipeTraceDir()) + "/pipes.log";
+    return ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+  }();
+  if (kFd >= 0)
+    (void)!::write(kFd, line.data(), line.size());
+}
+
+void PipeTraceModule(const rhi::ShaderCode& code) {
+  u64 h = 1469598103934665603ull;
+  for (u32 i = 0; i < code.count; i++)
+    h = (h ^ code.words[i]) * 1099511628211ull;
+  char name[32];
+  std::snprintf(name, sizeof(name), "%016llx", (unsigned long long)h);
+  const base::String path = base::String(PipeTraceDir()) + "/" + name + ".spv";
+  if (::access(path.c_str(), F_OK) != 0)
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+      std::fwrite(code.words, 4, code.count, f);
+      std::fclose(f);
+    }
+  t_pipe_modules += ' ';
+  t_pipe_modules += name;
+}
+
+struct PipeTraceScope {
+  PipeTraceScope(const char* kind) {
+    if (!PipeTraceDir())
+      return;
+    char head[64];
+    std::snprintf(head, sizeof(head), "BEGIN %ld %s", (long)::gettid(), kind);
+    PipeTraceLine(base::String(head) + t_pipe_modules + "\n");
+  }
+  ~PipeTraceScope() {
+    if (!PipeTraceDir())
+      return;
+    char tail[48];
+    std::snprintf(tail, sizeof(tail), "END %ld\n", (long)::gettid());
+    PipeTraceLine(tail);
+    t_pipe_modules.clear();
+  }
+};
+
 VkShaderModule MakeModule(VkDevice device, const rhi::ShaderCode& code) {
+  if (PipeTraceDir())
+    PipeTraceModule(code);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   ci.codeSize = code.count * 4;
   ci.pCode = code.words;
@@ -477,6 +537,28 @@ u32 VulkanDevice::FindMemoryType(u32 bits, VkMemoryPropertyFlags want) const {
   return UINT32_MAX;
 }
 
+// CPU-writable VRAM, but only through resizable BAR: the type's heap must be
+// as large as the biggest device-local heap. Without ReBAR the host-visible
+// device-local type sits in a ~256 MiB window the driver shares, too small
+// for our rings, so callers fall back to system RAM instead.
+u32 VulkanDevice::FindRebarMemoryType(u32 bits) const {
+  constexpr VkMemoryPropertyFlags kWant = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  VkDeviceSize vram = 0;
+  for (u32 i = 0; i < memory_properties.memoryHeapCount; i++)
+    if (memory_properties.memoryHeaps[i].flags &
+        VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+      vram = base::Max(vram, memory_properties.memoryHeaps[i].size);
+  for (u32 i = 0; i < memory_properties.memoryTypeCount; i++) {
+    const VkMemoryType& type = memory_properties.memoryTypes[i];
+    if ((bits & (1u << i)) && (type.propertyFlags & kWant) == kWant &&
+        memory_properties.memoryHeaps[type.heapIndex].size >= vram)
+      return i;
+  }
+  return UINT32_MAX;
+}
+
 bool VulkanDevice::Init(const VulkanOptions& options) {
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.apiVersion = VK_API_VERSION_1_3;
@@ -628,6 +710,10 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   f12.timelineSemaphore = VK_TRUE;
   f12.bufferDeviceAddress =
       avail12.bufferDeviceAddress && avail.features.shaderInt64;
+  // 64-bit buffer atomics (buffer/flat *_x2); without them the translator
+  // serialises the two dwords under a lock instead.
+  f12.shaderBufferInt64Atomics =
+      f12.bufferDeviceAddress && avail12.shaderBufferInt64Atomics;
   const bool bindless = avail12.descriptorIndexing &&
                         avail12.runtimeDescriptorArray &&
                         avail12.descriptorBindingPartiallyBound &&
@@ -743,6 +829,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   VkPhysicalDeviceFeatures f{};
   const VkPhysicalDeviceFeatures& a = avail.features;
   f.shaderInt64 = f12.bufferDeviceAddress;
+  f.shaderFloat64 = a.shaderFloat64;
   f.textureCompressionBC = a.textureCompressionBC;
   f.robustBufferAccess = a.robustBufferAccess;
   f.depthClamp = a.depthClamp;
@@ -912,6 +999,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   caps_.storage_image_write_without_format =
       f.shaderStorageImageWriteWithoutFormat;
   caps_.buffer_address = f12.bufferDeviceAddress;
+  caps_.buffer_int64_atomics = f12.shaderBufferInt64Atomics;
   caps_.bindless = bindless;
   caps_.max_bindless_textures =
       bindless ? base::Min<u32>(lim.maxPerStageDescriptorSampledImages, 65536)
@@ -927,6 +1015,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   caps_.timestamp_period_ns = lim.timestampPeriod;
   caps_.timestamp_bits = native.timestamp_valid_bits;
   caps_.subgroup_size = subgroup.subgroupSize ? subgroup.subgroupSize : 32;
+  caps_.shader_float64 = f.shaderFloat64;
   if (f13.subgroupSizeControl &&
       caps_.subgroup_size >= size_control.minSubgroupSize &&
       caps_.subgroup_size <= size_control.maxSubgroupSize)
@@ -1086,8 +1175,7 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
         // Host-visible VRAM is capped at a sixteenth of its heap in total, so
         // the rings never push a title's own resources out of VRAM; past the
         // cap they live in system RAM.
-        type = FindMemoryType(mr.memoryTypeBits,
-                              kHost | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        type = FindRebarMemoryType(mr.memoryTypeBits);
         if (type != UINT32_MAX) {
           const u64 budget =
               memory_properties
@@ -1113,9 +1201,11 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
               memory_properties.memoryTypes[i].propertyFlags;
           if (!(mr.memoryTypeBits & (1u << i)) || (fl & kHost) != kHost)
             continue;
-          const int score =
-              ((fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 4 : 0) +
-              ((fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? 2 : 0);
+          // The CPU reads these: uncached device-local memory is a BAR
+          // window, where every read crosses PCIe, so it ranks last.
+          const bool cached = fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+          const bool local = fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+          const int score = cached ? 4 + (local ? 2 : 0) : local ? 0 : 1;
           if (score > best) {
             best = score;
             type = i;
@@ -1134,9 +1224,21 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   if (allocated != VK_SUCCESS && buffer->rebar_bytes) {
     rebar_used_.fetch_sub(buffer->rebar_bytes);
     buffer->rebar_bytes = 0;
-    ai.memoryTypeIndex = FindMemoryType(mr.memoryTypeBits, kHost);
-    if (ai.memoryTypeIndex != UINT32_MAX && ai.memoryTypeIndex != type)
+    // VRAM is full: the CPU can still write the buffer, the GPU just reads it
+    // over PCIe.
+    const u32 host = FindMemoryType(mr.memoryTypeBits, kHost);
+    if (host != UINT32_MAX && host != type) {
+      ai.memoryTypeIndex = type = host;
       allocated = vkAllocateMemory(dev, &ai, nullptr, &buffer->memory);
+    }
+  }
+  if (allocated == VK_SUCCESS && !desc.host_pointer &&
+      desc.memory == rhi::MemoryKind::kUploadDevice && desc.name &&
+      desc.size >= (16ull << 20)) {
+    const bool vram = memory_properties.memoryTypes[type].propertyFlags &
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    BASE_LOGI("gpuvk", "{}: {} MiB in {}", desc.name, desc.size >> 20,
+              vram ? "VRAM (ReBAR)" : "system RAM");
   }
   if (allocated == VK_SUCCESS && desc.host_pointer) {
     static u64 total = 0, count = 0;
@@ -1654,6 +1756,11 @@ rhi::Pipeline* VulkanDevice::CreateGraphicsPipeline(
                                 : VK_FRONT_FACE_CLOCKWISE;
   rs.lineWidth = 1.0f;
   rs.depthClampEnable = desc.depth_clamp ? VK_TRUE : VK_FALSE;
+  rs.depthBiasEnable = desc.depth_bias_constant != 0 ||
+                       desc.depth_bias_slope != 0;
+  rs.depthBiasConstantFactor = desc.depth_bias_constant;
+  rs.depthBiasSlopeFactor = desc.depth_bias_slope;
+  rs.depthBiasClamp = desc.depth_bias_clamp;
   VkPipelineMultisampleStateCreateInfo ms{
       VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
   ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -1718,6 +1825,7 @@ rhi::Pipeline* VulkanDevice::CreateGraphicsPipeline(
   const u64 started = NowNs();
   if (ok) {
     ScopeNs t(&g_stats.ns_pipe_build);
+    const PipeTraceScope trace("graphics");
     r = vkCreateGraphicsPipelines(dev, native.pipeline_cache, 1, &pi, nullptr,
                                   &pipeline->pipeline);
     g_stats.pipe_build_n++;
@@ -1759,9 +1867,12 @@ rhi::Pipeline* VulkanDevice::CreateComputePipeline(
   pipeline->layout = layout;
   pipeline->bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
   const u64 started = NowNs();
-  const VkResult r =
-      vkCreateComputePipelines(native.device, native.pipeline_cache, 1, &ci,
-                               nullptr, &pipeline->pipeline);
+  VkResult r;
+  {
+    const PipeTraceScope trace("compute");
+    r = vkCreateComputePipelines(native.device, native.pipeline_cache, 1, &ci,
+                                 nullptr, &pipeline->pipeline);
+  }
   vkDestroyShaderModule(native.device, module, nullptr);
   if (r != VK_SUCCESS) {
     BASE_LOGI("gpuvk", "compute pipeline failed: {}", (int)r);

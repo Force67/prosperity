@@ -31,6 +31,9 @@ class Module {
   Id TypeFloat(u32 width = 32);
   Id TypeVec(Id comp, u32 count);
   Id TypeArray(Id elem, u32 len);
+  // A fresh array type, never shared with (or decorated as) a cached one:
+  // for workgroup memory, which must carry no explicit layout.
+  Id TypeArrayUndecorated(Id elem, u32 len);
   Id TypeRuntimeArray(Id elem);
   Id TypeStruct(const base::Vector<Id>& members);
   Id TypePointer(spv::StorageClass sc, Id pointee);

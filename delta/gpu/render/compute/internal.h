@@ -80,6 +80,10 @@ struct StageStat {
 
 struct CsPipe {
   rhi::Pipeline* pipe = nullptr;
+  // The same shader built with dispatch base, only once a dispatch needs a
+  // non-zero group base (COMPUTE_START_*): NVIDIA's compiler (580.159) traps
+  // on some large shaders when every pipeline asks for it.
+  rhi::Pipeline* based_pipe = nullptr;
   rhi::PipelineLayout* layout = nullptr;
   rhi::BindGroupLayout* set_layout = nullptr;
   u32 num_res = 0;
@@ -88,8 +92,14 @@ struct CsPipe {
 
 struct GdsBuffer {
   rhi::Buffer* buf = nullptr;
+  // Write-only when buf is in VRAM; reads go through readback.
   void* map = nullptr;
+  rhi::Buffer* readback = nullptr;
   static constexpr u64 kBytes = 64 * 1024;
+  // The binding: the guest-visible bytes, then the GWS resources and the
+  // 64-bit RMW locks the translator keeps past them.
+  static constexpr u64 kAllocBytes = gcn::kGdsBufferDwords * 4ull;
+  static_assert(kAllocBytes >= kBytes);
 };
 
 constexpr u32 kAccessAll = rhi::kAccessAllRead | rhi::kAccessAllWrite;
@@ -111,7 +121,8 @@ rhi::BindGroupLayout* CsSetLayout(u32 num_res,
 rhi::PipelineLayout* CsPipelineLayout(rhi::BindGroupLayout* set_layout);
 
 rhi::Pipeline* CreateCsPipeline(rhi::PipelineLayout* layout,
-                                const base::Vector<u32>& spirv);
+                                const base::Vector<u32>& spirv,
+                                bool dispatch_base = false);
 
 struct PrebuiltCs {
   rhi::BindGroupLayout* set_layout = nullptr;

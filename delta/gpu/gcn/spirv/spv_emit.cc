@@ -108,6 +108,11 @@ Id Module::TypeArray(Id elem, u32 len) {
   Instr(types_consts_, spv::Op::OpTypeArray, {id, elem, len_id});
   return Cached(k, id);
 }
+Id Module::TypeArrayUndecorated(Id elem, u32 len) {
+  const Id id = Alloc();
+  Instr(types_consts_, spv::Op::OpTypeArray, {id, elem, ConstU32(len)});
+  return id;
+}
 Id Module::TypeRuntimeArray(Id elem) {
   const u64 k = Key(CacheKind::kRuntimeArray, elem);
   Id id;

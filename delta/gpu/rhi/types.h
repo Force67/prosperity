@@ -418,6 +418,8 @@ struct GraphicsPipelineDesc {
   CullMode cull = CullMode::kNone;
   bool front_ccw = true;
   bool depth_clamp = false;
+  // Depth bias in Vulkan's terms; off when all three are zero.
+  float depth_bias_constant = 0, depth_bias_slope = 0, depth_bias_clamp = 0;
   bool depth_test = false;
   bool depth_write = false;
   CompareOp depth_compare = CompareOp::kAlways;
@@ -525,6 +527,8 @@ struct Caps {
   bool sampler_mirror_clamp = false;
   bool storage_image_write_without_format = false;
   bool buffer_address = false;
+  // Int64 atomics on storage and physical buffers.
+  bool buffer_int64_atomics = false;
   bool bindless = false;
   u32 max_bindless_textures = 0;
   bool host_import = false;
@@ -547,6 +551,8 @@ struct Caps {
   double timestamp_period_ns = 1.0;
   u32 timestamp_bits = 64;
   u32 subgroup_size = 32;
+  // Shaders may declare the Float64 capability.
+  bool shader_float64 = false;
   u32 max_dynamic_uniform_buffers = 8;
   u32 max_dynamic_storage_buffers = 4;
   u32 max_storage_buffers_per_stage = 8;

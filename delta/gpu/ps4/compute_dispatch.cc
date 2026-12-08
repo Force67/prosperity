@@ -30,6 +30,7 @@
 #include "gpu/ps4/render_queue.h"
 #include "gpu/ps4/shader_cache.h"
 #include "gpu/render/image/render_target.h"
+#include "gpu/render/memory/host_mappings.h"
 #include "profile/profile.h"
 
 namespace {
@@ -48,6 +49,26 @@ constexpr u64 kZeroFillBytes = 16;
 bool IsMappedGuestRange(u64 address, u64 bytes) {
   return IsGuestRange(address, bytes) &&
          gpu::IsReadableRangeCached(address, bytes);
+}
+
+// The guest memory a CS's FLAT accesses may reach, as the address map render
+// builds over it wants it. Guest memory sits at its guest addresses, so it is
+// every host mapping in the guest's GPU address range, with that mapping's
+// writability. Render stages the 64 KiB chunks at the pointers user data
+// passes before the dispatch runs; a chunk FLAT reaches otherwise (a pointer
+// loaded from memory) misses once and is staged for later dispatches.
+void ProvideFlatGuestMemory(const u32* user_data,
+                            u32 user_sgpr,
+                            render::ComputeInfo& ci) {
+  for (u32 i = 0; i + 1 < user_sgpr && i + 1 < 16; i++) {
+    const u64 address = user_data[i] | (u64(user_data[i + 1]) << 32);
+    if (IsMappedGuestRange(address, 4))
+      ci.guest_memory_seeds.push_back(address);
+  }
+  static constexpr render::GuestRegion kGuestMemory[] = {
+      {kGuestBase, kGuestEnd}};
+  ci.guest_memory =
+      render::GuestMemoryRanges(ci.guest_memory_seeds, kGuestMemory);
 }
 
 u64 ExpandedHtileBase(const render::ComputeInfo& ci,
@@ -828,7 +849,9 @@ void DispatchCompute(render::Renderer& renderer,
     }
   }
   ci.gds_binding = rc.gds_binding;
-  if (!ci.num_res)
+  if (rc.guest_memory_binding >= 0)
+    ProvideFlatGuestMemory(user_data, user_sgpr, ci);
+  if (!ci.num_res && rc.guest_memory_binding < 0)
     return;
   if (!indirect_args && !group_base[0] && !group_base[1] && !group_base[2])
     ci.expanded_htile_base =

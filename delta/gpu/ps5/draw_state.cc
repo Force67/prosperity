@@ -297,10 +297,21 @@ void ResolveDepthState(const Regs& regs, render::DrawInfo& d) {
   }
 }
 
+void ResolvePolyOffset(const Regs& regs, u32 mode, render::DrawInfo& d) {
+  const u32 front[2] = {regs[mmPA_SU_POLY_OFFSET_FRONT_SCALE],
+                        regs[mmPA_SU_POLY_OFFSET_FRONT_OFFSET]};
+  const u32 back[2] = {regs[mmPA_SU_POLY_OFFSET_BACK_SCALE],
+                       regs[mmPA_SU_POLY_OFFSET_BACK_OFFSET]};
+  render::SetPolyOffset(d, mode, regs[mmDB_Z_INFO],
+                        regs[mmPA_SU_POLY_OFFSET_DB_FMT_CNTL],
+                        regs[mmPA_SU_POLY_OFFSET_CLAMP], front, back);
+}
+
 void ResolveRasterState(const Regs& regs, render::DrawInfo& d) {
   const u32 mode = regs[mmPA_SU_SC_MODE_CNTL];
   d.cull_mode = mode & 0x3;
   d.front_ccw = ((mode >> 2) & 1u) == 0;
+  ResolvePolyOffset(regs, mode, d);
   std::memcpy(&d.viewport_x_scale, regs.At(mmPA_CL_VPORT_XSCALE), 4);
   std::memcpy(&d.viewport_x_offset, regs.At(mmPA_CL_VPORT_XOFFSET), 4);
   std::memcpy(&d.viewport_y_scale, regs.At(mmPA_CL_VPORT_YSCALE), 4);

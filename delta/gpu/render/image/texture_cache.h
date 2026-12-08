@@ -92,6 +92,16 @@ rhi::BindGroup* GetMultiTexSet(const render::DrawInfo& d,
 
 void InvalidateTexRange(u64 base, u64 size);
 
+// Debug: reads mip `mip` of the cached image for guest texture `base` back
+// from the GPU (the largest such image when several formats alias it). Block
+// formats come back as raw blocks. False when no image is cached.
+bool DebugReadTextureMip(u64 base,
+                         u32 mip,
+                         base::Vector<u8>& out,
+                         u32* w,
+                         u32* h,
+                         rhi::Format* format);
+
 void ReleaseRetiredTextures();
 void ClearMultiTexCache();
 

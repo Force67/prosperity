@@ -25,7 +25,9 @@ struct TableSet {
 base::Vector<TableSet> g_sets;
 constexpr u32 kMissSlots = 63;
 
-bool Ensure(Buffer& out, u64 bytes) {
+bool Ensure(Buffer& out,
+            u64 bytes,
+            rhi::MemoryKind memory = rhi::MemoryKind::kReadback) {
   if (out.size >= bytes)
     return true;
   Device().Destroy(out.buffer);
@@ -33,7 +35,7 @@ bool Ensure(Buffer& out, u64 bytes) {
   rhi::BufferDesc desc;
   desc.size = (bytes + 255) & ~u64(255);
   desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
-  desc.memory = rhi::MemoryKind::kReadback;
+  desc.memory = memory;
   out.buffer = Device().CreateBuffer(desc);
   if (!out.buffer)
     return false;
@@ -68,7 +70,9 @@ bool PrepareGuestMemory(base::Span<const GuestMemoryWindow> windows,
     std::memset(s.misses.mapped, 0, s.misses.size);
   }
   const u64 bytes = (windows.size() + 1) * sizeof(base::Array<u64, 4>);
-  if (!Ensure(s.table, bytes) ||
+  // Shaders read the table, the CPU only writes it; the flags and misses come
+  // back the other way and stay in host-cached memory.
+  if (!Ensure(s.table, bytes, rhi::MemoryKind::kUploadDevice) ||
       (writes && !Ensure(s.flags, windows.size() * 4 + 4)))
     return false;
   auto* entries = static_cast<base::Array<u64, 4>*>(s.table.mapped);

@@ -65,6 +65,7 @@ add_delta_test(agc_queue_test
 
 add_delta_test(guest_memory_ranges_test
   SOURCES guest_memory_ranges_test.cc ../ps5/guest_memory_ranges.cc
+    ../render/memory/host_mappings.cc
   DEPS delta_deps)
 
 add_delta_test(agc_label_publish_test
@@ -73,6 +74,9 @@ add_delta_test(agc_label_publish_test
 
 add_delta_test(gcn_spirv_test
   SOURCES gcn_spirv_test.cc
+  DEPS delta_gpu)
+add_delta_test(gcn_isa_coverage_test
+  SOURCES gcn_isa_coverage_test.cc
   DEPS delta_gpu)
 add_delta_test(spv_opt_test
   SOURCES spv_opt_test.cc
@@ -93,6 +97,27 @@ add_delta_test(render_draw_test
 target_link_libraries(render_draw_test PRIVATE spirv_headers_iface)
 # This suite checks staged bindings; direct reads have separate native fixtures.
 set_tests_properties(render_draw_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")
+
+add_delta_test(gcn_exec_mimg_test
+  SOURCES gcn_exec_mimg_test.cc
+  DEPS delta_gpu)
+set_tests_properties(gcn_exec_mimg_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")
+
+# 3D image stores and atomics in pixel shaders (needs a Vulkan device).
+add_delta_test(gcn_exec_img3d_test
+  SOURCES gcn_exec_img3d_test.cc
+  DEPS delta_gpu)
+set_tests_properties(gcn_exec_img3d_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")
+
+# VALU semantics on the GPU against CPU references (needs a Vulkan device).
+add_delta_test(gcn_exec_valu_test
+  SOURCES gcn_exec_valu_test.cc
+  DEPS delta_gpu)
+target_link_libraries(gcn_exec_valu_test PRIVATE spirv_headers_iface)
+set_tests_properties(gcn_exec_valu_test PROPERTIES
   ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")
 
 add_delta_test(render_mirror_binding_test
@@ -161,3 +186,34 @@ if(DELTA_HAVE_D3D12)
     target_include_directories(rhi_hlsl_corpus PRIVATE ${VKD3D_INCLUDE_DIRS})
   endif()
 endif()
+
+add_delta_test(gcn_exec_scalar_test
+  SOURCES gcn_exec_scalar_test.cc
+  DEPS delta_gpu)
+set_tests_properties(gcn_exec_scalar_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")
+
+add_delta_test(gcn_exec_mem_test
+  SOURCES gcn_exec_mem_test.cc
+  DEPS delta_gpu)
+set_tests_properties(gcn_exec_mem_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")
+
+add_delta_test(gcn_exec_flat_cs_test
+  SOURCES gcn_exec_flat_cs_test.cc
+  DEPS delta_gpu)
+set_tests_properties(gcn_exec_flat_cs_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")
+
+add_delta_test(gcn_exec_flat_gfx_test
+  SOURCES gcn_exec_flat_gfx_test.cc
+  DEPS delta_gpu)
+set_tests_properties(gcn_exec_flat_gfx_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")
+
+# Neo SDWA / DPP and the LDS_DIRECT operand on the GPU against CPU references.
+add_delta_test(gcn_exec_sdwa_dpp_test
+  SOURCES gcn_exec_sdwa_dpp_test.cc
+  DEPS delta_gpu)
+set_tests_properties(gcn_exec_sdwa_dpp_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT=0")

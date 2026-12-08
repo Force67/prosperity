@@ -17,7 +17,10 @@ Id Pair(Translator& t, Id lo, Id hi) {
 }
 }  // namespace
 
-void DeclareGuestMemory(Translator& t, StageContext& sc, u32 binding) {
+void DeclareGuestMemory(Translator& t,
+                        StageContext& sc,
+                        u32 binding,
+                        u32 set) {
   t.m.PhysicalStorageBuffers();
   const Id wide = t.m.TypeInt(64, false);
   const Id array = t.m.TypeRuntimeArray(wide);
@@ -28,7 +31,7 @@ void DeclareGuestMemory(Translator& t, StageContext& sc, u32 binding) {
   sc.cs_guest_table =
       t.m.Variable(t.m.TypePointer(spv::StorageClass::StorageBuffer, block),
                    spv::StorageClass::StorageBuffer);
-  t.m.Decorate(sc.cs_guest_table, spv::Decoration::DescriptorSet, {0});
+  t.m.Decorate(sc.cs_guest_table, spv::Decoration::DescriptorSet, {set});
   t.m.Decorate(sc.cs_guest_table, spv::Decoration::Binding, {binding});
   t.m.Decorate(sc.cs_guest_table, spv::Decoration::NonWritable);
   t.m.Name(sc.cs_guest_table, "guest_address_map");
@@ -503,7 +506,11 @@ void EmitGuestGlobal(Translator& t, const Inst& inst, StageContext& sc) {
       values.push_back(t.Vg(data + i));
   const Id active_done = store ? t.m.NewBlock() : 0;
   if (store) {
-    const Id active = t.LaneActive(t.Exec()), body = t.m.NewBlock();
+    // A pixel quad's helper lanes store nothing.
+    const Id active = t.LAnd(
+        t.LaneActive(t.Exec()),
+        t.m.Emit(spv::Op::OpLogicalNot, t.t_bool, {IsHelper(t, sc)}));
+    const Id body = t.m.NewBlock();
     t.m.SelectionMerge(active_done);
     t.m.BranchConditional(active, body, active_done);
     t.m.OpenBlock(body);

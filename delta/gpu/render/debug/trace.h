@@ -55,6 +55,9 @@ void RecordDraw(const render::DrawInfo& draw,
                 const char* path,
                 const DrawBindings* bindings);
 void RecordDecline(const char* reason);
+// DELTA_GPU_CAPTURE_VS: arms the capture for the next frame once a draw uses
+// that vertex shader.
+void NoteDrawShader(u64 vs_addr);
 
 void RecordDispatch(const render::ComputeInfo& dispatch);
 bool CaptureDispatchInputs(Renderer& renderer,

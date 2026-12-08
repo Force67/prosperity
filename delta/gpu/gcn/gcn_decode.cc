@@ -290,7 +290,14 @@ base::Vector<u8> ComputeReachability(const Program& program) {
   if (program.empty())
     return reachable;
 
-  const auto branch_kind = [](const Inst& inst) {
+  // A call into this program (s_swappc to an address from s_getpc) reaches
+  // a subroutine no branch names. The fetch-shader call through user data
+  // does not, and a program without s_getpc cannot address its own code.
+  const bool self_addressed =
+      base::AnyOf(program.begin(), program.end(), [](const Inst& inst) {
+        return inst.enc == Enc::kSop1 && inst.opcode == 0x1f;
+      });
+  const auto branch_kind = [&](const Inst& inst) {
     if (inst.enc == Enc::kSopk && inst.opcode == 0x11)
       return 2;
     if (inst.enc == Enc::kSop2 && inst.opcode == 0x2b)
@@ -302,6 +309,7 @@ base::Vector<u8> ComputeReachability(const Program& program) {
         case 0x32:
           return 4;
         case 0x21:
+          return self_addressed ? 4 : 0;
         default:
           return 0;
       }

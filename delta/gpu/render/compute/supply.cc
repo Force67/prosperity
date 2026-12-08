@@ -196,6 +196,8 @@ bool CsSupplyTextureParts(u64 base,
   return true;
 }
 
+DELTA_OPTION(bool, kCsTexBridgePrefix, "DELTA_GPU_CS_TEXBRIDGE_PREFIX", true);
+
 bool CsSupplyTexture(u64 base,
                      const gcn::TextureLayout32& layout,
                      u32 w,
@@ -245,8 +247,12 @@ bool CsSupplyTexture(u64 base,
        (img && (!rhi::GetFormatInfo(img->desc().format).compressed ||
                 rhi::GetFormatInfo(img->desc().format).bytes != r.elem_bytes))))
     return declined("block format");
-  if (r.layers < layout.layers || r.mip_levels > layout.mip_levels ||
-      (!supplied_mips && r.mip_levels != layout.mip_levels))
+  // A texture may sample a prefix of the chain the dispatch wrote; the
+  // offsets checked below say whether those mips sit where it expects.
+  const u32 mips = base::Min(r.mip_levels, layout.mip_levels);
+  if (r.layers < layout.layers ||
+      (!kCsTexBridgePrefix && r.mip_levels > layout.mip_levels) ||
+      (!supplied_mips && r.mip_levels < layout.mip_levels))
     return declined("layers/mips");
   const bool narrow = e.truth && r.elem_bytes < 4 && r.stage_elem_bytes == 4;
   const bool float11 = r.dfmt == 6 || r.dfmt == 7;
@@ -276,7 +282,7 @@ bool CsSupplyTexture(u64 base,
   if (tiled.tiling_idx != layout.tiling_idx ||
       tiled.layer_stride != layout.layer_stride)
     return declined("image layout");
-  for (u32 mip = 0; mip < tiled.mip_levels; ++mip)
+  for (u32 mip = 0; mip < mips; ++mip)
     if (tiled.mips[mip].offset != layout.mips[mip].offset ||
         tiled.mips[mip].pitch != layout.mips[mip].pitch ||
         tiled.mips[mip].stored_height != layout.mips[mip].stored_height)
@@ -290,7 +296,7 @@ bool CsSupplyTexture(u64 base,
   if (e.truth && !table)
     return declined("tile table");
   rhi::BufferTextureCopy copies[16];
-  for (u32 mip = 0; mip < linear.mip_levels; mip++) {
+  for (u32 mip = 0; mip < mips; mip++) {
     const auto& level = linear.mips[mip];
     const u32 mip_w = base::Max(w >> mip, 1u);
     const u32 mip_h = base::Max(h >> mip, 1u);
@@ -307,12 +313,12 @@ bool CsSupplyTexture(u64 base,
     copies[mip].region.height = mip_h;
   }
   if (supplied_mips)
-    *supplied_mips = linear.mip_levels;
+    *supplied_mips = mips;
   if (!img)
     return true;
   const bool volume = img->desc().dim == rhi::TextureDim::k3D;
   if (volume) {
-    if (linear.mip_levels != 1)
+    if (mips != 1)
       return false;
     copies[0].region.depth = copies[0].region.layers;
     copies[0].region.layers = 1;
@@ -341,7 +347,7 @@ bool CsSupplyTexture(u64 base,
   b.texture = img;
   b.before = state;
   b.after = rhi::TextureState::kCopyDst;
-  b.range.mips = linear.mip_levels;
+  b.range.mips = mips;
   b.range.layers = volume ? 1 : layout.layers;
   list->Barrier(0, 0, &b, 1);
   if (unpacked) {
@@ -360,7 +366,7 @@ bool CsSupplyTexture(u64 base,
     region.height = h;
     list->BlitTexture(img, region, float_image, region, rhi::Filter::kNearest);
   } else {
-    list->CopyBufferToTexture(img, src, copies, linear.mip_levels);
+    list->CopyBufferToTexture(img, src, copies, mips);
   }
   b.before = rhi::TextureState::kCopyDst;
   b.after = rhi::TextureState::kShaderRead;

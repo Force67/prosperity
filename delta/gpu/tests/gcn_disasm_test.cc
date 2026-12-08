@@ -149,8 +149,12 @@ TEST(GcnDisasm, SeaIslandsSparseOpcodeNames) {
   EXPECT_EQ(Name(Enc::kVop1, 0x46), "v_exp_legacy_f32");
   EXPECT_EQ(Name(Enc::kVop3, 0x120), "vop3_op0x120");
   EXPECT_EQ(Name(Enc::kVop3, 0x121), "vop3_op0x121");
-  EXPECT_EQ(Name(Enc::kDs, 0x8d), "ds_op0x8d");
-  EXPECT_EQ(Name(Enc::kDs, 0xcd), "ds_op0xcd");
+  // The Sea Islands document and LLVM's gfx7 tables disagree on the src2
+  // write slot (0x8c/0xcc vs 0x8d/0xcd); both decode.
+  EXPECT_EQ(Name(Enc::kDs, 0x8c), "ds_write_src2_b32");
+  EXPECT_EQ(Name(Enc::kDs, 0x8d), "ds_write_src2_b32");
+  EXPECT_EQ(Name(Enc::kDs, 0xcc), "ds_write_src2_b64");
+  EXPECT_EQ(Name(Enc::kDs, 0xcd), "ds_write_src2_b64");
   EXPECT_EQ(Name(Enc::kMubuf, 0x34), "mubuf_op0x34");
   EXPECT_EQ(Name(Enc::kMubuf, 0x54), "mubuf_op0x54");
   EXPECT_EQ(Name(Enc::kMimg, 0x13), "mimg_op0x13");

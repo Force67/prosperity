@@ -3,6 +3,7 @@
  */
 
 #include "gpu/render/debug/trace.h"
+#include "gpu/render/image/texture_cache.h"
 #include "base/arch.h"
 #include "guest/session.h"
 
@@ -43,6 +44,21 @@ DELTA_OPTION(int, kCaptureFrame, "DELTA_GPU_CAPTURE", 0);
 DELTA_OPTION(float, kCaptureAfter, "DELTA_GPU_CAPTURE_AFTER", 0.f);
 DELTA_OPTION(int, kCaptureBusy, "DELTA_GPU_CAPTURE_BUSY", 0);
 DELTA_OPTION(u64, kCaptureCs, "DELTA_GPU_CAPTURE_CS", 0);
+// Capture the frame after the first draw whose vertex shader is at this guest
+// address or has this guest code hash (gpu_capture.py prints both): lands on
+// a scene whose frame number and time vary run to run.
+DELTA_OPTION(u64, kCaptureVs, "DELTA_GPU_CAPTURE_VS", 0);
+// The same as a string: u64 options saturate at 0x7fffffffffffffff, and a
+// code hash often has the top bit set.
+DELTA_OPTION(const char*, kCaptureVsHash, "DELTA_GPU_CAPTURE_VS_HASH", nullptr);
+
+u64 CaptureVsKey() {
+  static const u64 kKey = [] {
+    const char* s = kCaptureVsHash;
+    return s && *s ? std::strtoull(s, nullptr, 0) : u64(kCaptureVs.get());
+  }();
+  return kKey;
+}
 DELTA_OPTION(u64, kCaptureCsEnd, "DELTA_GPU_CAPTURE_CS_END", 0);
 DELTA_OPTION(u32, kCaptureCsSkip, "DELTA_GPU_CAPTURE_CS_SKIP", 0);
 DELTA_OPTION(int, kCaptureCount, "DELTA_GPU_CAPTURE_COUNT", 1);
@@ -53,12 +69,17 @@ DELTA_OPTION(bool, kRtWatchOnly, "DELTA_GPU_RTWATCH_ONLY", false);
 // it is this wide (it can be aliased at other sizes by other passes).
 DELTA_OPTION(u32, kRtWatchWidth, "DELTA_GPU_RTWATCH_WIDTH", 0);
 DELTA_OPTION(const char*, kCaptureDump, "DELTA_GPU_CAPTURE_DUMP", "rt,depth");
+// Guest texture dumps ("tex") decode this mip level (clamped to the chain).
+DELTA_OPTION(u64, kCaptureTexMip, "DELTA_GPU_CAPTURE_TEX_MIP", 0);
 DELTA_OPTION(float, kR32Scale, "DELTA_GPU_CAPTURE_R32_SCALE", 8.f);
 DELTA_OPTION(const char*, kCaptureAt, "DELTA_GPU_CAPTURE_AT", nullptr);
 DELTA_OPTION(float, kCaptureExposure, "DELTA_GPU_CAPTURE_EXPOSURE", 1.f);
 DELTA_OPTION(float, kCaptureGamma, "DELTA_GPU_CAPTURE_GAMMA", 2.2f);
 DELTA_OPTION(int, kCaptureCbufBytes, "DELTA_GPU_CAPTURE_CBUF_BYTES", 1024);
 DELTA_OPTION(bool, kCaptureRaw, "DELTA_GPU_CAPTURE_RAW", false);
+// Writes each captured indexed draw's guest index bytes as
+// <prefix>_d<draw>_idx.bin (what guest memory held when the draw resolved).
+DELTA_OPTION(bool, kCaptureIndices, "DELTA_GPU_CAPTURE_INDICES", false);
 DELTA_OPTION(bool, kValidate, "DELTA_GPU_VALIDATE", false);
 DELTA_OPTION(bool, kSyncValidate, "DELTA_GPU_SYNCVALIDATE", false);
 DELTA_OPTION(bool, kExitAfter, "DELTA_GPU_CAPTURE_EXIT", false);
@@ -131,7 +152,8 @@ u64 NowNs() {
 bool Armed() {
   static const bool kArmed = kCaptureFrame.get() > 0 ||
                              kCaptureAfter.get() > 0.f ||
-                             kCaptureBusy.get() > 0 || kCaptureCs.get() != 0;
+                             kCaptureBusy.get() > 0 || kCaptureCs.get() != 0 ||
+                             CaptureVsKey() != 0;
   return kArmed;
 }
 
@@ -915,6 +937,15 @@ bool DecodeGuestTexel(u32 dfmt, u32 nfmt, const u8* src, u8 out[4]) {
   }
 }
 
+bool WriteDecodedTexture(const TexKey& t,
+                         const base::Vector<u8>& linear,
+                         u32 ew,
+                         u32 eh,
+                         u32 elem,
+                         bool compressed,
+                         const base::String& path,
+                         const char** reason);
+
 bool DumpGuestTexture(const TexKey& t,
                       const base::String& path,
                       const char** reason) {
@@ -936,16 +967,35 @@ bool DumpGuestTexture(const TexKey& t,
     *reason = "layout";
     return false;
   }
-  if (!gpu::IsReadableRange(t.base, layout.mips[0].size)) {
+  const u32 mip = u32(base::Min<u64>(kCaptureTexMip, layout.mip_levels - 1));
+  if (!gpu::IsReadableRange(t.base, layout.mips[mip].offset +
+                                        layout.mips[mip].size)) {
     *reason = "unreadable";
     return false;
   }
-  base::Vector<u8> linear(u64(ew) * eh * elem);
+  TexKey m = t;
+  m.w = base::Max(1u, t.w >> mip);
+  m.h = base::Max(1u, t.h >> mip);
+  // The detiler writes rows of the mip's padded element width.
+  const u32 mew = layout.mips[mip].width, meh = layout.mips[mip].height;
+  base::Vector<u8> linear(u64(mew) * meh * elem);
   if (!gcn::DetileTextureMip32(reinterpret_cast<const void*>(t.base),
-                               linear.data(), layout, 0, 0)) {
+                               linear.data(), layout, mip, 0)) {
     *reason = "detile";
     return false;
   }
+  return WriteDecodedTexture(m, linear, mew, meh, elem, compressed, path,
+                             reason);
+}
+
+bool WriteDecodedTexture(const TexKey& t,
+                         const base::Vector<u8>& linear,
+                         u32 ew,
+                         u32 eh,
+                         u32 elem,
+                         bool compressed,
+                         const base::String& path,
+                         const char** reason) {
   base::Vector<u8> rgba(u64(t.w) * t.h * 4, 0);
   if (compressed) {
     for (u32 by = 0; by < eh; by++) {
@@ -1286,6 +1336,24 @@ void DumpFrameResources() {
       l.Emit();
     }
   }
+  if (DumpWanted("gputex")) {
+    for (const TexKey& t : g_frame_texs) {
+      base::Vector<u8> raw;
+      u32 w = 0, h = 0;
+      rhi::Format fmt = rhi::Format::kUndefined;
+      const u32 mip = u32(kCaptureTexMip);
+      if (!DebugReadTextureMip(t.base, mip, raw, &w, &h, &fmt))
+        continue;
+      char name[256];
+      std::snprintf(name, sizeof name, "%s_gputex_%#llx_mip%u_%ux%u_f%u.bin",
+                    g_prefix.c_str(), (unsigned long long)t.base, mip, w, h,
+                    unsigned(fmt));
+      if (std::FILE* f = std::fopen(name, "wb")) {
+        std::fwrite(raw.data(), 1, raw.size(), f);
+        std::fclose(f);
+      }
+    }
+  }
   if (DumpWanted("tex")) {
     for (const TexKey& t : g_frame_texs) {
       char name[256];
@@ -1543,6 +1611,8 @@ void FrameBegin(int frame_num) {
         kCaptureBusy.get() > 0 && g_frame.draws >= u32(kCaptureBusy.get());
     if (kCaptureAfter.get() > 0.f && kCaptureBusy.get() > 0)
       trigger = trigger || (late && busy);
+    else if (CaptureVsKey() != 0)
+      ;  // _AFTER only gates the vertex-shader trigger (NoteDrawShader)
     else
       trigger = trigger || late || busy;
     if (!trigger)
@@ -1667,9 +1737,21 @@ void RecordDraw(const render::DrawInfo& d,
   if (!g_recording)
     return;
   const u32 index = g_draw_seq++;
+  if (kCaptureIndices && d.index_data && d.index_count) {
+    const u64 bytes = u64(d.index_count) *
+                      (d.index_type == 1 ? 4u : d.index_type == 2 ? 1u : 2u);
+    char name[512];
+    std::snprintf(name, sizeof name, "%s_d%04u_idx.bin", g_prefix.c_str(),
+                  index);
+    if (gpu::IsReadableRange(reinterpret_cast<u64>(d.index_data), bytes))
+      if (FILE* f = std::fopen(name, "wb")) {
+        std::fwrite(d.index_data, 1, bytes, f);
+        std::fclose(f);
+      }
+  }
   // Draws of the DELTA_GPU_GCN_VSVGPR_VS shader carry everything a CPU replay
   // needs: full buffer contents and the fetch shader listing.
-  const bool probed = d.vs_addr && d.vs_addr == gcn::VsProbeShader();
+  const bool probed = gcn::IsVsProbeShader(d.vs_addr);
   if (probed)
     DumpShaderListing(
         d.vs_user_data[0] | u64(d.vs_user_data[1] & 0xFFFF) << 32, 64);
@@ -1822,6 +1904,8 @@ void RecordDraw(const render::DrawInfo& d,
       .U("prim_type", d.prim_type)
       .Bool("clear_rect", d.is_clear_rect)
       .Bool("indexed", d.index_data != nullptr)
+      .Hex("packet_op", d.packet_op)
+      .Hex("indirect_args", d.indirect_args)
       .Hex("index_base", reinterpret_cast<u64>(d.index_data))
       .U("index_count", d.index_count)
       .U("index_type", d.index_type)
@@ -1958,6 +2042,24 @@ void DumpDispatchBytes(const char* phase,
   l.Emit();
 }
 }  // namespace
+
+void NoteDrawShader(u64 vs_addr) {
+  const u64 want = CaptureVsKey();
+  if (!want || !vs_addr || g_recording || g_finished)
+    return;
+  // An address, or the guest code hash (stable across runs where streamed
+  // shaders load at different addresses); hashes are memoised per address.
+  static base::HashMap<u64, u64> hashes;
+  u64& hash = hashes[vs_addr];
+  if (!hash)
+    hash = GuestCodeHash(vs_addr, nullptr) | 1;
+  // With _AFTER as well, only a draw after that time arms it.
+  const bool late = kCaptureAfter.get() <= 0.f ||
+                    (g_start_ns && double(NowNs() - g_start_ns) / 1e9 >=
+                                       double(kCaptureAfter.get()));
+  if (late && (vs_addr == want || hash == (want | 1)))
+    g_cs_trigger = true;
+}
 
 bool CaptureDispatchInputs(Renderer& renderer, const render::ComputeInfo& ci) {
   const u64 end = kCaptureCsEnd ? kCaptureCsEnd.get() : kCaptureCs.get();

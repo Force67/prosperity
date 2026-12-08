@@ -23,8 +23,16 @@ static bool PrepareGdsTransfer(Renderer& renderer,
     return false;
   if (read) {
     CsBatchBeginImpl();
-    g_cs.list->Barrier(rhi::kAccessComputeWrite | rhi::kAccessCopyWrite,
-                       rhi::kAccessHostRead);
+    if (g_cs.gds.readback) {
+      g_cs.list->Barrier(rhi::kAccessComputeWrite | rhi::kAccessCopyWrite,
+                         rhi::kAccessCopyRead);
+      g_cs.list->CopyBuffer(g_cs.gds.readback, offset, g_cs.gds.buf, offset,
+                            bytes);
+      g_cs.list->Barrier(rhi::kAccessCopyWrite, rhi::kAccessHostRead);
+    } else {
+      g_cs.list->Barrier(rhi::kAccessComputeWrite | rhi::kAccessCopyWrite,
+                         rhi::kAccessHostRead);
+    }
   }
   const WaitReaderScope reader(read ? "gds-read" : "gds-write");
   return CsBatchFlush(kSyncWriteback);
@@ -33,7 +41,9 @@ static bool PrepareGdsTransfer(Renderer& renderer,
 bool ReadGds(Renderer& renderer, u32 offset, void* data, u32 bytes) {
   if (!PrepareGdsTransfer(renderer, offset, bytes, true))
     return false;
-  std::memcpy(data, static_cast<const u8*>(g_cs.gds.map) + offset, bytes);
+  const void* map =
+      g_cs.gds.readback ? g_cs.gds.readback->mapped() : g_cs.gds.map;
+  std::memcpy(data, static_cast<const u8*>(map) + offset, bytes);
   return true;
 }
 

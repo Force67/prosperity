@@ -3,6 +3,7 @@
  */
 
 #include "base/arch.h"
+#include "gpu/gcn/spirv/translate_f64.h"
 #include "gpu/gcn/spirv/translator.h"
 
 #ifdef DELTA_HAVE_SPIRV_BACKEND
@@ -311,22 +312,24 @@ bool EmitNeoVop1At(Translator& t,
     return true;
   }
   if (op == 0x62) {
-    if (!compact) {
-      WarnUnsupported("v_sat_pk_u8_i16.vop3", op);
-      return true;
-    }
+    // Integer op: the float input/output modifiers have nothing to act on.
+    // The VOP3 form honours op_sel for the destination half.
     const Id packed = t.SrcRaw(field, literal);
     const Id lo = SignExtend16(t, t.And(packed, t.U32(0xffff)));
     const Id hi = SignExtend16(t, t.Shr(packed, t.U32(16)));
     const Id lo_sat = t.UMin(t.SMax(lo, t.U32(0)), t.U32(0xff));
     const Id hi_sat = t.UMin(t.SMax(hi, t.U32(0)), t.U32(0xff));
-    t.SetVg(vdst, t.Or(lo_sat, t.Shl(hi_sat, t.U32(8))));
+    const Id result = t.Or(lo_sat, t.Shl(hi_sat, t.U32(8)));
+    if (compact || !dst_high)
+      t.SetVg(vdst, result);
+    else
+      Write16(t, vdst, result, true);
     return true;
   }
-  if ((op == 0x50 || op == 0x51) && (neg || abs)) {
-    WarnUnsupported("vop1.i16-modifier", op);
-    return true;
-  }
+  // The 16-bit integer conversions' source is an integer: the hardware
+  // ignores neg/abs on it (they apply to float operands only).
+  if (op == 0x50 || op == 0x51)
+    neg = abs = false;
 
   const Id bits = Source16(t, field, literal, src_high);
   Id value = HalfFloat(t, bits);
@@ -425,10 +428,7 @@ bool EmitNeoVop1At(Translator& t,
       WarnUnsupported("vop1.neo", op);
       return true;
   }
-  if (omod && !float_result) {
-    WarnUnsupported("vop1.integer-omod", op);
-    return true;
-  }
+  // OMOD scales float results only; an integer result ignores it.
   if (float_result && (omod || clamp)) {
     Id output = ApplyOmod(t, HalfFloat(t, result), omod);
     if (clamp)
@@ -510,11 +510,13 @@ bool EmitNeoVopc(Translator& t,
     mapped = condition | ((op & 0x10) ? 0x10 : 0);
     is_float = true;
   } else if (op == 0x8f || op == 0x9f) {
-    if (src0_neg || src1_neg || src0_abs || src1_abs) {
-      WarnUnsupported("vopc.f16-class.modifier", op);
-      return true;
-    }
-    const Id value = Source16(t, src0, literal, src0_high);
+    // abs/neg act on the classified value's sign bit (abs first); the mask
+    // operand is an integer and ignores its modifiers.
+    Id value = Source16(t, src0, literal, src0_high);
+    if (src0_abs)
+      value = t.And(value, t.U32(0x7fff));
+    if (src0_neg)
+      value = t.m.Emit(spv::Op::OpBitwiseXor, t.t_u, {value, t.U32(0x8000)});
     const Id mask = Source16(t, src1, literal, src1_high);
     const Id condition = FloatClass16(t, value, mask);
     const Id result = t.And(t.SelectB(condition, t.U32(1), t.U32(0)), t.Exec());
@@ -528,10 +530,8 @@ bool EmitNeoVopc(Translator& t,
 
   const Id a_bits = Source16(t, src0, literal, src0_high, is_signed);
   const Id b_bits = Source16(t, src1, literal, src1_high, is_signed);
-  if (!is_float && (src0_neg || src1_neg || src0_abs || src1_abs)) {
-    WarnUnsupported("vopc.i16-modifier", op);
-    return true;
-  }
+  // Input modifiers apply to float operands only: an integer compare
+  // ignores them (as the base VOPC path does).
   const Id a_float =
       is_float ? ApplyFloatMods(t, HalfFloat(t, a_bits), src0_neg, src0_abs)
                : t.F32(0.0f);
@@ -572,10 +572,7 @@ bool EmitNeoVop3(Translator& t, const Inst& inst) {
     }
     return true;
   }
-  if (op < 0x100 && omod) {
-    WarnUnsupported("vopc.omod", op, w, w1);
-    return true;
-  }
+  // OMOD has no effect on a compare's lane-mask result.
   if (op < 0x100 &&
       EmitNeoVopc(t, op, vdst, fields[0], fields[1], inst.literal, op_sel & 1,
                   op_sel & 2, neg & 1, neg & 2, abs & 1, abs & 2))
@@ -620,13 +617,9 @@ bool EmitNeoVop3(Translator& t, const Inst& inst) {
   // omod and neg itself (most are float ops). The integer 16-bit ops here
   // carry the float-only fields set too (omod = 3, neg); with no float
   // operand or result they have nothing to apply to and are ignored.
-  const bool writes_32 = (op >= 0x344 && op <= 0x347) || op == 0x36d ||
-                         op == 0x36f || op == 0x371 || op == 0x372 ||
-                         op == 0x373 || op == 0x375;
-  if (clamp && writes_32 && op != 0x373 && op != 0x375) {
-    WarnUnsupported("vop3.i32-clamp", op, w, w1);
-    return true;
-  }
+  // These ops (perm, xad, lshl_add, add_lshl, add3, lshl_or, and_or, or3)
+  // define no clamp: LLVM's gfx9 tables reject the bit on all of them, so
+  // the hardware result ignores it.
 
   Id result = 0;
   bool signed_result = false, writes_16 = true;
@@ -669,15 +662,14 @@ bool EmitNeoVop3(Translator& t, const Inst& inst) {
       result = t.SMin(signed16[0], signed16[1]);
       signed_result = true;
       break;
-    case 0x311:
-      if (clamp) {
-        WarnUnsupported("v_pack_b32_f16.clamp", op, w, w1);
-        return true;
-      }
-      result = t.Or(FloatToHalf(t, f16[1]),
-                    t.Shl(FloatToHalf(t, f16[0]), t.U32(16)));
+    case 0x311: {
+      // Clamp applies to each packed half: [0, 1].
+      const Id lo = clamp ? t.FClamp01(f16[1]) : f16[1];
+      const Id hi = clamp ? t.FClamp01(f16[0]) : f16[0];
+      result = t.Or(FloatToHalf(t, lo), t.Shl(FloatToHalf(t, hi), t.U32(16)));
       writes_16 = false;
       break;
+    }
     case 0x312:
     case 0x313:
       result =
@@ -769,9 +761,25 @@ bool EmitNeoVop3(Translator& t, const Inst& inst) {
                          op == 0x358 ? signed16[2] : raw[2], op == 0x358);
       signed_result = op == 0x358;
       break;
-    case 0x35f:
-      WarnUnsupported("v_div_fixup_f16", op, w, w1);
+    case 0x35f: {
+      Id h[3];
+      for (u32 i = 0; i < 3; i++) {
+        h[i] = raw[i];
+        if (abs & (1u << i))
+          h[i] = t.And(h[i], t.U32(0x7fff));
+        if (neg & (1u << i))
+          h[i] = t.Xor(h[i], t.U32(0x8000));
+      }
+      Id value = DivFixupF16(t, h[0], h[1], h[2]);
+      if (omod || clamp) {
+        Id f = ApplyOmod(t, HalfFloat(t, value), omod);
+        if (clamp)
+          f = t.FClamp01(f);
+        value = FloatToHalf(t, f);
+      }
+      Write16(t, vdst, value, dst_high);
       return true;
+    }
     case 0x36d:
       result = t.Add(t.Add(t.SrcRaw(fields[0], inst.literal),
                            t.SrcRaw(fields[1], inst.literal)),

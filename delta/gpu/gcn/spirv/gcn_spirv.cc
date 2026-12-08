@@ -68,6 +68,7 @@ bool RecompileComputeSpirv(const u32*,
 #include "gpu/gcn/gcn_audit.h"
 #include "gpu/gcn/gcn_disasm.h"
 #include "gpu/gcn/spirv/spv_post.h"
+#include "gpu/gcn/spirv/translate_f64.h"
 #include "gpu/gcn/spirv/translator.h"
 #include "options/options.h"
 
@@ -76,6 +77,8 @@ DELTA_OPTION(u32, kCfgMaxIter, "DELTA_GPU_CFG_MAXITER", 16384);
 DELTA_OPTION(bool, kVertexInputByV0, "DELTA_GPU_VERTEX_INPUT_BY_V0", true);
 DELTA_OPTION(const char*, kShDisAddr, "DELTA_GPU_SHDIS_ADDR", nullptr);
 DELTA_OPTION(bool, kGpuNokill, "DELTA_GPU_NOKILL", false);
+// Debug: the probed PS (DELTA_GPU_PROBE_PS) discards every pixel.
+DELTA_OPTION(bool, kGpuPsKillAll, "DELTA_GPU_PS_KILLALL", false);
 DELTA_OPTION(const char*, kProbePs, "DELTA_GPU_PROBE_PS", nullptr);
 DELTA_OPTION(bool, kGpuPswhite, "DELTA_GPU_PSWHITE", false);
 DELTA_OPTION(bool, kProbeAlpha, "DELTA_GPU_PSPROBE_A", false);
@@ -91,6 +94,15 @@ DELTA_OPTION(u32, kGcnCsVgprPc, "DELTA_GPU_GCN_CSVGPR_PC", 0);
 DELTA_OPTION(u32, kGcnCsVgpr, "DELTA_GPU_GCN_CSVGPR", 0);
 DELTA_OPTION(u32, kGcnVsVgprPc, "DELTA_GPU_GCN_VSVGPR_PC", 0);
 DELTA_OPTION(u32, kGcnVsVgpr, "DELTA_GPU_GCN_VSVGPR", 0);
+// The first draw to reach a slot keeps it (later draws of the shader in the
+// frame leave it alone), so one draw's values survive in a multi-draw frame.
+DELTA_OPTION(bool, kGcnVsVgprFirst, "DELTA_GPU_GCN_VSVGPR_FIRST", false);
+// Write a vertex-input load's VGPRs at the load (true) or at entry (false,
+// the old behaviour, for A/B checks).
+DELTA_OPTION(bool, kVfetchAtPc, "DELTA_GPU_VFETCH_AT_PC", true);
+// Four arbitrary registers instead of four consecutive ones: "12,23,59,41"
+// (v<n>, or s<n - 1000> for n >= 1000).
+DELTA_OPTION(const char*, kGcnVsVgprList, "DELTA_GPU_GCN_VSVGPR_LIST", nullptr);
 DELTA_OPTION(bool, kGpuShtrace, "DELTA_GPU_SHTRACE", false);
 DELTA_OPTION(bool, kGpuSpirv, "DELTA_GPU_SPIRV", false);
 DELTA_OPTION(u64, kSpvDumpAddr, "DELTA_GPU_SPVDUMP_ADDR", 0);
@@ -132,6 +144,61 @@ thread_local base::String g_unsupported_ops;
 bool IsVopc64(u32 op) {
   return (op >= 0x20 && op <= 0x3f) || (op >= 0x60 && op <= 0x7f) ||
          (op >= 0xa0 && op <= 0xbf) || op >= 0xe0;
+}
+
+// A 64-bit compare (f64/i64/u64, v_cmp_class_f64) from its source fields:
+// constants take their 64-bit meaning, and neg/abs act on the double.
+void EmitVopc64(Translator& t,
+                u32 op,
+                u32 dst,
+                u32 src0,
+                u32 src1,
+                u32 literal,
+                u32 neg,
+                u32 abs) {
+  const bool is_class = op == 0xa8 || op == 0xb8;
+  const bool is_float = op < 0x80 || is_class;
+  const bool is_signed = op >= 0xa0 && op <= 0xbf;
+  Bits64 a = Src64(t, src0, literal, is_float, is_signed);
+  Bits64 b = is_class ? Bits64{t.SrcRaw(src1, literal), t.U32(0)}
+                      : Src64(t, src1, literal, is_float, is_signed);
+  if (is_float) {
+    a = ApplyF64Mods(t, a, neg & 1, abs & 1);
+    if (!is_class)
+      b = ApplyF64Mods(t, b, neg & 2, abs & 2);
+  }
+  EmitVopc(t, op, t.F32(0.f), t.F32(0.f), a.lo, b.lo, dst, a.hi, b.hi);
+}
+
+// v_movrels/v_movreld/v_movrelsd (VOP1 numbering): VGPRs indexed by M0.
+bool EmitMovrel(Translator& t,
+                u32 pc,
+                u32 op,
+                u32 vdst,
+                u32 src0,
+                u32 literal) {
+  if (op < 0x42 || op > 0x44 || (op != 0x42 && src0 < 256))
+    return false;
+  if (const auto known = t.movrel_m0.find(pc); known != t.movrel_m0.end()) {
+    const auto& values = known->second;
+    const Id v = op == 0x42 ? t.SrcRaw(src0, literal)
+                            : t.VgIndexed(src0 - 256, values);
+    if (op == 0x43)
+      t.SetVg(vdst, v);
+    else
+      t.SetVgIndexed(vdst, values, v);
+    return true;
+  }
+  if (op == 0x42) {
+    t.SetVgRel(vdst, t.SrcRaw(src0, literal));
+    return true;
+  }
+  const Id v = t.m.Load(t.t_u, t.VgRelPtr(src0 - 256));
+  if (op == 0x43)
+    t.SetVg(vdst, v);
+  else
+    t.SetVgRel(vdst, v);
+  return true;
 }
 }  // namespace
 
@@ -213,12 +280,24 @@ Id PsInputVar(Translator& t, StageContext& sc, u32 attr) {
   return v;
 }
 
+bool IsNeoInterpF16(const Inst& inst) {
+  return inst.isa == IsaMode::kNeo && inst.enc == Enc::kVop3 &&
+         (inst.opcode == 0x342 || inst.opcode == 0x35a);
+}
+
 base::HashSet<u32> PlanPerVertexAttrs(const Program& program,
                                       const u8* reachable) {
   base::HashSet<u32> out;
   for (size_t i = 0; i < program.size(); i++) {
     const Inst& inst = program[i];
-    if (inst.enc != Enc::kVintrp || (reachable && !reachable[i]))
+    if (reachable && !reachable[i])
+      continue;
+    if (IsNeoInterpF16(inst)) {
+      // The f16 forms read packed halves of the raw vertex values.
+      out.insert(inst.raw[1] & 0x3F);
+      continue;
+    }
+    if (inst.enc != Enc::kVintrp)
       continue;
     const u32 w = inst.raw[0];
     if (((w >> 16) & 3) != 2)
@@ -507,6 +586,70 @@ void EmitVintrp(Translator& t, u32 w, StageContext& sc) {
   }
 }
 
+// v_interp_p1ll_f16 / v_interp_p2_f16 (Neo VOP3): src0 names the attribute
+// (bits 5:0), channel (7:6) and which half of the dword holds the f16 (8).
+// The parameter values come straight from the per-vertex inputs, so P0, P10
+// and P20 are the hardware's (differences rounded to f16 as LDS holds them),
+// and the i/j operands are whatever VGPRs the shader passes.
+void EmitNeoInterpF16(Translator& t, const Inst& inst, StageContext& sc) {
+  const u32 w = inst.raw[0], w1 = inst.raw[1];
+  if (!sc.is_ps) {
+    WarnUnsupported("vop3.interp_f16.outside-ps", inst.opcode, w, w1);
+    return;
+  }
+  const u32 vdst = w & 0xFF, attr = w1 & 0x3F, chan = (w1 >> 6) & 3;
+  const bool high = (w1 >> 8) & 1;
+  const u32 neg = (w1 >> 29) & 7, abs = (w >> 8) & 7;
+  const bool clamp = (w >> 11) & 1, dst_high = (w >> 15) & 1;
+  const Id var = PsPerVertexVar(t, sc, attr);
+  const Id p_in_f = t.m.TypePointer(spv::StorageClass::Input, t.t_f);
+  const auto half = [&](u32 vertex) {
+    Id bits = t.m.Bitcast(
+        t.t_u, t.m.Load(t.t_f, t.m.AccessChain(p_in_f, var,
+                                               {t.U32(vertex), t.U32(chan)})));
+    if (high)
+      bits = t.Shr(bits, t.U32(16));
+    return t.m.CompositeExtract(
+        t.t_f,
+        t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16,
+                    {t.And(bits, t.U32(0xFFFF))}),
+        0);
+  };
+  const auto to_half = [&](Id f) {
+    return t.And(t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16,
+                             {t.m.CompositeConstruct(t.t_v2, {f, t.F32(0.f)})}),
+                 t.U32(0xFFFF));
+  };
+  const auto round_half = [&](Id f) {
+    return t.m.CompositeExtract(
+        t.t_f, t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {to_half(f)}),
+        0);
+  };
+  const auto operand = [&](u32 i, u32 field) {
+    Id f = t.SrcF(field, inst.literal, false, abs & (1u << i));
+    return (neg & (1u << i)) ? t.FNeg(f) : f;
+  };
+  const Id p0 = half(0);
+  if (inst.opcode == 0x342) {
+    const Id p10 = round_half(t.FSub(half(1), p0));
+    Id r = t.FAdd(t.FMul(p10, operand(1, (w1 >> 9) & 0x1FF)), p0);
+    if (clamp)
+      r = t.FClamp01(r);
+    t.SetVgF(vdst, r);
+    return;
+  }
+  const Id p20 = round_half(t.FSub(half(2), p0));
+  Id r = t.FAdd(t.FMul(p20, operand(1, (w1 >> 9) & 0x1FF)),
+                operand(2, (w1 >> 18) & 0x1FF));
+  if (clamp)
+    r = t.FClamp01(r);
+  const Id bits = to_half(r);
+  const Id old = t.Vg(vdst);
+  t.SetVg(vdst, dst_high ? t.Or(t.And(old, t.U32(0xFFFF)),
+                                t.Shl(bits, t.U32(16)))
+                         : t.Or(t.And(old, t.U32(0xFFFF0000)), bits));
+}
+
 Id VsParamOut(Translator& t, StageContext& sc, u32 p) {
   auto it = sc.param_outs.find(p);
   if (it != sc.param_outs.end())
@@ -695,6 +838,105 @@ base::Vector<FetchAttr> ParseFetch(u64 fetch_addr) {
   return out;
 }
 
+void SetStatusBits(Translator& t, u32 mask, u32 value) {
+  const Id var = t.HwStateVar(t.status_var, 0);
+  t.StoreUncached(var, t.Or(t.And(t.m.Load(t.t_u, var), t.U32(~mask)),
+                            t.U32(value & mask)));
+}
+
+void EmitSopp(Translator& t, const Inst& inst, StageContext& sc) {
+  const u32 simm = inst.raw[0] & 0xFFFF;
+  switch (inst.opcode) {
+    case 0x0a:  // s_barrier; a graphics wave has no group to wait for
+      if (sc.is_cs)
+        t.m.EmitVoid(spv::Op::OpControlBarrier,
+                     {t.U32(2), t.U32(2), t.U32(0x108)});
+      break;
+    case 0x10:  // s_sendmsg
+    case 0x11:  // s_sendmsghalt
+      // Only the GS messages have a receiver here. MSG_INTERRUPT, MSG_SYSMSG,
+      // MSG_SAVEWAVE and a GS_DONE outside a GS reach the SPI / host, which
+      // takes no action we model; the halt of s_sendmsghalt is s_sethalt's.
+      if (sc.gs_input_verts && ((simm & 0xF) == 2 || (simm & 0xF) == 3))
+        EmitGsMessage(t, inst, sc);
+      break;
+    case 0x0d:  // s_sethalt: STATUS.HALT. No debugger ever resumes a halted
+                // wave here, so the wave carries on; s_getreg sees the bit.
+      SetStatusBits(t, 1u << 13, (simm & 1) << 13);
+      break;
+    case 0x0f:  // s_setprio: STATUS.USER_PRIO, only arbitration priority
+      SetStatusBits(t, 3u << 3, (simm & 3) << 3);
+      break;
+    case 0x00:  // s_nop
+    case 0x01:  // s_endpgm, s_branch and s_cbranch_*: lowered by the CFG
+    case 0x02:
+    case 0x04:
+    case 0x05:
+    case 0x06:
+    case 0x07:
+    case 0x08:
+    case 0x09:
+    case 0x0b:  // s_setkill: the KILL debug bit, nothing observes it here
+    case 0x0c:  // s_waitcnt: every memory op completes in order already
+    case 0x0e:  // s_sleep
+    case 0x12:  // s_trap: no trap handler is installed, the wave goes on
+    case 0x13:  // s_icache_inv
+    case 0x14:  // s_incperflevel
+    case 0x15:  // s_decperflevel
+    case 0x16:  // s_ttracedata: thread trace is off
+    case 0x17:  // s_cbranch_cdbg*: no debugger, so never taken
+    case 0x18:
+    case 0x19:
+    case 0x1a:
+      break;
+    default:
+      WarnUnsupported("sopp", inst.opcode, inst.raw[0], inst.raw[1]);
+      break;
+  }
+}
+
+// s_setpc / s_swappc / s_rfe whose target the CFG cannot place in this
+// program. The one that is expected is a VS calling its fetch shader through
+// user data: that shader's loads are translated from the fetch shader
+// itself (ParseFetch), so the call only leaves its return address.
+void EmitExternalTransfer(Translator& t, const Inst& inst, StageContext& sc) {
+  const u32 w = inst.raw[0];
+  const bool vs = !sc.is_ps && !sc.is_cs && !sc.gs_input_verts;
+  if (inst.opcode == 0x21 && vs) {
+    Id lo, hi;
+    CodeAddress(t, inst.pc + inst.size, &lo, &hi);
+    t.SetSdst((w >> 16) & 0x7F, 0, lo);
+    t.SetSdst((w >> 16) & 0x7F, 1, hi);
+    AuditInstTag("fetch-shader call");
+    return;
+  }
+  WarnUnsupported(inst.opcode == 0x21 ? "sop1.swappc.external-target"
+                                      : "sop1.setpc.external-target",
+                  inst.opcode, w);
+}
+
+// The VGPR writes of a load the renderer serves as a vertex input, at the
+// load's place in the program (its values were read at entry).
+void EmitVertexInputWrites(Translator& t, const Inst& inst, StageContext& sc) {
+  const auto it = sc.vfetch_writes.find(inst.pc);
+  if (it == sc.vfetch_writes.end())
+    return;
+  // Only the registers this load writes: the attribute's format may carry
+  // more components than the _x/_xy/_xyz form loads, and the registers past
+  // them hold the shader's own values here (at entry they were dead).
+  const u32 op = inst.enc == Enc::kMtbuf ? (inst.raw[0] >> 16) & 7
+                                         : (inst.raw[0] >> 18) & 0x7f;
+  // MTBUF and MUBUF 0-3 are _format_x.._xyzw; MUBUF 0x08-0x0f are the
+  // sub-dword and dword loads (0x0d x2, 0x0e x4, 0x0f x3).
+  u32 count = (op & 3) + 1;
+  if (inst.enc != Enc::kMtbuf && op >= 0x08)
+    count = op == 0x0d ? 2 : op == 0x0e ? 4 : op == 0x0f ? 3 : 1;
+  const u32 vdata = (inst.raw[1] >> 8) & 0xff;
+  for (const Translator::VgWrite& w : it->second)
+    if (w.reg >= vdata && w.reg < vdata + count)
+      t.SetVg(w.reg, w.value);
+}
+
 void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 w = inst.raw[0], w1 = inst.raw[1];
   if (sc.direct &&
@@ -704,20 +946,18 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
     return;
   if (inst.extension == InstExtension::kSdwa ||
       inst.extension == InstExtension::kDpp) {
-    WarnUnsupported(inst.extension == InstExtension::kSdwa ? "sdwa" : "dpp",
-                    inst.opcode, w, w1);
+    EmitSdwaDpp(t, inst, sc, &EmitInst);
     return;
   }
-  const bool uses_lds_direct =
-      ((inst.enc == Enc::kVop1 || inst.enc == Enc::kVop2 ||
-        inst.enc == Enc::kVopc) &&
-       (w & 0x1ff) == 254) ||
-      ((inst.enc == Enc::kVop3 || inst.enc == Enc::kVop3p) &&
-       ((w1 & 0x1ff) == 254 || ((w1 >> 9) & 0x1ff) == 254 ||
-        ((w1 >> 18) & 0x1ff) == 254));
-  if (uses_lds_direct) {
-    WarnUnsupported("lds_direct", inst.opcode, w, w1);
-    return;
+  OperandOverrideScope lds_direct(t);
+  if (UsesLdsDirect(inst)) {
+    // A pixel shader's LDS holds the SPI's attribute parameters, which the
+    // translator does not lay out.
+    if (sc.is_ps) {
+      WarnUnsupported("lds_direct.ps", inst.opcode, w, w1);
+      return;
+    }
+    t.OverrideOperand(254, LdsDirectValue(t, sc, inst.opcode));
   }
   const bool uses_neo_inline =
       ((inst.enc == Enc::kVop1 || inst.enc == Enc::kVop2 ||
@@ -742,10 +982,16 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
   }
   switch (inst.enc) {
     case Enc::kSop1:
-      EmitSop1(t, inst);
+      if (inst.opcode >= 0x20 && inst.opcode <= 0x22)
+        EmitExternalTransfer(t, inst, sc);
+      else
+        EmitSop1(t, inst);
       break;
     case Enc::kSop2:
-      EmitSop2(t, inst);
+      if (inst.opcode == 0x2b)
+        WarnUnsupported("sop2.g_fork.external-target", inst.opcode, w);
+      else
+        EmitSop2(t, inst);
       break;
     case Enc::kSopc:
       EmitSopc(t, inst);
@@ -754,23 +1000,11 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
       EmitSopk(t, inst);
       break;
     case Enc::kSopp:
-      if (inst.opcode == 0x0a && sc.is_cs) {
-        t.m.EmitVoid(spv::Op::OpControlBarrier,
-                     {t.U32(2), t.U32(2), t.U32(0x108)});
-      } else if (inst.opcode == 0x10 && sc.gs_input_verts) {
-        EmitGsMessage(t, inst, sc);
-      } else if (inst.opcode >= 0x16 && inst.opcode <= 0x19 &&
-                 static_cast<i16>(w & 0xffff) == 0) {
-      } else if (inst.opcode == 0x12) {
-        // s_trap: no trap handler is installed, so it never stops the wave.
-      } else if (inst.opcode != 0x00 && inst.opcode != 0x01 &&
-                 inst.opcode != 0x02 &&
-                 !(inst.opcode >= 0x04 && inst.opcode <= 0x0a) &&
-                 inst.opcode != 0x0c) {
-        WarnUnsupported("sopp", inst.opcode, w, w1);
-      }
+      EmitSopp(t, inst, sc);
       break;
     case Enc::kSmrd:
+      if (EmitSmrdMisc(t, inst))
+        break;
       if (sc.is_cs)
         EmitCsSmrd(t, inst, sc);
       else
@@ -780,30 +1014,11 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
       if (inst.isa == IsaMode::kNeo && EmitNeoVop1(t, inst))
         break;
       const u32 op = inst.opcode, vdst = (w >> 17) & 0xFF, src0 = w & 0x1FF;
-      if (const auto known = t.movrel_m0.find(inst.pc);
-          known != t.movrel_m0.end() && op >= 0x42 && op <= 0x44 &&
-          (op == 0x42 || src0 >= 256)) {
-        const auto& values = known->second;
-        const Id v = op == 0x42 ? t.SrcRaw(src0, inst.literal)
-                                : t.VgIndexed(src0 - 256, values);
-        if (op == 0x43)
-          t.SetVg(vdst, v);
-        else
-          t.SetVgIndexed(vdst, values, v);
+      const u32 f64_fields[3] = {src0, 0, 0};
+      if (EmitMovrel(t, inst.pc, op, vdst, src0, inst.literal) ||
+          EmitVopF64(t, 0x180 + op, vdst, f64_fields, inst.literal, 0, 0,
+                     false, 0, 106))
         break;
-      }
-      if (op == 0x42) {
-        t.SetVgRel(vdst, t.SrcRaw(src0, inst.literal));
-        break;
-      }
-      if ((op == 0x43 || op == 0x44) && src0 >= 256) {
-        const Id v = t.m.Load(t.t_u, t.VgRelPtr(src0 - 256));
-        if (op == 0x43)
-          t.SetVg(vdst, v);
-        else
-          t.SetVgRel(vdst, v);
-        break;
-      }
       EmitVop1(t, op, vdst, t.SrcF(src0, inst.literal));
       break;
     }
@@ -821,6 +1036,10 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
       break;
     }
     case Enc::kVop3: {
+      if (IsNeoInterpF16(inst)) {
+        EmitNeoInterpF16(t, inst, sc);
+        break;
+      }
       if (inst.isa == IsaMode::kNeo && EmitNeoVop3(t, inst))
         break;
       const u32 op = inst.opcode, vdst = w & 0xFF;
@@ -831,6 +1050,17 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
       const u32 s0 = w1 & 0x1FF, s1 = (w1 >> 9) & 0x1FF;
       const u32 s2 = (w1 >> 18) & 0x1FF, neg = (w1 >> 29) & 7;
       const u32 omod = (w1 >> 27) & 3;
+      const u32 fields[3] = {s0, s1, s2};
+      if (op < 0x100 && IsVopc64(op)) {
+        EmitVopc64(t, op, vdst, s0, s1, inst.literal, neg, abs);
+        break;
+      }
+      if ((op >= 0x1c2 && op <= 0x1c4 &&
+           EmitMovrel(t, inst.pc, op - 0x180, vdst, s0, inst.literal)) ||
+          EmitVopF64(t, op, vdst, fields, inst.literal, neg, abs, clamp, omod,
+                     sdst) ||
+          EmitVop3Sad(t, op, vdst, fields, inst.literal))
+        break;
       if ((op == 0x101 || op == 0x102) &&
           EmitLaneSpill(t, op - 0x100, vdst, s0, s1, inst.literal))
         break;
@@ -849,9 +1079,6 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
         if (neg & 1)
           source0 = t.FNeg(source0);
       }
-      if (op < 0x100 && IsVopc64(op) &&
-          (s0 >= 128 || s1 >= 128 || ((neg | abs) & 3)))
-        WarnUnsupported("vopc64.vop3-operand", op, w, w1);
       EmitVop3(t, op, vdst, source0, t.SrcRawHi(s0, inst.literal, op == 0x163),
                t.SrcF(s1, inst.literal, neg & 2, abs & 2),
                t.SrcF(s2, inst.literal, neg & 4, abs & 4),
@@ -869,9 +1096,10 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
       if (inst.isa == IsaMode::kNeo &&
           EmitNeoVopc(t, op, 106, src0, 256 + vsrc1, inst.literal))
         break;
-      if (IsVopc64(op) && src0 >= 128)
-        WarnUnsupported("vopc64.inline-or-literal-operand", op, w,
-                        inst.literal);
+      if (IsVopc64(op)) {
+        EmitVopc64(t, op, 106, src0, 256 + vsrc1, inst.literal, 0, 0);
+        break;
+      }
       EmitVopc(t, op, t.SrcF(src0, inst.literal),
                t.SrcF(256 + vsrc1, inst.literal), t.SrcRaw(src0, inst.literal),
                t.SrcRaw(256 + vsrc1, inst.literal), 106,
@@ -883,7 +1111,9 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
       EmitVintrp(t, w, sc);
       break;
     case Enc::kMubuf:
-      if (sc.gs_input_verts) {
+      if (((w >> 18) & 0x7F) == 0x70 || ((w >> 18) & 0x7F) == 0x71) {
+        EmitBufferCacheInvalidate(t);
+      } else if (sc.gs_input_verts) {
         EmitGsRingAccess(t, inst, sc);
       } else if (sc.es_ring && ((w >> 18) & 0x7F) >= 0x18 &&
                  ((w >> 18) & 0x7F) <= 0x1f) {
@@ -892,6 +1122,7 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
         EmitCsMubuf(t, inst, sc);
       } else if (!sc.is_ps && sc.direct_vfetch.count(inst.pc)) {
         AuditInstTag("vertex-input");
+        EmitVertexInputWrites(t, inst, sc);
       } else {
         EmitGfxMubuf(t, inst, sc);
       }
@@ -899,15 +1130,15 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
     case Enc::kMtbuf:
       if (sc.is_cs)
         EmitCsMtbuf(t, inst, sc);
-      else if (!sc.is_ps && sc.direct_vfetch.count(inst.pc))
+      else if (!sc.is_ps && sc.direct_vfetch.count(inst.pc)) {
         AuditInstTag("vertex-input");
+        EmitVertexInputWrites(t, inst, sc);
+      }
       else
         EmitGfxMtbuf(t, inst, sc);
       break;
     case Enc::kDs:
-      if (sc.is_cs && sc.gds_var && ((w >> 17) & 1)) {
-        EmitGdsCounter(t, inst, sc);
-      } else if (sc.is_cs || inst.opcode == 0x35) {
+      if (sc.is_cs || inst.opcode == 0x35) {
         EmitDs(t, inst, sc);
       } else if (sc.lds_var && DsGraphicsSupported(inst.opcode)) {
         if (!sc.ds_own_lane.count(inst.pc))
@@ -920,12 +1151,8 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
     case Enc::kMimg:
       if (sc.is_cs)
         EmitCsMimg(t, inst, sc);
-      else if (sc.is_ps)
-        EmitMimg(t, inst, sc);
-      else if (sc.mimg_plan && MimgNamesItsLod(inst.opcode))
-        EmitMimg(t, inst, sc);
       else
-        WarnUnsupported("mimg.vs", inst.opcode, w, w1);
+        EmitMimg(t, inst, sc);
       break;
     case Enc::kExp: {
       if (sc.is_cs) {
@@ -943,6 +1170,8 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
         if ((w & (1u << 12)) && sc.color_written_var)
           t.m.Store(sc.color_written_var,
                     t.SelectB(active, t.U32(1), t.U32(0)));
+        else if ((w & (1u << 11)) && sc.vm_export && sc.color_written_var)
+          t.m.Store(sc.color_written_var, t.U32(1));
         t.m.SelectionMerge(after_export);
         t.m.BranchConditional(active, export_block, after_export);
         t.m.OpenBlock(export_block);
@@ -1017,7 +1246,7 @@ void EmitInst(Translator& t, const Inst& inst, StageContext& sc) {
       break;
     }
     case Enc::kFlat:
-      WarnUnsupported("flat", inst.opcode, w, w1);
+      EmitFlat(t, inst, sc);
       break;
     case Enc::kUnknown:
       WarnUnsupported("encoding.unknown", 0, w, w1);
@@ -1053,13 +1282,47 @@ bool NeedsExecGuard(const Translator& t,
       return true;
     case Enc::kDs:
       return !((inst.raw[0] >> 17) & 1) && inst.opcode != 0x35 &&
-             inst.opcode != 178 && inst.opcode != 179;
+             inst.opcode != 178 && inst.opcode != 179 &&
+             !DsIsWaveLevel(inst.opcode);
+    default:
+      return false;
+  }
+}
+
+bool IsVectorInst(const Inst& inst) {
+  switch (inst.enc) {
+    case Enc::kVop1:
+    case Enc::kVop2:
+    case Enc::kVop3:
+    case Enc::kVopc:
+    case Enc::kVop3p:
+    case Enc::kVintrp:
+    case Enc::kDs:
+    case Enc::kMubuf:
+    case Enc::kMtbuf:
+    case Enc::kMimg:
+    case Enc::kFlat:
+      return true;
     default:
       return false;
   }
 }
 
 void EmitInstGuarded(Translator& t, const Inst& inst, StageContext& sc) {
+  if (t.vskip_possible && IsVectorInst(inst)) {
+    // MODE.VSKIP (s_setvskip) skips VALU, VMEM and LDS instructions.
+    const Id run = t.IsZero(t.And(t.Mode(), t.U32(1u << Translator::kModeVskip)));
+    const Id body = t.m.NewBlock(), merge = t.m.NewBlock();
+    t.m.SelectionMerge(merge);
+    t.m.BranchConditional(run, body, merge);
+    t.m.OpenBlock(body);
+    t.vskip_possible = false;
+    EmitInstGuarded(t, inst, sc);
+    t.vskip_possible = true;
+    t.m.Branch(merge);
+    t.m.OpenBlock(merge);
+    return;
+  }
   if (!NeedsExecGuard(t, inst, sc)) {
     EmitInst(t, inst, sc);
     return;
@@ -1123,9 +1386,10 @@ void ProbeVsCapture(Translator& t, const Inst& inst, StageContext& sc) {
   const auto to_wide = [&](Id v) {
     return t.m.Emit(spv::Op::OpUConvert, wide, {v});
   };
+  const Id active = t.LaneActive(t.Exec());
   const Id write = t.m.NewBlock(), done = t.m.NewBlock();
   t.m.SelectionMerge(done);
-  t.m.BranchConditional(t.LaneActive(t.Exec()), write, done);
+  t.m.BranchConditional(active, write, done);
   t.m.OpenBlock(write);
   const u32 vbits = VsProbeVertexBits();
   const Id instance = t.UMin(sc.vs_probe_instance,
@@ -1154,16 +1418,45 @@ void ProbeVsCapture(Translator& t, const Inst& inst, StageContext& sc) {
   // is a checksum over the others so a torn slot is detectable.
   Id words[7] = {sc.vs_probe_tag[0], sc.vs_probe_tag[1],
                  t.Or(t.U32(kVsProbeMark), sc.vs_probe_instance)};
+  u32 regs[4] = {kGcnVsVgpr, kGcnVsVgpr + 1, kGcnVsVgpr + 2, kGcnVsVgpr + 3};
+  if (const char* list = kGcnVsVgprList; list && *list) {
+    char* end = const_cast<char*>(list);
+    for (u32 i = 0; i < 4 && *end; i++) {
+      regs[i] = static_cast<u32>(std::strtoul(end, &end, 0));
+      while (*end == ',' || *end == ' ')
+        end++;
+    }
+  }
   for (u32 i = 0; i < 4; i++)
-    words[3 + i] = position ? t.Vg((inst.raw[1] >> (8 * i)) & 0xFF)
-                   : kGcnVsVgpr >= 1000 ? t.Sg(kGcnVsVgpr - 1000 + i)
-                                        : t.Vg(kGcnVsVgpr + i);
+    words[3 + i] = position          ? t.Vg((inst.raw[1] >> (8 * i)) & 0xFF)
+                   : regs[i] >= 1000 ? t.Sg(regs[i] - 1000)
+                                     : t.Vg(regs[i]);
+  Id claim_done = 0;
+  if (kGcnVsVgprFirst) {
+    // Claim the slot: the mark word goes from 0 to marked once per frame.
+    const Id at = t.m.Emit(
+        spv::Op::OpConvertUToPtr, u32_ptr,
+        {t.m.Emit(spv::Op::OpIAdd, wide, {base, to_wide(t.U32(2 * 4))})});
+    const Id old =
+        t.m.Emit(spv::Op::OpAtomicCompareExchange, t.t_u,
+                 {at, device, zero, zero, words[2], t.U32(0)});
+    const Id won = t.Eq(old, t.U32(0));
+    claim_done = t.m.NewBlock();
+    const Id claim = t.m.NewBlock();
+    t.m.SelectionMerge(claim_done);
+    t.m.BranchConditional(won, claim, claim_done);
+    t.m.OpenBlock(claim);
+  }
   Id check = t.And(sc.vs_probe_vertex, t.U32((1u << vbits) - 1));
   for (u32 i = 0; i < 7; i++) {
     put(i, words[i]);
     check = t.Add(t.Mul(check, t.U32(0x9E3779B1u)), words[i]);
   }
   put(7, check);
+  if (claim_done) {
+    t.m.Branch(claim_done);
+    t.m.OpenBlock(claim_done);
+  }
   t.m.Branch(done);
   t.m.OpenBlock(done);
 }
@@ -1199,6 +1492,32 @@ void EmitInstAudited(Translator& t,
   AuditInstEnd(index, static_cast<u32>(t.m.BodyWords() - before));
 }
 
+// A block terminator the CFG lowers itself. The SOPP branches stay out of
+// the audit as always; the SALU ones (a constant-target s_setpc, the
+// computed transfers) are recorded with what `emit` produced for them.
+template <typename EmitFn>
+void AuditBranchInst(Translator& t, const Inst& inst, u32 index, EmitFn emit) {
+  if (inst.enc == Enc::kSopp || !ShaderDebugEnabled()) {
+    emit();
+    return;
+  }
+  AuditInstBegin(index, inst.pc);
+  if (ShaderDumpEnabled()) {
+    if (!t.dbg_file)
+      t.dbg_file = t.m.String("gcn");
+    t.m.Line(t.dbg_file, inst.pc);
+  }
+  const size_t before = t.m.BodyWords();
+  emit();
+  if (t.m.BodyWords() == before)
+    AuditInstTag("jump to a constant code offset, lowered as a branch");
+  AuditInstEnd(index, static_cast<u32>(t.m.BodyWords() - before));
+}
+
+void AuditBranchInst(Translator& t, const Inst& inst, u32 index) {
+  AuditBranchInst(t, inst, index, [] {});
+}
+
 int BranchKind(const Inst& inst) {
   if (inst.enc != Enc::kSopp)
     return 0;
@@ -1224,10 +1543,341 @@ int BranchKind(const Inst& inst) {
   }
 }
 
+// Computed control flow, past BranchKind's SOPP kinds: s_setpc_b64 /
+// s_rfe_b64, s_swappc_b64, and the fork/join branch stack. A jump to a
+// constant offset from an s_getpc is an ordinary branch (kind 1); these
+// kinds pick their successor at run time, so only the dispatch loop lowers
+// them.
+constexpr int kFlowJump = 9, kFlowCall = 10, kFlowJoin = 11, kFlowGFork = 12,
+              kFlowIFork = 13;
+constexpr u32 kNoTarget = ~0u;
+
+struct Flow {
+  int kind = 0;
+  u32 target = kNoTarget;   // static successor (dword pc), when known
+  bool any_target = false;  // the successor can be any instruction
+};
+
+enum class CodePointer { kStatic, kReturn, kAny, kExternal };
+
+bool IsComputedFlowOp(const Inst& inst) {
+  return (inst.enc == Enc::kSop1 &&
+          (inst.opcode == 0x20 || inst.opcode == 0x21 || inst.opcode == 0x22 ||
+           inst.opcode == 0x32)) ||
+         (inst.enc == Enc::kSop2 && inst.opcode == 0x2b) ||
+         (inst.enc == Enc::kSopk && inst.opcode == 0x11);
+}
+
+// Conservatively: can `inst` write SGPR r?
+bool MayWriteSgpr(const Inst& inst, u32 r) {
+  const u32 w = inst.raw[0];
+  const auto in = [&](u32 first, u32 n) { return r >= first && r < first + n; };
+  switch (inst.enc) {
+    case Enc::kSop1:
+      if (inst.opcode == 0x30 || inst.opcode == 0x31)
+        return true;
+      return in((w >> 16) & 0x7F, 2);
+    case Enc::kSop2:
+      if (inst.opcode == 0x2b)
+        return r < 32 || in(126, 2);
+      return in((w >> 16) & 0x7F, 2);
+    case Enc::kSopk:
+      if (inst.opcode == 0x11)
+        return r < 32 || in(126, 2);
+      return in((w >> 16) & 0x7F, 2);
+    case Enc::kSmrd:
+      return in((w >> 15) & 0x7F, 16);
+    case Enc::kVopc:
+    case Enc::kVop3:
+    case Enc::kVop3p:
+      return true;
+    case Enc::kVop1:
+      return inst.opcode == 0x02 && in((w >> 17) & 0xFF, 1);
+    case Enc::kVop2:
+      return inst.opcode == 0x01 && in((w >> 17) & 0xFF, 1);
+    default:
+      return false;
+  }
+}
+
+// The SGPRs that can hold a value derived from this program's own code
+// address: what s_getpc / s_swappc write, then (to a fixed point) any SALU
+// result computed from one, and a lane read back (v_readlane /
+// v_readfirstlane) once one has been passed to a vector op, which is how a
+// spilled return address comes back. A jump-table target is often built in
+// another pair than the s_getpc result, so the writers of the jump's own
+// pair alone cannot tell code from user data.
+base::Vector<u8> CodeDerivedSgprs(const Program& program) {
+  base::Vector<u8> code(128, 0);
+  const auto sgpr = [&](u32 field) { return field <= 127 && code[field]; };
+  // A 64-bit source field names a pair; read both halves.
+  const auto reads = [&](u32 field) {
+    return sgpr(field) || (field < 127 && sgpr(field + 1));
+  };
+  bool lanes = false;
+  for (bool changed = true; changed;) {
+    changed = false;
+    const auto mark = [&](u32 first, u32 n) {
+      for (u32 i = first; i < first + n && i < 128; i++)
+        if (!code[i]) {
+          code[i] = 1;
+          changed = true;
+        }
+    };
+    for (const Inst& inst : program) {
+      const u32 w = inst.raw[0], op = inst.opcode, d = (w >> 16) & 0x7F;
+      switch (inst.enc) {
+        case Enc::kSop1:
+          if (op == 0x1f || op == 0x21)
+            mark(d, 2);
+          else if (op != 0x30 && op != 0x31 && reads(w & 0xFF))
+            mark(d, 2);
+          break;
+        case Enc::kSop2:
+          if (op != 0x2b && (reads(w & 0xFF) || reads((w >> 8) & 0xFF)))
+            mark(d, 2);
+          break;
+        case Enc::kSopk:
+          if (op >= 0x0f && op <= 0x10 && sgpr(d))  // s_addk / s_mulk
+            mark(d, 1);
+          break;
+        case Enc::kVop1:
+        case Enc::kVop2:
+        case Enc::kVopc:
+          if (!lanes && reads(w & 0x1FF)) {
+            lanes = true;
+            changed = true;
+          }
+          if (lanes && ((inst.enc == Enc::kVop1 && op == 0x02) ||
+                        (inst.enc == Enc::kVop2 && op == 0x01)))
+            mark((w >> 17) & 0xFF, 1);
+          break;
+        case Enc::kVop3: {
+          const u32 w1 = inst.raw[1];
+          if (!lanes && (reads(w1 & 0x1FF) || reads((w1 >> 9) & 0x1FF) ||
+                         reads((w1 >> 18) & 0x1FF))) {
+            lanes = true;
+            changed = true;
+          }
+          if (lanes && (op == 0x101 || op == 0x182))
+            mark(w & 0xFF, 1);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+  return code;
+}
+
+// Where the code address in the pair s[r:r+1] can point. Within the
+// straight run before `at` (no label in between) the getpc / add / addc
+// chain the compiler emits is folded to a constant code offset; otherwise a
+// pair only ever written by s_swappc is a return address, a pair the program
+// derives from s_getpc / s_swappc some other way can point anywhere in it,
+// and any other pair (user data, a loaded pointer) points outside it.
+CodePointer ResolveCodePointer(const Program& program,
+                               size_t at,
+                               u32 r,
+                               u32* target) {
+  if (r > 126)
+    return CodePointer::kExternal;
+  base::HashSet<u32> labels;
+  for (const Inst& inst : program) {
+    const bool sopp_branch = inst.enc == Enc::kSopp && BranchKind(inst) >= 1 &&
+                             BranchKind(inst) <= 7;
+    if (sopp_branch || (inst.enc == Enc::kSopk && inst.opcode == 0x11))
+      labels.insert(static_cast<u32>(static_cast<i32>(inst.pc + inst.size) +
+                                     static_cast<i16>(inst.raw[0] & 0xFFFF)));
+    if (inst.enc == Enc::kSop1 && inst.opcode == 0x21)
+      labels.insert(inst.pc + inst.size);
+  }
+  size_t start = at;
+  while (start > 0) {
+    const Inst& prev = program[start - 1];
+    if (BranchKind(prev) || IsComputedFlowOp(prev))
+      break;
+    start--;
+    if (labels.count(program[start].pc))
+      break;
+  }
+  // Abstract values: 1 constant, 2 low / 3 high half of (code base + v).
+  struct Value {
+    u8 kind = 0;
+    i64 v = 0;
+  };
+  Value s[128];
+  struct {
+    u8 kind = 0;  // 1 carry, 2 borrow, of the low half (code base + o) +- k
+    i64 o = 0, k = 0;
+  } scc;
+  const auto src = [&](u32 field, u32 literal) -> Value {
+    if (field <= 127)
+      return s[field];
+    if (field >= 128 && field <= 192)
+      return {1, field - 128};
+    if (field >= 193 && field <= 208)
+      return {1, static_cast<i64>(static_cast<u32>(-static_cast<i32>(field - 192)))};
+    if (field == 255)
+      return {1, literal};
+    return {};
+  };
+  for (size_t i = start; i < at; i++) {
+    const Inst& inst = program[i];
+    const u32 w = inst.raw[0], op = inst.opcode;
+    const u32 d = (w >> 16) & 0x7F;
+    if (inst.enc == Enc::kSop1 && op == 0x1f && d < 127) {
+      const i64 next = static_cast<i64>(inst.pc + inst.size) * 4;
+      s[d] = {2, next};
+      s[d + 1] = {3, next};
+      continue;
+    }
+    if (inst.enc == Enc::kSop1 && op == 0x03) {
+      s[d] = src(w & 0xFF, inst.literal);
+      continue;
+    }
+    if (inst.enc == Enc::kSop1 && op == 0x04 && d < 127) {
+      const u32 f = w & 0xFF;
+      s[d] = src(f, inst.literal);
+      s[d + 1] = f <= 126 ? s[f + 1] : Value{};
+      continue;
+    }
+    if (inst.enc == Enc::kSopk && op == 0x00) {
+      s[d] = {1, static_cast<u32>(static_cast<i32>(static_cast<i16>(w)))};
+      continue;
+    }
+    if (inst.enc == Enc::kSop2 && op <= 0x05) {
+      Value x = src(w & 0xFF, inst.literal);
+      Value y = src((w >> 8) & 0xFF, inst.literal);
+      const bool sub = op == 0x01 || op == 0x03 || op == 0x05;
+      if (!sub && x.kind == 1)
+        base::Swap(x, y);
+      Value out;
+      const u64 k = static_cast<u64>(y.v) & 0xFFFFFFFFu;
+      if (y.kind == 1 && x.kind == 2 && op <= 0x03) {
+        out = {2, sub ? x.v - static_cast<i64>(k) : x.v + static_cast<i64>(k)};
+        scc = {static_cast<u8>(op <= 0x01 ? (sub ? 2 : 1) : 0), x.v,
+               static_cast<i64>(k)};
+      } else if (y.kind == 1 && x.kind == 3 && op >= 0x04 &&
+                 scc.kind == (sub ? 2 : 1) && scc.o == x.v) {
+        const u64 wide = (k << 32) | static_cast<u64>(scc.k);
+        out = {3, static_cast<i64>(sub ? static_cast<u64>(x.v) - wide
+                                       : static_cast<u64>(x.v) + wide)};
+        scc = {};
+      } else {
+        scc = {};
+      }
+      s[d] = out;
+      continue;
+    }
+    if (inst.enc == Enc::kSop1 || inst.enc == Enc::kSop2 ||
+        inst.enc == Enc::kSopk || inst.enc == Enc::kSopc)
+      scc = {};
+    for (u32 x = 0; x < 128; x++)
+      if (MayWriteSgpr(inst, x))
+        s[x] = {};
+  }
+  if (s[r].kind == 2 && s[r + 1].kind == 3 &&
+      static_cast<u32>(s[r].v) == static_cast<u32>(s[r + 1].v)) {
+    const i64 off = s[r + 1].v;
+    const u32 max_pc =
+        program.empty() ? 0 : program.back().pc + program.back().size;
+    if (off < 0 || (off & 3) || off / 4 >= max_pc)
+      return CodePointer::kExternal;
+    *target = static_cast<u32>(off / 4);
+    return CodePointer::kStatic;
+  }
+  // Global: who writes the pair?
+  struct Origin {
+    bool code = false, return_only = true;
+  };
+  const auto origin = [&](auto&& self, u32 p, u32 depth) -> Origin {
+    Origin o;
+    for (const Inst& inst : program) {
+      if (!MayWriteSgpr(inst, p) && !MayWriteSgpr(inst, p + 1))
+        continue;
+      const u32 w = inst.raw[0], d = (w >> 16) & 0x7F;
+      if (inst.enc == Enc::kSop1 && inst.opcode == 0x21 && d == p) {
+        o.code = true;
+      } else if (inst.enc == Enc::kSop1 && inst.opcode == 0x1f && d == p) {
+        o.code = true;
+        o.return_only = false;
+      } else if (inst.enc == Enc::kSop1 && inst.opcode == 0x04 && d == p &&
+                 (w & 0xFF) <= 126 && (w & 0xFF) != p && depth < 4) {
+        const Origin from = self(self, w & 0xFF, depth + 1);
+        o.code |= from.code;
+        o.return_only &= from.return_only && from.code;
+      } else {
+        o.return_only = false;
+      }
+    }
+    return o;
+  };
+  const base::Vector<u8> code = CodeDerivedSgprs(program);
+  if (!code[r] && !code[r + 1])
+    return CodePointer::kExternal;
+  const Origin o = origin(origin, r, 0);
+  return o.code && o.return_only ? CodePointer::kReturn : CodePointer::kAny;
+}
+
+Flow FlowOf(const Program& program, const Inst& inst) {
+  Flow f;
+  const u32 w = inst.raw[0];
+  const auto simm_target = [&] {
+    return static_cast<u32>(static_cast<i32>(inst.pc + inst.size) +
+                            static_cast<i16>(w & 0xFFFF));
+  };
+  if (inst.enc == Enc::kSopp) {
+    f.kind = BranchKind(inst);
+    if (f.kind >= 1 && f.kind <= 7)
+      f.target = simm_target();
+    return f;
+  }
+  if (inst.enc == Enc::kSopk && inst.opcode == 0x11) {
+    f.kind = kFlowIFork;
+    f.target = simm_target();
+    return f;
+  }
+  if (inst.enc == Enc::kSop1 && inst.opcode == 0x32) {
+    f.kind = kFlowJoin;
+    return f;
+  }
+  const bool fork = inst.enc == Enc::kSop2 && inst.opcode == 0x2b;
+  const bool jump = inst.enc == Enc::kSop1 &&
+                    (inst.opcode == 0x20 || inst.opcode == 0x22);
+  const bool call = inst.enc == Enc::kSop1 && inst.opcode == 0x21;
+  if (!fork && !jump && !call)
+    return f;
+  const size_t at = static_cast<size_t>(&inst - program.data());
+  if (at >= program.size())
+    return f;
+  u32 target = kNoTarget;
+  const CodePointer cp = ResolveCodePointer(
+      program, at, fork ? (w >> 8) & 0xFF : w & 0xFF, &target);
+  if (cp == CodePointer::kExternal)
+    return f;
+  f.kind = fork ? kFlowGFork : call ? kFlowCall : kFlowJump;
+  if (cp == CodePointer::kStatic) {
+    f.target = target;
+    if (jump)
+      f.kind = 1;  // a plain branch
+  } else {
+    f.any_target = cp == CodePointer::kAny || fork;
+  }
+  return f;
+}
+
+int FlowKind(const Program& program, const Inst& inst) {
+  if (!IsComputedFlowOp(inst))
+    return BranchKind(inst);
+  return FlowOf(program, inst).kind;
+}
+
 bool HasControlFlow(const Program& program) {
-  return base::AnyOf(program.begin(), program.end(), [](const Inst& inst) {
-    const int k = BranchKind(inst);
-    return k >= 1 && k <= 7;
+  return base::AnyOf(program.begin(), program.end(), [&](const Inst& inst) {
+    const int k = FlowKind(program, inst);
+    return k != 0 && k != 8;
   });
 }
 
@@ -1272,17 +1922,22 @@ u32 BranchInverts(int kind) {
 
 base::Vector<u32> BlockStarts(const Program& program, u32 max_pc) {
   base::Vector<u32> leaders{0};
+  bool any_target = false;
   for (const Inst& inst : program) {
-    const int k = BranchKind(inst);
-    if (k == 0)
+    if (!BranchKind(inst) && !IsComputedFlowOp(inst))
+      continue;
+    const Flow f = FlowOf(program, inst);
+    if (f.kind == 0)
       continue;
     leaders.push_back(inst.pc + inst.size);
-    if (k >= 1 && k <= 7) {
-      const i32 simm = static_cast<i16>(inst.raw[0] & 0xFFFF);
-      leaders.push_back(static_cast<u32>(static_cast<i32>(inst.pc) +
-                                         static_cast<i32>(inst.size) + simm));
-    }
+    if (f.target != kNoTarget)
+      leaders.push_back(f.target);
+    any_target |= f.any_target;
   }
+  // A computed jump that can land anywhere makes every instruction a block.
+  if (any_target)
+    for (const Inst& inst : program)
+      leaders.push_back(inst.pc);
   base::Sort(leaders.begin(), leaders.end());
   leaders.erase(base::Unique(leaders.begin(), leaders.end()), leaders.end());
   base::Vector<u32> starts;
@@ -1292,24 +1947,17 @@ base::Vector<u32> BlockStarts(const Program& program, u32 max_pc) {
   return starts;
 }
 
-bool IsLdsReturningAtomic(u32 op) {
-  return (op >= 0x20 && op <= 0x34) || (op >= 0x60 && op <= 0x73);
-}
-
 bool IsLdsRead(const Inst& inst) {
-  if (inst.enc != Enc::kDs)
-    return false;
-  const u32 op = inst.opcode;
-  return IsLdsReturningAtomic(op) || (op >= 0x36 && op <= 0x3c) ||
-         (op >= 0x76 && op <= 0x78);
+  // A VALU operand of LDS_DIRECT (254) reads LDS too: barrier planning must
+  // order it after the group's writes.
+  return (inst.enc == Enc::kDs && !((inst.raw[0] >> 17) & 1) &&
+          DsReadsLds(inst.opcode)) ||
+         UsesLdsDirect(inst);
 }
 
 bool IsLdsWrite(const Inst& inst) {
-  if (inst.enc != Enc::kDs)
-    return false;
-  const u32 op = inst.opcode;
-  return IsLdsReturningAtomic(op) || op <= 0x13 || op == 0x1e || op == 0x1f ||
-         (op >= 0x40 && op <= 0x53);
+  return inst.enc == Enc::kDs && !((inst.raw[0] >> 17) & 1) &&
+         DsWritesLds(inst.opcode);
 }
 
 enum class VccState : u8 {
@@ -1331,17 +1979,10 @@ void VgprWrites(const Inst& in, u32& first, u32& count) {
       first = (w >> 18) & 0xFF;
       count = 1;
       break;
-    case Enc::kDs: {
-      const u32 op = in.opcode;
+    case Enc::kDs:
       first = (w1 >> 24) & 0xFF;
-      if (op == 54 || op == 0x35 || op == 0x20)
-        count = 1;
-      else if (op == 55 || op == 56 || op == 118)
-        count = 2;
-      else if (op == 119)
-        count = 4;
+      count = DsReturnDwords(in.opcode);
       break;
-    }
     case Enc::kMubuf: {
       const u32 op = (w >> 18) & 0x7F;
       first = (w1 >> 8) & 0xFF;
@@ -1355,9 +1996,9 @@ void VgprWrites(const Inst& in, u32& first, u32& count) {
         count = 4;
       else if (op == 0x0f)
         count = 3;
-      else if (((op >= 0x30 && op <= 0x3f) || (op >= 0x50 && op <= 0x5f)) &&
+      else if (((op >= 0x30 && op <= 0x40) || (op >= 0x50 && op <= 0x60)) &&
                ((w >> 14) & 1))
-        count = 1;
+        count = op >= 0x50 ? 2 : 1;
       break;
     }
     case Enc::kMtbuf: {
@@ -1370,18 +2011,29 @@ void VgprWrites(const Inst& in, u32& first, u32& count) {
     case Enc::kMimg: {
       const u32 op = (w >> 18) & 0x7F;
       first = (w1 >> 8) & 0xFF;
-      if (op == 0x08 || op == 0x09)
+      if (MimgIsStore(op))
         break;
-      const u32 dmask = (w >> 8) & 0xF;
-      for (u32 b = 0; b < 4; b++)
-        count += (dmask >> b) & 1;
+      if (MimgIsAtomic(op)) {
+        count = (w >> 13) & 1;  // GLC returns the old value
+      } else if (DecodeMimgForm(op).gather) {
+        count = 4;
+      } else {
+        const u32 dmask = (w >> 8) & 0xF;
+        for (u32 b = 0; b < 4; b++)
+          count += (dmask >> b) & 1;
+      }
+      if (count && ((w >> 16) & 3))  // TFE / LWE status dword
+        count++;
       break;
     }
     case Enc::kFlat: {
       const u32 op = (w >> 18) & 0x7F;
       first = (w1 >> 24) & 0xFF;
-      if (op >= 0x10 && op <= 0x17)
-        count = op == 0x15 ? 2 : op == 0x16 ? 4 : op == 0x17 ? 3 : 1;
+      if (op >= 0x08 && op <= 0x0f)
+        count = op == 0x0d ? 2 : op == 0x0e ? 4 : op == 0x0f ? 3 : 1;
+      else if (((op >= 0x30 && op <= 0x40) || (op >= 0x50 && op <= 0x60)) &&
+               ((w >> 16) & 1))
+        count = op >= 0x50 ? 2 : 1;
       break;
     }
     default:
@@ -1405,7 +2057,7 @@ base::Vector<u8> ProvenUniformReadFirstLane(const Program& program,
       const Inst& in = program[i];
       if (reachable && !reachable[i])
         continue;
-      if (BranchKind(in) != 0) {
+      if (FlowKind(program, in) != 0) {
         vcc = VccState::kVaries;
         block_pc = in.pc;
         continue;
@@ -1528,7 +2180,7 @@ base::Vector<u8> ProvenUniformReadFirstLane(const Program& program,
     const Inst& in = program[i];
     if (reachable && !reachable[i])
       continue;
-    if (BranchKind(in) != 0) {
+    if (FlowKind(program, in) != 0) {
       vcc = VccState::kVaries;
       continue;
     }
@@ -1581,10 +2233,15 @@ WaveAccess MemoryAccess(const Inst& inst) {
     }
     case Enc::kMimg: {
       const u32 op = (w >> 18) & 0x7F;
-      if (op == 0x0e)
+      if (op == 0x0e || op == 0x60)
         return {};
-      const bool store = op == 0x08 || op == 0x09;
-      return {!store, store};
+      const bool store = MimgIsStore(op);
+      const bool atomic = MimgIsAtomic(op);
+      return {!store, store || atomic};
+    }
+    case Enc::kFlat: {
+      const u32 op = (w >> 18) & 0x7F;
+      return {op < 0x18 || op >= 0x30, op >= 0x18};
     }
     default:
       return {};
@@ -1771,13 +2428,15 @@ bool Structurizer::Plan() {
           (reachable_ && !reachable_[i]))
         continue;
       blk.size++;
-      const int k = BranchKind(inst);
+      const int k = FlowKind(program_, inst);
       if (!k)
         continue;
+      // A successor picked at run time needs the dispatch loop.
+      if (k >= kFlowJump)
+        return false;
       blk.kind = k;
-      const i32 simm = static_cast<i16>(inst.raw[0] & 0xFFFF);
-      const u32 target = block_of(static_cast<u32>(
-          static_cast<i32>(inst.pc) + static_cast<i32>(inst.size) + simm));
+      const u32 target =
+          k == 8 ? n_ : block_of(FlowOf(program_, inst).target);
       if (k == 8) {
         blk.succ[0] = n_;
       } else if (k == 1) {
@@ -2086,8 +2745,10 @@ void Structurizer::EmitCode(u32 b) {
     if (inst.pc < blk.lo || inst.pc >= blk.hi ||
         (reachable_ && !reachable_[i]))
       continue;
-    if (BranchKind(inst))
+    if (FlowKind(program_, inst)) {
+      AuditBranchInst(t_, inst, i);
       break;
+    }
     EmitInstAudited(t_, inst, i, sc_);
   }
 }
@@ -2234,10 +2895,209 @@ void Structurizer::Emit() {
   Seq(0, Exit(), kNone, false);
 }
 
+// The dispatch loop's computed transfers. A guest code address selects the
+// block that starts there through a table over every dword of the program;
+// an address outside the program, or not at a block start, ends the shader
+// (the hardware would run code we never saw).
+class ComputedFlow {
+ public:
+  ComputedFlow(Translator& t,
+               const base::Vector<u32>& starts,
+               u32 max_pc,
+               u32 exit_state)
+      : t_(t), starts_(starts), max_pc_(max_pc), exit_(exit_state) {}
+
+  Id StateAt(Id lo, Id hi) {
+    if (!max_pc_)
+      return t_.U32(exit_);
+    if (!table_) {
+      base::Vector<Id> states(max_pc_, t_.U32(exit_));
+      for (u32 b = 0; b < starts_.size(); b++)
+        states[starts_[b]] = t_.U32(b);
+      const Id type = t_.m.TypeArray(t_.t_u, max_pc_);
+      table_ = t_.m.Variable(t_.m.TypePointer(spv::StorageClass::Private, type),
+                             spv::StorageClass::Private,
+                             t_.m.ConstComposite(type, states));
+      t_.m.Name(table_, "block_at_pc");
+    }
+    Id base_lo, base_hi;
+    CodeAddress(t_, 0, &base_lo, &base_hi);
+    const Id off = t_.Sub(lo, base_lo);
+    const Id borrow = t_.SelectB(t_.Ult(lo, base_lo), t_.U32(1), t_.U32(0));
+    const Id off_hi = t_.Sub(t_.Sub(hi, base_hi), borrow);
+    const Id inside =
+        t_.LAnd(t_.LAnd(t_.IsZero(off_hi), t_.IsZero(t_.And(off, t_.U32(3)))),
+                t_.Ult(off, t_.U32(max_pc_ * 4)));
+    const Id index = t_.UMin(t_.Shr(off, t_.U32(2)), t_.U32(max_pc_ - 1));
+    const Id state =
+        t_.m.Load(t_.t_u, t_.m.AccessChain(t_.p_priv_u, table_, {index}));
+    return t_.SelectB(inside, state, t_.U32(exit_));
+  }
+
+  // Emits `inst` (kind >= kFlowJump) and returns its successor state.
+  // `taken` is the block of a static target, `fall` the next block.
+  Id Emit(const Inst& inst, const Flow& f, u32 taken, u32 fall) {
+    const u32 w = inst.raw[0];
+    switch (f.kind) {
+      case kFlowJump: {
+        const u32 r = w & 0xFF;
+        return StateAt(t_.Sg(r), t_.Sg(r + 1));
+      }
+      case kFlowCall: {
+        const u32 r = w & 0xFF, sdst = (w >> 16) & 0x7F;
+        const Id lo = t_.Sg(r), hi = t_.Sg(r + 1);
+        const Id next =
+            f.target != kNoTarget ? t_.U32(taken) : StateAt(lo, hi);
+        Id ret_lo, ret_hi;
+        CodeAddress(t_, inst.pc + inst.size, &ret_lo, &ret_hi);
+        t_.SetSdst(sdst, 0, ret_lo);
+        t_.SetSdst(sdst, 1, ret_hi);
+        return next;
+      }
+      case kFlowJoin:
+        return Join(inst, fall);
+      default:
+        return Fork(inst, f, taken, fall);
+    }
+  }
+
+ private:
+  // Branch stack entry k (CSP = k) lives in s[4k : 4k+3]: the saved EXEC
+  // in the low pair, the resume address in the high one ({PC, EXEC} in the
+  // ISA's notation).
+  Id StackWord(Id csp, u32 word) {
+    Id v = t_.Sg(word);
+    for (u32 k = 1; k < 8; k++)
+      v = t_.SelectB(t_.Eq(csp, t_.U32(k)), t_.Sg(4 * k + word), v);
+    return v;
+  }
+
+  Id Csp(Id mode) {
+    return t_.And(t_.Shr(mode, t_.U32(Translator::kModeCspShift)), t_.U32(7));
+  }
+  Id WithCsp(Id mode, Id csp) {
+    return t_.Or(t_.And(mode, t_.U32(~(7u << Translator::kModeCspShift))),
+                 t_.Shl(t_.And(csp, t_.U32(7)),
+                        t_.U32(Translator::kModeCspShift)));
+  }
+
+  // s_cbranch_join S0: at the saved depth, fall through; otherwise pop the
+  // other side of the fork and resume it with its EXEC.
+  Id Join(const Inst& inst, u32 fall) {
+    const Id saved = t_.SrcRaw(inst.raw[0] & 0xFF, inst.literal);
+    const Id mode = t_.Mode();
+    const Id csp = Csp(mode);
+    const Id stay = t_.Eq(csp, saved);
+    const Id top = t_.And(t_.Sub(csp, t_.U32(1)), t_.U32(7));
+    const Id exec_lo = StackWord(top, 0), exec_hi = StackWord(top, 1);
+    const Id pc_lo = StackWord(top, 2), pc_hi = StackWord(top, 3);
+    const Id next =
+        t_.SelectB(stay, t_.U32(fall), StateAt(pc_lo, pc_hi));
+    t_.SetSg(126, t_.SelectB(stay, t_.Sg(126), exec_lo));
+    t_.SetSg(127, t_.SelectB(stay, t_.Sg(127), exec_hi));
+    t_.SetMode(t_.SelectB(stay, mode, WithCsp(mode, top)));
+    return next;
+  }
+
+  // s_cbranch_g_fork / s_cbranch_i_fork: the lanes passing the mask take
+  // the target, the rest fall through. When they split, the side with fewer
+  // lanes runs first and the other is pushed for the matching join.
+  Id Fork(const Inst& inst, const Flow& f, u32 taken, u32 fall) {
+    const u32 w = inst.raw[0];
+    const bool immediate = f.kind == kFlowIFork;
+    const u32 mask_reg = immediate ? (w >> 16) & 0x7F : w & 0xFF;
+    const Id m_lo = t_.SrcRaw(mask_reg, inst.literal);
+    const Id m_hi = t_.SrcRawHi(mask_reg, inst.literal, false);
+    Id target_lo, target_hi, target_state;
+    if (immediate) {
+      CodeAddress(t_, f.target, &target_lo, &target_hi);
+      target_state = t_.U32(taken);
+    } else {
+      const u32 r = (w >> 8) & 0xFF;
+      target_lo = t_.Sg(r);
+      target_hi = t_.Sg(r + 1);
+      target_state =
+          f.target != kNoTarget ? t_.U32(taken) : StateAt(target_lo, target_hi);
+    }
+    Id fall_lo, fall_hi;
+    CodeAddress(t_, inst.pc + inst.size, &fall_lo, &fall_hi);
+    const Id exec_lo = t_.Sg(126), exec_hi = t_.Sg(127);
+    const Id pass_lo = t_.And(m_lo, exec_lo), pass_hi = t_.And(m_hi, exec_hi);
+    const Id fail_lo = t_.And(t_.Not(m_lo), exec_lo);
+    const Id fail_hi = t_.And(t_.Not(m_hi), exec_hi);
+    const Id all_pass =
+        t_.LAnd(t_.Eq(pass_lo, exec_lo), t_.Eq(pass_hi, exec_hi));
+    const Id all_fail =
+        t_.LAnd(t_.Eq(fail_lo, exec_lo), t_.Eq(fail_hi, exec_hi));
+    const Id n_pass = t_.Add(t_.PopCount(pass_lo), t_.PopCount(pass_hi));
+    const Id n_fail = t_.Add(t_.PopCount(fail_lo), t_.PopCount(fail_hi));
+    const Id fail_first = t_.Ult(n_fail, n_pass);
+    const Id split = t_.LAnd(t_.m.Emit(spv::Op::OpLogicalNot, t_.t_bool,
+                                       {all_pass}),
+                             t_.m.Emit(spv::Op::OpLogicalNot, t_.t_bool,
+                                       {all_fail}));
+    const Id go = t_.m.Emit(
+        spv::Op::OpLogicalOr, t_.t_bool,
+        {all_pass, t_.LAnd(split, t_.m.Emit(spv::Op::OpLogicalNot, t_.t_bool,
+                                            {fail_first}))});
+    const Id next = t_.SelectB(go, target_state, t_.U32(fall));
+    const Id push[4] = {t_.SelectB(fail_first, pass_lo, fail_lo),
+                        t_.SelectB(fail_first, pass_hi, fail_hi),
+                        t_.SelectB(fail_first, target_lo, fall_lo),
+                        t_.SelectB(fail_first, target_hi, fall_hi)};
+    const Id new_lo = t_.SelectB(split, t_.SelectB(fail_first, fail_lo, pass_lo),
+                                 exec_lo);
+    const Id new_hi = t_.SelectB(split, t_.SelectB(fail_first, fail_hi, pass_hi),
+                                 exec_hi);
+    const Id mode = t_.Mode();
+    const Id csp = Csp(mode);
+    Id slots[32];
+    for (u32 k = 0; k < 8; k++) {
+      const Id here = t_.LAnd(split, t_.Eq(csp, t_.U32(k)));
+      for (u32 j = 0; j < 4; j++)
+        slots[4 * k + j] = t_.SelectB(here, push[j], t_.Sg(4 * k + j));
+    }
+    for (u32 i = 0; i < 32; i++)
+      t_.SetSg(i, slots[i]);
+    t_.SetSg(126, new_lo);
+    t_.SetSg(127, new_hi);
+    t_.SetMode(t_.SelectB(split, WithCsp(mode, t_.Add(csp, t_.U32(1))), mode));
+    return next;
+  }
+
+  Translator& t_;
+  const base::Vector<u32>& starts_;
+  u32 max_pc_, exit_;
+  Id table_ = 0;
+};
+
+void PrepareScalarState(Translator& t,
+                        const Program& program,
+                        const u8* reachable,
+                        const StageContext& sc) {
+  t.lds_alloc_dwords = sc.lds_dwords;
+  for (u32 i = 0; i < program.size(); i++) {
+    const Inst& inst = program[i];
+    if (reachable && !reachable[i])
+      continue;
+    if (inst.enc == Enc::kSopc && inst.opcode == 0x10)
+      t.vskip_possible = true;
+    if (inst.enc == Enc::kSopk &&
+        (inst.opcode == 0x13 || inst.opcode == 0x15)) {
+      const u32 simm = inst.raw[0] & 0xFFFF;
+      const u32 offset = (simm >> 6) & 0x1F, size = ((simm >> 11) & 0x1F) + 1;
+      if ((simm & 0x3F) == 1 && offset <= Translator::kModeVskip &&
+          offset + size > Translator::kModeVskip)
+        t.vskip_possible = true;
+    }
+  }
+}
+
 void EmitCfg(Translator& t,
              const Program& program,
              StageContext& sc,
              const u8* reachable = nullptr) {
+  PrepareScalarState(t, program, reachable, sc);
   if (kStructuredCfg) {
     Structurizer structured(t, program, sc, reachable);
     if (structured.Plan()) {
@@ -2301,6 +3161,18 @@ void EmitCfg(Translator& t,
     t.m.Store(br_taken, t.U32(taken_state));
     t.m.Store(br_fall, t.U32(fall_state));
   };
+  // A successor computed per invocation: lock-step has nothing to vote on.
+  const auto set_next_id = [&](Id state) {
+    if (!lockstep) {
+      t.SetStateId(state);
+      return;
+    }
+    t.m.Store(br_raw, t.U32(0));
+    t.m.Store(br_invert, t.U32(0));
+    t.m.Store(br_taken, state);
+    t.m.Store(br_fall, state);
+  };
+  ComputedFlow computed(t, starts, max_pc, kExit);
 
   t.SetState(0);
   t.m.Branch(header);
@@ -2367,23 +3239,24 @@ void EmitCfg(Translator& t,
         continue;
       if (reachable && !reachable[inst_idx])
         continue;
-      const int k = BranchKind(inst);
+      const int k = FlowKind(program, inst);
       if (k == 0) {
         EmitInstAudited(t, inst, inst_idx, sc);
         continue;
       }
+      const Flow f = FlowOf(program, inst);
       const u32 fall = (bi + 1 < num_blocks) ? bi + 1 : kExit;
+      const u32 target = f.target != kNoTarget ? block_of(f.target) : kExit;
       if (k == 8) {
         set_next(kExit, kExit, 0, 0);
       } else if (k == 1) {
-        const i32 simm = static_cast<i16>(inst.raw[0] & 0xFFFF);
-        const u32 target = block_of(static_cast<u32>(
-            static_cast<i32>(inst.pc) + static_cast<i32>(inst.size) + simm));
+        AuditBranchInst(t, inst, inst_idx);
         set_next(target, target, 0, 0);
+      } else if (k >= kFlowJump) {
+        AuditBranchInst(t, inst, inst_idx, [&] {
+          set_next_id(computed.Emit(inst, f, target, fall));
+        });
       } else {
-        const i32 simm = static_cast<i16>(inst.raw[0] & 0xFFFF);
-        const u32 target = block_of(static_cast<u32>(
-            static_cast<i32>(inst.pc) + static_cast<i32>(inst.size) + simm));
         set_next(target, fall, BranchRaw(t, k), BranchInverts(k));
       }
       terminated = true;
@@ -2411,6 +3284,7 @@ void EmitBody(Translator& t,
               const Program& program,
               StageContext& sc,
               const u8* reachable) {
+  PrepareScalarState(t, program, reachable, sc);
   t.SeedExec();
   t.predicate_vector = !(kGpuVsNoPred && !sc.is_ps && !sc.is_cs);
   if (ForceCfg() || HasControlFlow(program)) {
@@ -2430,10 +3304,12 @@ void EmitBody(Translator& t,
 
 }  // namespace
 
+// ds_swizzle and DPP read lanes of the host subgroup.
 bool UsesDsSwizzle(const Program& program, const u8* reachable) {
   for (u32 i = 0; i < program.size(); i++)
-    if ((!reachable || reachable[i]) && program[i].enc == Enc::kDs &&
-        program[i].opcode == 0x35)
+    if ((!reachable || reachable[i]) &&
+        ((program[i].enc == Enc::kDs && program[i].opcode == 0x35) ||
+         program[i].extension == InstExtension::kDpp))
       return true;
   return false;
 }
@@ -2575,6 +3451,44 @@ bool MayWriteV0(const Inst& inst) {
   return first == 0;
 }
 
+namespace {
+// Whether reachable code of `program` runs FLAT, and whether it writes.
+void ScanFlat(const Program& program, bool& uses, bool& writes) {
+  if (program.empty())
+    return;
+  const base::Vector<u8> reachable = ComputeReachability(program);
+  for (u32 i = 0; i < program.size(); i++)
+    if (reachable[i] && program[i].enc == Enc::kFlat) {
+      uses = true;
+      writes |= FlatWrites(program[i].opcode);
+    }
+}
+
+// FLAT in a graphics stage reaches guest memory through the draw's address
+// map, the raw buffer binding the stages share. Declared before main, apart
+// from the direct-mode map a stage's loads may already translate through.
+void DeclareGfxGuestMemory(Translator& t,
+                           StageContext& sc,
+                           const Program& program,
+                           const Recompiled& r) {
+  bool uses = false, writes = false;
+  ScanFlat(program, uses, writes);
+  if (!uses || r.guest_memory_binding < 0)
+    return;
+  const Id table = sc.cs_guest_table, translate = sc.cs_guest_translate;
+  DeclareGuestMemory(t, sc, static_cast<u32>(r.guest_memory_binding), 2);
+  sc.gfx_guest_table = sc.cs_guest_table;
+  sc.gfx_guest_translate = sc.cs_guest_translate;
+  sc.cs_guest_table = table;
+  sc.cs_guest_translate = translate;
+}
+
+u32 GfxBufferLimit(const Recompiled& r) {
+  return r.guest_memory_binding >= 0 ? static_cast<u32>(r.guest_memory_binding)
+                                     : 0;
+}
+}  // namespace
+
 bool TranslateVs(const Program& program,
                  const u32* vs_user_data,
                  const base::HashSet<u32>& flat_attrs,
@@ -2683,6 +3597,7 @@ bool TranslateVs(const Program& program,
   const Id user_data = DeclareUserData(t, 0);
   if (sc.direct)
     DeclareDirectMemory(t, sc);
+  DeclareGfxGuestMemory(t, sc, program, r);
 
   const Id main_fn = t.m.BeginFunction(t.t_void, t.t_fn);
   sc.main_fn = main_fn;
@@ -2739,7 +3654,7 @@ bool TranslateVs(const Program& program,
     t.SetVg(0, vertex);
     t.SetVg(1, instance);
     t.SetVg(3, instance);
-    if (g_vs_probe && t.program_base == VsProbeShader()) {
+    if (g_vs_probe && IsVsProbeShader(t.program_base)) {
       t.m.PhysicalStorageBuffers();
       sc.vs_probe_vertex = vertex;
       sc.vs_probe_instance = instance;
@@ -2749,8 +3664,13 @@ bool TranslateVs(const Program& program,
   }
 
   for (const FetchAttr& a : attrs) {
+    // Loads that became vertex inputs write their registers at their own pc
+    // (EmitInst); a fetch shader's results land at entry, as its call does.
+    t.vg_capture =
+        a.direct_fetch && kVfetchAtPc ? &sc.vfetch_writes[a.pc] : nullptr;
     if (a.semantic < 16 && ((int_attr_mask >> (32 + a.semantic)) & 1)) {
       EmitPackedAttr(t, a, int_attr_mask, iface);
+      t.vg_capture = nullptr;
       r.attrs.push_back({a.semantic, a.num_comps, a.table_sgpr, a.dword_off,
                          a.direct_fetch, 0, a.pc, 0, a.dfmt, a.nfmt,
                          a.index_vgpr >= 1 && a.index_vgpr <= 3});
@@ -2783,6 +3703,7 @@ bool TranslateVs(const Program& program,
       else
         t.SetVgF(a.dest_vgpr + c, comp);
     }
+    t.vg_capture = nullptr;
     r.attrs.push_back({a.semantic, a.num_comps, a.table_sgpr, a.dword_off,
                        a.direct_fetch, 0, a.pc, 0, a.dfmt, a.nfmt,
                        a.index_vgpr >= 1 && a.index_vgpr <= 3});
@@ -2793,7 +3714,10 @@ bool TranslateVs(const Program& program,
     return false;
   if (!sc.direct)
     PlanGfxBuffers(program, 0, &sc.direct_vfetch, r.vs_bufs, sc.gfx_buf_bind,
-                   reachable.data());
+                   reachable.data(), GfxBufferLimit(r));
+  for (const ShaderBuffer& buffer : r.vs_bufs)
+    if (buffer.written)
+      t.gfx_buf_written.insert(buffer.binding);
 
   if (!kGpuVsfull)
     EmitBody(t, program, sc, reachable.data());
@@ -2911,6 +3835,7 @@ bool TranslateGs(const Program& program,
   t.m.Decorate(invocation_id, spv::Decoration::BuiltIn,
                {static_cast<u32>(spv::BuiltIn::InvocationId)});
   iface.push_back(invocation_id);
+  DeclareGfxGuestMemory(t, sc, program, r);
 
   const Id main_fn = t.m.BeginFunction(t.t_void, t.t_fn);
   sc.main_fn = main_fn;
@@ -2968,7 +3893,10 @@ bool TranslatePs(const Program& program,
     return false;
   if (!sc.direct)
     PlanGfxBuffers(program, r.vs_bufs.size(), nullptr, r.ps_bufs,
-                   sc.gfx_buf_bind, reachable.data());
+                   sc.gfx_buf_bind, reachable.data(), GfxBufferLimit(r));
+  for (const ShaderBuffer& buffer : r.ps_bufs)
+    if (buffer.written)
+      t.gfx_buf_written.insert(buffer.binding);
 
   sc.ds_own_lane = PlanDsOwnLane(program, reachable.data());
   if (const u32 lds_dwords = GraphicsLdsDwords(program, reachable.data())) {
@@ -3010,6 +3938,7 @@ bool TranslatePs(const Program& program,
   const Id user_data = DeclareUserData(t, kPsUserDataOffset);
   if (sc.direct)
     DeclareDirectMemory(t, sc);
+  DeclareGfxGuestMemory(t, sc, program, r);
   if (sc.bindless) {
     BindlessLookup(t, sc, 0);
     BindlessLookup(t, sc, 1);
@@ -3022,18 +3951,23 @@ bool TranslatePs(const Program& program,
   SeedPsInputVgprs(t, ps_input_ena, iface);
   SeedPsBarycentrics(t, ps_input_ena, sc);
 
-  bool has_color_export = false;
+  // A done export with the vm bit makes EXEC the pixel valid mask: lanes
+  // inactive there are discarded, whatever the target. Depth-only alpha-test
+  // shaders kill this way through "exp null ... done vm".
+  bool has_color_export = false, has_vm_export = false;
   for (u32 i = 0; i < program.size(); i++) {
     const Inst& inst = program[i];
-    if (reachable[i] && inst.enc == Enc::kExp &&
-        ((inst.raw[0] >> 4) & 0x3F) <= 7 && (inst.raw[0] & 0xF)) {
+    if (!reachable[i] || inst.enc != Enc::kExp)
+      continue;
+    if (((inst.raw[0] >> 4) & 0x3F) <= 7 && (inst.raw[0] & 0xF))
       has_color_export = true;
-      break;
-    }
+    if ((inst.raw[0] & (3u << 11)) == (3u << 11))
+      has_vm_export = true;
   }
+  sc.vm_export = has_vm_export;
 
-  if (has_color_export) {
-    if (sc.mrt_bound_mask & 1u) {
+  if (has_color_export || has_vm_export) {
+    if (has_color_export && (sc.mrt_bound_mask & 1u)) {
       const bool mrt0_int = (sc.mrt_uint_mask & 1u) != 0;
       t.m.Store(
           PsColorOut(t, sc, 0),
@@ -3058,7 +3992,15 @@ bool TranslatePs(const Program& program,
   if (!(kGpuPswhite && probe))
     EmitBody(t, program, sc, reachable.data());
 
-  if (sc.wrote_color && sc.color_written_var) {
+  if (kGpuPsKillAll && kProbePs && probe) {
+    const Id kill_blk = t.m.NewBlock(), after_kill = t.m.NewBlock();
+    t.m.SelectionMerge(after_kill);
+    t.m.BranchConditional(t.m.ConstBool(true), kill_blk, after_kill);
+    t.m.OpenBlock(kill_blk);
+    t.m.Kill();
+    t.m.OpenBlock(after_kill);
+  }
+  if ((sc.wrote_color || has_vm_export) && sc.color_written_var) {
     if (!kGpuNokill && !(kGpuPsreach && probe)) {
       const Id wrote = t.IsNonZero(t.m.Load(t.t_u, sc.color_written_var));
       const Id kill_blk = t.m.NewBlock(), after_kill = t.m.NewBlock();
@@ -3206,9 +4148,18 @@ bool TranslateCs(const Program& program,
   sc.lds_dwords = lds_dwords * 128;
   const base::Vector<u8> reachable = ComputeReachability(program);
   t.spill_vgprs = PlanLaneSpills(program, reachable.data());
+  // FLAT reaches guest memory through the address map rather than through
+  // a descriptor, so a shader may have no resources besides it.
+  bool uses_flat = false;
+  for (u32 i = 0; i < program.size(); i++)
+    if (reachable[i] && program[i].enc == Enc::kFlat) {
+      uses_flat = true;
+      if (FlatWrites(program[i].opcode))
+        r.guest_memory_written = true;
+    }
   if (!PlanCsResources(program, reachable.data(), sc.lds_dwords, r,
                        sc.cs_bind) ||
-      r.resources.empty())
+      (r.resources.empty() && !uses_flat))
     return false;
   r.native_candidates =
       NativeImageCandidates(program, r, sc.cs_bind, &r.native_arrayed);
@@ -3250,6 +4201,7 @@ bool TranslateCs(const Program& program,
           .orders_memory;
 
   bool uses_ds_swizzle = false, uses_cross_lane = false;
+  bool uses_quad_lanes = false, uses_dpp = false;
   for (u32 i = 0; i < program.size(); i++) {
     if (!reachable[i])
       continue;
@@ -3261,6 +4213,11 @@ bool TranslateCs(const Program& program,
       uses_cross_lane = true;
     if (in.enc == Enc::kVop1 && in.opcode == 0x02)
       uses_cross_lane = true;
+    if (in.extension == InstExtension::kDpp)
+      uses_cross_lane = uses_dpp = true;
+    // Implicit-LOD image ops derive their LOD from the lane's quad.
+    if (in.enc == Enc::kMimg && DecodeMimgForm(in.opcode).Implicit())
+      uses_quad_lanes = true;
   }
 
   t.InitTypes(&program);
@@ -3288,11 +4245,18 @@ bool TranslateCs(const Program& program,
   }
 
   if (sc.lds_dwords) {
-    const Id lds_arr = t.m.TypeArray(t.t_u, sc.lds_dwords);
+    // Undecorated: a same-length array type elsewhere (push constants) carries
+    // an ArrayStride, which Workgroup storage must not.
+    const Id lds_arr = t.m.TypeArrayUndecorated(t.t_u, sc.lds_dwords);
     sc.lds_var =
         t.m.Variable(t.m.TypePointer(spv::StorageClass::Workgroup, lds_arr),
                      spv::StorageClass::Workgroup);
     t.m.Name(sc.lds_var, "lds");
+  }
+  if (uses_flat) {
+    r.guest_memory_binding = static_cast<int>(r.resources.size()) +
+                             (r.gds_binding >= 0 ? 1 : 0);
+    DeclareGuestMemory(t, sc, static_cast<u32>(r.guest_memory_binding));
   }
 
   constexpr u32 kUdWords = 16;
@@ -3340,7 +4304,7 @@ bool TranslateCs(const Program& program,
     t.m.Decorate(lii, spv::Decoration::BuiltIn,
                  {static_cast<u32>(spv::BuiltIn::LocalInvocationIndex)});
     iface.push_back(lii);
-    const Id xchg_arr = t.m.TypeArray(t.t_u, threads * 2);
+    const Id xchg_arr = t.m.TypeArrayUndecorated(t.t_u, threads * 2);
     t.xchg_var =
         t.m.Variable(t.m.TypePointer(spv::StorageClass::Workgroup, xchg_arr),
                      spv::StorageClass::Workgroup);
@@ -3348,7 +4312,7 @@ bool TranslateCs(const Program& program,
     t.xchg_lanes = threads;
     t.xchg_index = lii;
   }
-  if (uses_ds_swizzle) {
+  if (uses_ds_swizzle || uses_quad_lanes || uses_dpp) {
     t.m.Capability(spv::Capability::GroupNonUniform);
     t.m.Capability(spv::Capability::GroupNonUniformShuffle);
     sc.subgroup_local_id =
@@ -3395,6 +4359,7 @@ bool TranslateCs(const Program& program,
                      spv::StorageClass::Private, t.m.ConstNull(arr));
   }
   t.SeedExec();
+  PrepareDsLocks(t, sc, program, reachable.data());
   t.predicate_vector = true;
   EmitCfg(t, program, sc, reachable.data());
   if (sc.cs_unsupported)
@@ -3654,6 +4619,13 @@ bool RecompileSpirv(const u32* vs_code,
     const base::Vector<u8> ps_reachable = ComputeReachability(ps_program);
     vs_tex_base = static_cast<u32>(
         PlanMimgBindings(ps_program, ps_reachable.data()).binding_srsrc.size());
+    // A parameter the PS also reads per vertex (P10/P20) must reach it from
+    // all three vertices: a Flat output may keep only the provoking vertex's
+    // value, and the PerVertexKHR input would read that one three times.
+    for (u32 slot : PlanPerVertexAttrs(ps_program, ps_reachable.data()))
+      flat_params.erase((ps_in_cntl && slot < ps_num_interp)
+                            ? (ps_in_cntl[slot & 31] & 0x1F)
+                            : slot);
   }
 
   const Program es_program = gs ? DecodeShader(gs->es_code, 4096) : Program{};
@@ -3669,6 +4641,15 @@ bool RecompileSpirv(const u32* vs_code,
   const bool dbg = ShaderDebugEnabled();
   const Program gs_program = gs ? DecodeShader(gs->gs_code, 4096) : Program{};
   r.direct = DirectGcnEnabled() && g_direct_table && !gs;
+  {
+    bool flat = false, flat_writes = false;
+    for (const Program* p : {&vertex_program, &gs_program, &ps_program})
+      ScanFlat(*p, flat, flat_writes);
+    if (flat) {
+      r.guest_memory_binding = static_cast<int>(MaxGfxBuffers()) - 1;
+      r.guest_memory_written = flat_writes;
+    }
+  }
   r.indirect_cbufs =
       !r.direct &&
       NeedsIndirectCbufs({&vertex_program, &gs_program, &ps_program});

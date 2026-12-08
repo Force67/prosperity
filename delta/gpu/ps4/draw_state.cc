@@ -3,9 +3,12 @@
  */
 
 #include "gpu/ps4/draw_state.h"
+#include "base/containers/set.h"
+#include "base/logging.h"
 #include "base/arch.h"
 #include "gpu/guest_memory.h"
 #include "gpu/ps4/render_queue.h"
+#include "gpu/render/renderer.h"
 #include "guest/session.h"
 
 #include <cstdlib>
@@ -18,6 +21,7 @@
 #include "base/containers/array.h"
 #include "base/containers/hash_map.h"
 #include "base/containers/set.h"
+#include "base/logging.h"
 #include "base/containers/vector.h"
 #include "base/math/value_bounds.h"
 #include "base/memory/shared_pointer.h"
@@ -36,6 +40,10 @@ namespace {
 DELTA_OPTION(u64, kCntlApply, "DELTA_GPU_PSCNTL_APPLY", 1);
 DELTA_OPTION(bool, kForceDepth, "DELTA_GPU_FORCEDEPTH", false);
 DELTA_OPTION(bool, kIntegerRt, "DELTA_GPU_INT_RT", true);
+DELTA_OPTION(bool, kIndxOffsetTrace, "DELTA_GPU_INDXOFF_TRACE", false);
+// Re-reads CPU-read indirect draw arguments after a full flush of GPU writes
+// and logs (and uses) the flushed values when they differ.
+DELTA_OPTION(bool, kIndirectVerify, "DELTA_GPU_INDIRECT_VERIFY", false);
 DELTA_OPTION(bool, kNoDepth, "DELTA_GPU_NODEPTH", false);
 DELTA_OPTION(bool, kNoStencil, "DELTA_GPU_NOSTENCIL", false);
 DELTA_OPTION(bool, kPreflushResources, "DELTA_GPU_PREFLUSHRES", false);
@@ -183,6 +191,26 @@ void ReadIndirectArgs(render::Renderer& renderer,
   u32 a[5] = {};
   if (mapped)
     std::memcpy(a, reinterpret_cast<const void*>(args), need);
+  if (kIndirectVerify && mapped) {
+    OwnRenderer("indirect-verify");
+    render::FlushCsWrites(renderer, "indirect-verify");
+    render::SettleGuestWrites(args, need, "indirect-verify");
+    u32 truth[5] = {};
+    std::memcpy(truth, reinterpret_cast<const void*>(args), need);
+    static u32 checked = 0, stale = 0;
+    checked++;
+    if (std::memcmp(a, truth, need)) {
+      if (stale++ < 64)
+        BASE_LOGI("indverify",
+                  "STALE args {:#x}: read {} {} {} {} {} flushed {} {} {} {} {} "
+                  "({}/{} stale)",
+                  (unsigned long)args, a[0], a[1], a[2], a[3], a[4], truth[0],
+                  truth[1], truth[2], truth[3], truth[4], stale, checked);
+      std::memcpy(a, truth, need);
+    } else if ((checked & 4095) == 0) {
+      BASE_LOGI("indverify", "{} checked, {} stale", checked, stale);
+    }
+  }
   TraceIndirectArgs(op, args, packet.indirect_base, packet.body[0], mapped, a);
   if (!mapped || !a[0] || a[0] > kMaxElementCount)
     return;
@@ -213,6 +241,7 @@ void ResolveIndexBuffer(render::Renderer& renderer,
                         render::DrawInfo& d) {
   const u32 op = packet.op, count = packet.count;
   const u32* body = packet.body;
+  d.packet_op = op;
 
   if (op == IT_DRAW_INDEX_2 && count >= 4) {
     const u64 base = (static_cast<u64>(body[2] & 0xFF) << 32) | body[1];
@@ -283,6 +312,15 @@ u32 ResolveRenderTargets(const Regs& regs,
                          u64 ps_addr) {
   d.rt_w = FbWidth(regs);
   d.rt_h = FbHeight(regs);
+  if (kIndxOffsetTrace) {
+    // VGT_MAX_VTX_INDX / MIN_VTX_INDX / INDX_OFFSET / MULTI_PRIM_IB_RESET_INDX
+    static base::HashSet<u64> seen;
+    const u32 off = regs[0xA102];
+    const u64 key = (u64(off) << 32) ^ vs_addr;
+    if ((off || regs[0xA101]) && seen.size() < 200 && seen.insert(key).second)
+      BASE_LOGI("indxoff", "vs={:#x} indx_offset={:#x} min={:#x} max={:#x}",
+                (unsigned long)vs_addr, off, regs[0xA101], regs[0xA100]);
+  }
   d.scissor_tl = regs[mmPA_SC_VPORT_SCISSOR_0_TL];
   d.scissor_br = regs[mmPA_SC_VPORT_SCISSOR_0_BR];
 
@@ -447,10 +485,21 @@ void ResolveDepthState(const Regs& regs, render::DrawInfo& d) {
   }
 }
 
+void ResolvePolyOffset(const Regs& regs, u32 mode, render::DrawInfo& d) {
+  const u32 front[2] = {regs[mmPA_SU_POLY_OFFSET_FRONT_SCALE],
+                        regs[mmPA_SU_POLY_OFFSET_FRONT_OFFSET]};
+  const u32 back[2] = {regs[mmPA_SU_POLY_OFFSET_BACK_SCALE],
+                       regs[mmPA_SU_POLY_OFFSET_BACK_OFFSET]};
+  render::SetPolyOffset(d, mode, regs[mmDB_Z_INFO],
+                        regs[mmPA_SU_POLY_OFFSET_DB_FMT_CNTL],
+                        regs[mmPA_SU_POLY_OFFSET_CLAMP], front, back);
+}
+
 void ResolveRasterState(const Regs& regs, render::DrawInfo& d) {
   const u32 mode = regs[mmPA_SU_SC_MODE_CNTL];
   d.cull_mode = mode & 0x3;
   d.front_ccw = ((mode >> 2) & 1u) == 0;
+  ResolvePolyOffset(regs, mode, d);
   std::memcpy(&d.viewport_x_scale, regs.At(mmPA_CL_VPORT_XSCALE), 4);
   std::memcpy(&d.viewport_x_offset, regs.At(mmPA_CL_VPORT_XOFFSET), 4);
   std::memcpy(&d.viewport_y_scale, regs.At(mmPA_CL_VPORT_YSCALE), 4);

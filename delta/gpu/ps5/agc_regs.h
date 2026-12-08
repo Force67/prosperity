@@ -62,6 +62,12 @@ constexpr u32 mmDB_HTILE_DATA_BASE = 0xA005;
 constexpr u32 mmDB_HTILE_DATA_BASE_HI = 0xA01E;
 constexpr u32 mmDB_DEPTH_CLEAR = 0xA00B;
 constexpr u32 mmPA_SU_SC_MODE_CNTL = 0xA205;
+constexpr u32 mmPA_SU_POLY_OFFSET_DB_FMT_CNTL = 0xA2DE;
+constexpr u32 mmPA_SU_POLY_OFFSET_CLAMP = 0xA2DF;
+constexpr u32 mmPA_SU_POLY_OFFSET_FRONT_SCALE = 0xA2E0;
+constexpr u32 mmPA_SU_POLY_OFFSET_FRONT_OFFSET = 0xA2E1;
+constexpr u32 mmPA_SU_POLY_OFFSET_BACK_SCALE = 0xA2E2;
+constexpr u32 mmPA_SU_POLY_OFFSET_BACK_OFFSET = 0xA2E3;
 constexpr u32 mmPA_CL_CLIP_CNTL = 0xA204;
 
 constexpr u32 mmSPI_VS_OUT_CONFIG = 0xA1B1;

@@ -151,6 +151,11 @@ bool ActivateSampledDepthVariant(u64 base, u32 w, u32 h);
 u64 ResolveSampledRT(u64 addr, u32 w, u32 h);
 u64 ResolveSampledDepth(u64 addr, u32 w, u32 h);
 u64 ResolveSampledStencil(u64 addr);
+// ResolveSampledStencil for a sampled address that is not itself a target:
+// such a binding goes to the depth target's stencil aspect before any overlap
+// resolution can hand it a neighbouring colour target. 0 when
+// DELTA_GPU_STENCIL_FIRST=0 (the old order).
+u64 StencilSurfaceAt(u64 addr);
 rhi::TextureView* StencilSampledView(DepthTarget& depth);
 
 bool PreserveCsDepthBeforeClear(u64 base);

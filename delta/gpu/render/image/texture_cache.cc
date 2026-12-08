@@ -196,6 +196,9 @@ struct TexImageEntry {
   u32 tail_first_mip = 0;
   bool tail_clean = false;
   bool wt_clean = false;
+  // Write tracking refuses memory the compute mirror owns; for that the image
+  // is current while the owned blocks' stamp is unchanged.
+  u64 owned_stamp = 0;
   gcn::TextureLayout32 layout;
 };
 
@@ -1131,7 +1134,10 @@ static rhi::TextureView* ResolveTextureView(u64 base,
     TexImageEntry& e = image_it->second;
     CollectGuestWritesForSubmission();
     e.last_checked_frame = g_frame.num;
-    if (!e.wt_clean) {
+    if (!e.wt_clean && e.owned_stamp &&
+        e.owned_stamp != MirrorOwnedStamp(base, base + footprint))
+      e.owned_stamp = 0;
+    if (!e.wt_clean && !e.owned_stamp) {
       const u64 t_refresh = NowNs();
       if (!RecordTexPixels(e.image, rhi::TextureState::kShaderRead, base,
                            layout, w, h, is_3d, 0, repack)) {
@@ -1146,6 +1152,8 @@ static rhi::TextureView* ResolveTextureView(u64 base,
       }
       CollectGuestWrites();
       e.wt_clean = GuestWriteTracker().Arm(base, footprint);
+      if (!e.wt_clean)
+        e.owned_stamp = MirrorOwnedStamp(base, base + footprint);
       g_stats.ns_tex_refresh += NowNs() - t_refresh;
       g_stats.tex_refresh_n++;
       g_stats.tex_refresh_bytes += footprint;
@@ -1558,6 +1566,62 @@ rhi::BindGroup* GetMultiTexSet(const DrawInfo& d,
   return entry.set;
 }
 
+bool DebugReadTextureMip(u64 base,
+                         u32 mip,
+                         base::Vector<u8>& out,
+                         u32* w,
+                         u32* h,
+                         rhi::Format* format) {
+  const TexImageEntry* entry = nullptr;
+  const TexImageKey* key = nullptr;
+  for (const auto& kv : g_texture_cache.images)
+    if (kv.first.base == base && kv.second.image &&
+        (!key || kv.first.w * kv.first.h > key->w * key->h)) {
+      key = &kv.first;
+      entry = &kv.second;
+    }
+  if (!entry || mip >= key->mip_levels)
+    return false;
+  const u32 mw = base::Max(1u, key->w >> mip), mh = base::Max(1u, key->h >> mip);
+  const bool bc = FormatBlockCompressed(key->format);
+  const u32 bw = bc ? (mw + 3) / 4 : mw, bh = bc ? (mh + 3) / 4 : mh;
+  const rhi::Format f = key->format;
+  const bool half_block = f == rhi::Format::kBC1Unorm ||
+                          f == rhi::Format::kBC1Srgb ||
+                          f == rhi::Format::kBC4Unorm ||
+                          f == rhi::Format::kBC4Snorm;
+  const u64 bytes =
+      u64(bw) * bh * (bc ? (half_block ? 8u : 16u) : FormatBytes(f));
+  rhi::BufferDesc desc;
+  desc.size = bytes;
+  desc.usage = rhi::kBufferCopyDst;
+  desc.memory = rhi::MemoryKind::kReadback;
+  rhi::Buffer* buffer = Device().CreateBuffer(desc);
+  if (!buffer)
+    return false;
+  rhi::CommandList* list = BeginImmediate();
+  bool ok = list != nullptr;
+  if (ok) {
+    rhi::TextureState state = rhi::TextureState::kShaderRead;
+    TransitionImage(list, entry->image, state, rhi::TextureState::kCopySrc);
+    rhi::BufferTextureCopy copy;
+    copy.region.mip = mip;
+    copy.region.width = mw;
+    copy.region.height = mh;
+    list->CopyTextureToBuffer(buffer, entry->image, &copy, 1);
+    TransitionImage(list, entry->image, state, rhi::TextureState::kShaderRead);
+    list->Barrier(rhi::kAccessCopyWrite, rhi::kAccessHostRead);
+    ok = EndImmediate(list, "imm.debug-tex");
+  }
+  if (ok)
+    out.assign(buffer->mapped(), buffer->mapped() + bytes);
+  Device().Destroy(buffer);
+  *w = mw;
+  *h = mh;
+  *format = key->format;
+  return ok;
+}
+
 void InvalidateTexRange(u64 base, u64 size) {
   if (!size || base > UINT64_MAX - size)
     return;
@@ -1580,6 +1644,7 @@ void InvalidateTexRange(u64 base, u64 size) {
         base < key.base + found->second.footprint) {
       found->second.last_checked_frame = -1;
       found->second.wt_clean = false;
+      found->second.owned_stamp = 0;
       found->second.tail_clean = false;
     }
   }

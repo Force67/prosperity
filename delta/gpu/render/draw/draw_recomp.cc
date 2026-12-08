@@ -51,6 +51,7 @@
 #include "write_watch/write_watch.h"
 
 namespace {
+DELTA_OPTION(bool, kVbufRecordBound, "DELTA_GPU_VBUF_RECORD_BOUND", true);
 DELTA_OPTION(bool, kNoWipe, "DELTA_GPU_NOWIPE", true);
 DELTA_OPTION(bool, kLazyClear2, "DELTA_GPU_LAZYCLEAR", true);
 DELTA_OPTION(int, kTexBindFrame, "DELTA_GPU_TEXBIND", -1);
@@ -236,12 +237,13 @@ struct BufferBindingKey {
   rhi::Buffer* buffers[kCount]{};
   u64 offsets[kCount]{};
   u32 bytes[kCount]{};
+  u32 written_mask = 0;
   bool operator==(const BufferBindingKey&) const = default;
 };
 
 struct BufferBindingKeyHash {
   mem_size operator()(const BufferBindingKey& key) const {
-    u64 h = 1469598103934665603ull ^ key.count;
+    u64 h = 1469598103934665603ull ^ key.count ^ (u64(key.written_mask) << 32);
     for (u32 i = 0; i < key.count; i++) {
       h = (h ^ reinterpret_cast<u64>(key.buffers[i])) * 1099511628211ull;
       h = (h ^ key.offsets[i]) * 1099511628211ull;
@@ -276,19 +278,31 @@ rhi::BindGroup* BufferBindings(const BufferBindingKey& key,
   return set;
 }
 
+// `written`: the draw's writable views, bound at their staged size.
+// `table`: FLAT's guest address map, bound at its own size.
 rhi::BindGroup* RawBufferBindings(const CachedBuffer* direct,
                                   const DrawInfo& d,
-                                  u32 count) {
+                                  u32 count,
+                                  u32 written_mask = 0,
+                                  const GuestBufferWrite* written = nullptr,
+                                  int table = -1,
+                                  u64 table_bytes = 0) {
   BufferBindingKey key;
   key.count = count;
+  key.written_mask = written_mask;
   rhi::Buffer* fallback = g_ring.sbo_buf ? g_ring.sbo_buf : g_ring.sbo_zero;
   for (u32 i = 0; i < count; i++) {
     key.buffers[i] = direct[i].buffer ? direct[i].buffer : fallback;
     key.offsets[i] = direct[i].buffer ? direct[i].offset : 0;
     key.bytes[i] = direct[i].buffer ? base::Min(d.bufs[i].size, kRawBufWindow)
                                     : kRawBufWindow;
+    if ((written_mask >> i) & 1)
+      key.bytes[i] = static_cast<u32>(written[i].bytes) +
+                     gcn::kGfxWriteTailDwords * 4;
+    if (static_cast<int>(i) == table)
+      key.bytes[i] = static_cast<u32>(table_bytes);
   }
-  return BufferBindings(key, GetRawBufferLayout(count), count,
+  return BufferBindings(key, GetRawBufferLayout(count, written_mask), count,
                         g_raw_bindings[g_frame.num % 3]);
 }
 
@@ -530,6 +544,15 @@ rhi::TextureView* BindlessTextureView(const DrawInfo::DrawTex& t,
       (!t.arrayed ||
        (t.layers == 1 && t.base_array == 0 && t.view_layers == 1)) &&
       !t.is_3d && t.base_mip == 0 && !GuestFormatBlockCompressed(t.dfmt);
+  // A stencil surface is never a colour target's alias: resolving it by
+  // overlap picks whichever target sits next in memory (SotC's lighting read
+  // its material ids out of an RGBA8 target that way: green, flat scene).
+  if (rt_eligible && !t.arrayed && !g_rts.count(base) &&
+      !g_depths.count(base))
+    if (const u64 stencil = StencilSurfaceAt(base)) {
+      *state = rhi::TextureState::kDepthRead;
+      return StencilSampledView(g_depths[stencil]);
+    }
   if (base && rt_eligible && !g_rts.count(base) && !g_depths.count(base)) {
     const bool depth_format = t.dfmt == 4 && t.nfmt == 7;
     u64 resolved = depth_format ? ResolveSampledDepth(base, t.w, t.h) : 0;
@@ -557,9 +580,125 @@ rhi::TextureView* BindlessTextureView(const DrawInfo::DrawTex& t,
   return TexViewFor(t);
 }
 
+namespace {
+// Guest memory a draw's FLAT accesses may reach: the 64 KiB chunks at and
+// after each pointer its user data holds, the chunks around addresses
+// earlier draws' FLAT accesses found outside their windows, and the chunks
+// of `extra`; less the `cut` ranges, which the map aliases elsewhere.
+constexpr u64 kFlatChunk = 64 * 1024;
+constexpr size_t kFlatLearnedChunks = 32;
+constexpr size_t kFlatSeedChunks = 32;
+base::Vector<u64> g_flat_learned;  // oldest first
+const guest::SessionReset g_flat_learned_reset(
+    [] { guest::ResetResource(g_flat_learned); });
+
+base::Vector<GuestFlatWindow> FlatWindows(
+    const DrawInfo& d,
+    const base::Vector<GuestFlatWindow>& extra,
+    const base::Vector<GuestFlatWindow>& cut) {
+  for (u64 miss : TakeGuestFlatMisses()) {
+    const u64 chunk = miss & ~(kFlatChunk - 1);
+    if (base::Find(g_flat_learned.begin(), g_flat_learned.end(), chunk) !=
+        g_flat_learned.end())
+      continue;
+    if (g_flat_learned.size() == kFlatLearnedChunks)
+      g_flat_learned.erase(g_flat_learned.begin());
+    g_flat_learned.push_back(chunk);
+  }
+  base::Vector<u64> chunks = g_flat_learned;
+  size_t seeds = 0;
+  for (const u32* user_data : {d.vs_user_data, d.ps_user_data})
+    for (u32 i = 0; i + 1 < 32 && seeds < kFlatSeedChunks; i++) {
+      const u64 pointer = user_data[i] | (u64(user_data[i + 1]) << 32);
+      if (pointer < kFlatChunk || pointer >> 48)
+        continue;
+      const u64 chunk = pointer & ~(kFlatChunk - 1);
+      chunks.push_back(chunk);
+      chunks.push_back(chunk + kFlatChunk);
+      seeds += 2;
+    }
+  for (const GuestFlatWindow& range : extra)
+    for (u64 chunk = range.base & ~(kFlatChunk - 1);
+         chunk < range.base + range.bytes; chunk += kFlatChunk)
+      chunks.push_back(chunk);
+  base::Sort(chunks.begin(), chunks.end());
+  chunks.erase(base::Unique(chunks.begin(), chunks.end()), chunks.end());
+  base::Vector<GuestFlatWindow> windows;
+  for (u64 chunk : chunks) {
+    if (!gpu::IsReadableRangeCached(chunk, kFlatChunk))
+      continue;
+    if (!windows.empty() &&
+        windows.back().base + windows.back().bytes == chunk)
+      windows.back().bytes += kFlatChunk;
+    else
+      windows.push_back({chunk, kFlatChunk});
+  }
+  for (const GuestFlatWindow& hole : cut) {
+    base::Vector<GuestFlatWindow> kept;
+    for (const GuestFlatWindow& w : windows) {
+      const u64 end = w.base + w.bytes, hole_end = hole.base + hole.bytes;
+      if (hole_end <= w.base || hole.base >= end) {
+        kept.push_back(w);
+        continue;
+      }
+      if (hole.base > w.base)
+        kept.push_back({w.base, hole.base - w.base});
+      if (hole_end < end)
+        kept.push_back({hole_end, end - hole_end});
+    }
+    windows = base::move(kept);
+  }
+  return windows;
+}
+}  // namespace
+
+// Copies the guest texels of 3D texture `t` into the new storage volume
+// `rt`, so texels the shader leaves alone, and the old values its atomics
+// return, are the guest's rather than zero.
+void SeedStorageVolume(RTarget& rt, const DrawInfo::DrawTex& t) {
+  rhi::TextureView* view = TexViewFor(t);
+  rhi::Texture* src = view ? view->texture() : nullptr;
+  if (!src || !g_frame.list)
+    return;
+  const rhi::TextureDesc& sd = src->desc();
+  if (sd.dim != rhi::TextureDim::k3D || sd.width != rt.w || sd.height != rt.h ||
+      sd.depth != rt.depth || FormatBlockCompressed(sd.format) ||
+      FormatBytes(sd.format) != FormatBytes(rt.fmt))
+    return;
+  EndRegion();
+  // Cached textures rest in kShaderRead between uses.
+  rhi::TextureState src_state = rhi::TextureState::kShaderRead;
+  TransitionImage(g_frame.list, src, src_state, rhi::TextureState::kCopySrc);
+  TransitionImage(g_frame.list, rt.texture, rt.layout,
+                  rhi::TextureState::kCopyDst);
+  rhi::TextureRegion region;
+  region.width = rt.w;
+  region.height = rt.h;
+  region.depth = rt.depth;
+  g_frame.list->CopyTexture(rt.texture, region, src, region);
+  TransitionImage(g_frame.list, src, src_state, rhi::TextureState::kShaderRead);
+}
+
+// The volume target a 3D storage image (store or atomic) binds through its
+// 3D view: the T#'s whole w x h x depth image, 0 when there is none. Later
+// draws sample the writes from it (ActivateVolumeRt).
+u64 StorageVolumeTarget(const DrawInfo::DrawTex& t) {
+  const rhi::Format format = GuestTextureFormat(t.dfmt, t.nfmt);
+  if (!t.base || t.depth <= 1 || format == rhi::Format::kUndefined ||
+      FormatBlockCompressed(format))
+    return 0;
+  RTarget* rt = GetRT(t.base, t.w, t.h, format, t.depth);
+  if (!rt || !rt->volume_view)
+    return 0;
+  if (!rt->ever_rendered)
+    SeedStorageVolume(*rt, t);
+  return t.base;
+}
+
 bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
   DELTA_ZONE("gpu.draw_recomp");
   const u64 t_draw_start = NowNs();
+  trace::NoteDrawShader(d.vs_addr);
   if (kWhyDrop == 1)
     BASE_LOGI("whydrop",
               "draw#{} ps={:#x} vs={:#x} rt={:#x} mrt={} tex={:#x} "
@@ -630,10 +769,14 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
          u64(groups) * instances > limits.max_total_groups))
       return Decline(kNoRecomp);
   }
+  const auto is_storage = [](const gcn::ShaderTex& tex) { return tex.storage; };
   const bool has_storage_image =
       base::AnyOf(d.recomp->ps_texs.begin(), d.recomp->ps_texs.end(),
-                  [](const gcn::ShaderTex& tex) { return tex.storage; });
-  if (!d.mrt_count && !d.depth_base && !has_storage_image) {
+                  is_storage) ||
+      base::AnyOf(d.recomp->vs_texs.begin(), d.recomp->vs_texs.end(),
+                  is_storage);
+  if (!d.mrt_count && !d.depth_base && !has_storage_image &&
+      !d.recomp->guest_memory_written) {
     static int n = 0;
     if (kGpuDecltrace && n++ < 48)
       BASE_LOGI("decl",
@@ -670,8 +813,14 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
     if (r)
       tex_base = r;
   }
-  bool color_as_tex = tex_rt_eligible && tex_base && tex_base != d.rt_base &&
-                      g_rts.count(tex_base);
+  // A volume a shader wrote (3D storage image) or drew is sampled from its
+  // target, not the stale guest texels.
+  const bool volume_as_tex =
+      tex_base && d.tex_is_3d && tex_base != d.rt_base && d.tex_base_mip == 0 &&
+      ActivateVolumeRt(tex_base, d.tex_w, d.tex_h, d.tex_depth);
+  bool color_as_tex = (tex_rt_eligible && tex_base && tex_base != d.rt_base &&
+                       g_rts.count(tex_base)) ||
+                      volume_as_tex;
   bool feedback_as_tex = tex_rt_eligible && tex_base && tex_base == d.rt_base &&
                          g_rts.count(tex_base) && g_rts[tex_base].ever_rendered;
   const bool depth_self_read = tex_rt_eligible && !d.tex_arrayed && tex_base &&
@@ -954,10 +1103,17 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
       }
     }
     if (d.vbufs[j].stride) {
-      const u32 records = descriptor_bounds ? d.vbufs[j].num_records
-                          : d.vbufs[j].per_instance
-                              ? base::Max(1u, d.instance_count)
-                              : nv;
+      u32 records = descriptor_bounds ? d.vbufs[j].num_records
+                    : d.vbufs[j].per_instance
+                        ? base::Max(1u, d.instance_count)
+                        : nv;
+      // An index past the V#'s records reads 0 on GCN. Bind no further than
+      // the records, so robust access turns such fetches into zeros instead
+      // of whatever memory follows (SotC indexes a shared vertex stream past
+      // its mesh streams for some triangles).
+      if (kVbufRecordBound && !descriptor_bounds && d.vbufs[j].num_records &&
+          d.vbufs[j].num_records < records)
+        records = d.vbufs[j].num_records;
       bind_size[j] = (u64)records * d.vbufs[j].stride;
     } else {
       u32 rec = 0;
@@ -1229,6 +1385,27 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
     for (u32 i = 0; i < multi_n; i++) {
       const auto& t = d.texs[i];
       u64 base = t.base;
+      if (t.storage && t.is_3d) {
+        // A 3D T# of depth 1 would need a one-slice volume target.
+        multi_storage[i] = StorageVolumeTarget(t);
+        if (!multi_storage[i])
+          return Decline(kGuestTex);
+        multi_transition_source |=
+            g_rts[multi_storage[i]].layout != rhi::TextureState::kGeneral;
+        continue;
+      }
+      if (t.storage && t.arrayed && (t.layers > 1 || t.base_array)) {
+        // Colour targets are single 2D images (or volumes); a layered one
+        // only binds as an attachment, never as a storage image.
+        static int warned = 0;
+        if (warned++ < 8)
+          BASE_LOGW("gpuvk",
+                    "ps={:#x} storage image {:#x}: {} layers from {} need a "
+                    "2D array target; draw declined",
+                    (unsigned long)d.ps_addr, (unsigned long)base, t.layers,
+                    t.base_array);
+        return Decline(kGuestTex);
+      }
       if (t.storage) {
         if (base && !g_rts.count(base)) {
           u64 resolved = ResolveSampledRT(base, t.w, t.h);
@@ -1256,7 +1433,10 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
         if (base != d.depth_base)
           ActivateSampledDepthVariant(base, t.w, t.h);
       }
-      if (base && rt_eligible && !g_rts.count(base) && !g_depths.count(base)) {
+      // A stencil surface resolves to its depth target's stencil aspect
+      // (below), never to a colour target that merely overlaps it.
+      if (base && rt_eligible && !g_rts.count(base) && !g_depths.count(base) &&
+          !(!t.arrayed && StencilSurfaceAt(base))) {
         bool depth_format = t.dfmt == 4 && t.nfmt == 7;
         u64 resolved = depth_format ? ResolveSampledDepth(base, t.w, t.h) : 0;
         if (!resolved)
@@ -1471,10 +1651,17 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
 
   CachedBuffer raw_direct[kRawBufBindings]{};
   bool raw_barrier = false;
+  // Written bindings get a staged view of their own (StageRawWrites).
+  const u32 raw_written = rp->raw_written_mask;
+  // FLAT's guest address map binding, bound to the staged view's map.
+  const int flat_binding = d.recomp->guest_memory_binding;
+  const u32 raw_guest_mask =
+      rp->raw_mask & ~(flat_binding >= 0 ? 1u << flat_binding : 0u);
+  base::Vector<GuestFlatWindow> flat_windows;
   if (rp->raw_count && kRawBind) {
     const u64 align = base::Max(Device().caps().storage_offset_alignment, 1u);
     for (u32 i = 0; i < rp->raw_count; i++) {
-      if (!(rp->raw_mask & (1u << i)))
+      if (!(raw_guest_mask & (1u << i)) || ((raw_written >> i) & 1))
         continue;
       const auto& rb = d.bufs[i];
       const u32 want = base::Min(rb.size, kRawBufWindow);
@@ -1513,16 +1700,41 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
     }
     if (rp->raw_count)
       for (u32 i = 0; i < rp->raw_count; i++) {
-        if (!(rp->raw_mask & (1u << i)))
+        if (!(raw_guest_mask & (1u << i)))
           continue;
         const auto& rb = d.bufs[i];
         const u32 want = base::Min(rb.size, kRawBufWindow);
-        if (want && !CsBufferRevision(rb.base, want) &&
-            !(raw_direct[i].buffer
-                  ? FlushCsWritesForGpu(renderer, rb.base, want, "raw")
-                  : FlushCsWritesRange(renderer, rb.base, want, "raw")))
+        // A written view stages from guest memory on the GPU.
+        const bool written = (raw_written >> i) & 1;
+        const bool gpu_read = raw_direct[i].buffer || written;
+        if (want && (written || !CsBufferRevision(rb.base, want)) &&
+            !(gpu_read ? FlushCsWritesForGpu(renderer, rb.base, want, "raw")
+                       : FlushCsWritesRange(renderer, rb.base, want, "raw")))
           return Decline(kNoRecomp);
       }
+    // FLAT's windows stage from guest memory on the GPU too. They hold the
+    // bytes of the draw's read-only buffers when FLAT writes, which then
+    // bind there and see those writes; the written buffers' views stand in
+    // for their bytes in the map.
+    if (flat_binding >= 0) {
+      base::Vector<GuestFlatWindow> extra, cut;
+      for (u32 i = 0; i < rp->raw_count; i++) {
+        if (!(raw_guest_mask & (1u << i)))
+          continue;
+        const auto& rb = d.bufs[i];
+        const u32 want = rb.base ? base::Min(rb.size, kRawBufWindow) : 0;
+        if (!want)
+          continue;
+        if ((raw_written >> i) & 1)
+          cut.push_back({rb.base, want});
+        else if (d.recomp->guest_memory_written)
+          extra.push_back({rb.base, want});
+      }
+      flat_windows = FlatWindows(d, extra, cut);
+      for (const GuestFlatWindow& w : flat_windows)
+        if (!FlushCsWritesForGpu(renderer, w.base, w.bytes, "flat"))
+          return Decline(kNoRecomp);
+    }
     for (u32 j = 0; j < nbind; j++) {
       if (!bind_size[j] || vb_cached[j] != u64(-1) || vb_kept[j].buffer)
         continue;
@@ -1574,7 +1786,8 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
       return Decline(kNoRecomp);
     if (!mesh)
       indirect_buf = ZeroIndirectBases(g_frame.list, indirect_buf,
-                                       indirect_off, indexed, &indirect_off);
+                                       indirect_off, indexed, d.num_vattrs != 0,
+                                       &indirect_off);
     if (!mesh)
       g_frame.list->Barrier(rhi::kAccessAllWrite, rhi::kAccessIndirectRead);
   }
@@ -1601,7 +1814,7 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
       const auto& rb = d.bufs[i];
       const u32 want = base::Min(rb.size, kRawBufWindow);
       const u64 rev = want ? CsBufferRevision(rb.base, want) : 0;
-      if (!rev || raw_direct[i].buffer)
+      if (!rev || raw_direct[i].buffer || ((raw_written >> i) & 1))
         continue;
       if (!EnsureRawBufferRing())
         return Decline(kRing);
@@ -1682,8 +1895,69 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
         g_region.cur_fmt[i] != (u32)ColorTargetFormat(d.mrt_info[i]) ||
         g_region.cur_w[i] != RtSurfaceExtent(d.mrt_surf_w[i], d.rt_w, 256) ||
         g_region.cur_h[i] != RtSurfaceExtent(d.mrt_surf_h[i], d.rt_h, 64);
+  // Buffers the shaders write: staged copies of the guest bytes, outside the
+  // render pass, published again once the draw is recorded.
+  GuestBufferWrite raw_writes[kRawBufBindings]{};
+  if (raw_written) {
+    EndRegion();
+    for (u32 i = 0; i < rp->raw_count; i++) {
+      if (!((raw_written >> i) & 1))
+        continue;
+      const auto& rb = d.bufs[i];
+      const u32 want = rb.base ? base::Min(rb.size, kRawBufWindow) : 0;
+      if (((rb.base | want) & 3) ||
+          !StageGuestBufferWrite(i, rb.base, want,
+                                 gcn::kGfxWriteTailDwords * 4, &raw_writes[i]))
+        return Decline(kNoRecomp);
+      if (rb.size > kRawBufWindow) {
+        static int warned = 0;
+        if (warned++ < 8)
+          BASE_LOGW("gpuvk", "written raw buffer {:#x}: {} bytes past the {} "
+                    "byte window are not writable", rb.base,
+                    rb.size - kRawBufWindow, kRawBufWindow);
+      }
+      raw_direct[i] = {raw_writes[i].buffer, 0};
+    }
+  }
+  GuestFlatView flat_view;
+  if (flat_binding >= 0) {
+    EndRegion();
+    base::Vector<GuestFlatAlias> aliases;
+    for (const GuestBufferWrite& write : raw_writes)
+      if (write.buffer && write.bytes)
+        aliases.push_back({write.base, write.bytes, write.buffer});
+    if (!StageGuestFlatView(flat_windows, aliases, &flat_view))
+      return Decline(kNoRecomp);
+    raw_direct[flat_binding] = {flat_view.table, 0};
+    // A read-only buffer inside a window or a written view reads those
+    // bytes, FLAT's stores among them, where the binding's alignment allows.
+    const u64 align = base::Max(Device().caps().storage_offset_alignment, 1u);
+    for (u32 i = 0; d.recomp->guest_memory_written && i < rp->raw_count;
+         i++) {
+      if (!(raw_guest_mask & (1u << i)) || ((raw_written >> i) & 1))
+        continue;
+      const auto& rb = d.bufs[i];
+      const u32 want = rb.base ? base::Min(rb.size, kRawBufWindow) : 0;
+      const auto bind = [&](u64 base, u64 bytes, rhi::Buffer* buffer,
+                            u64 at) {
+        const u64 offset = at + (rb.base - base);
+        if (!want || rb.base < base || rb.base + want > base + bytes ||
+            offset % align)
+          return false;
+        raw_direct[i] = {buffer, offset};
+        return true;
+      };
+      bool bound = false;
+      for (const GuestFlatAlias& alias : aliases)
+        bound = bound || bind(alias.base, alias.bytes, alias.buffer, 0);
+      for (size_t w = 0; !bound && w < flat_view.windows.size(); w++)
+        bound = bind(flat_view.windows[w].base, flat_view.windows[w].bytes,
+                     flat_view.arena, flat_view.offsets[w]);
+    }
+  }
   bool restart_region =
-      g_region.cur_rt != d.rt_base || g_region.cur_mrt_count != mrt_n ||
+      raw_written || flat_binding >= 0 || g_region.cur_rt != d.rt_base ||
+      g_region.cur_mrt_count != mrt_n ||
       g_region.cur_depth != d.depth_base ||
       g_region.cur_depth_slice != d.depth_slice ||
       g_region.cur_layers != d.rt_layers ||
@@ -1773,9 +2047,15 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
       rhi::Format multi_formats[kMaxTex] = {};
       for (u32 i = 0; i < multi_n; i++) {
         if (multi_storage[i]) {
-          multi_views[i] = g_rts[multi_storage[i]].view;
+          RTarget& target = g_rts[multi_storage[i]];
+          // The view's type matches the shader's image: 3D, or a one-layer
+          // 2D array for an arrayed one.
+          multi_views[i] = d.texs[i].is_3d     ? target.volume_view
+                           : d.texs[i].arrayed ? SampledView(target, 0, false,
+                                                             true)
+                                               : target.view;
           multi_layouts[i] = rhi::TextureState::kGeneral;
-          multi_formats[i] = g_rts[multi_storage[i]].fmt;
+          multi_formats[i] = target.fmt;
         } else if (multi_feedback[i]) {
           auto& src = g_rts[multi_feedback[i]];
           multi_views[i] =
@@ -1833,9 +2113,15 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
       rhi::Format multi_formats[kMaxTex] = {};
       for (u32 i = 0; i < multi_n; i++) {
         if (multi_storage[i]) {
-          multi_views[i] = g_rts[multi_storage[i]].view;
+          RTarget& target = g_rts[multi_storage[i]];
+          // The view's type matches the shader's image: 3D, or a one-layer
+          // 2D array for an arrayed one.
+          multi_views[i] = d.texs[i].is_3d     ? target.volume_view
+                           : d.texs[i].arrayed ? SampledView(target, 0, false,
+                                                             true)
+                                               : target.view;
           multi_layouts[i] = rhi::TextureState::kGeneral;
-          multi_formats[i] = g_rts[multi_storage[i]].fmt;
+          multi_formats[i] = target.fmt;
         } else if (multi_feedback[i]) {
           multi_views[i] =
               SampledView(g_rts[multi_feedback[i]], d.texs[i].swizzle, true,
@@ -1999,6 +2285,7 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
         (kCbInfo == 1 || d.vs_addr == (u64)kCbInfo)) {
       static int shown = 0;
       if (shown++ < 40) {
+        // The ring is write-combined (often VRAM): log the guest's copy.
         const float* f = reinterpret_cast<const float*>(cb.base);
         base::String line;
         base::FormatTo(line, "vs={:#x} bind={} base={:#x} n={} @0: ",
@@ -2058,6 +2345,11 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
         continue;
       const auto& rb = d.bufs[i];
       const u32 want = base::Min(rb.size, kRawBufWindow);
+      if (((raw_written >> i) & 1) || static_cast<int>(i) == flat_binding) {
+        sbo_dyn[i] = 0;
+        rawbuf_mask |= 1u << i;
+        continue;
+      }
       if (!want)
         continue;
       if (raw_direct[i].buffer) {
@@ -2110,7 +2402,8 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
     rhi::BindGroup* raw_set =
         base::AnyOf(raw_direct, raw_direct + rp->raw_count,
                     [](const CachedBuffer& b) { return b.buffer != nullptr; })
-            ? RawBufferBindings(raw_direct, d, rp->raw_count)
+            ? RawBufferBindings(raw_direct, d, rp->raw_count, raw_written,
+                                raw_writes, flat_binding, flat_view.table_bytes)
             : GetRawBufferBindGroup(rp->raw_count);
     if (!raw_set)
       return Decline(kRing);
@@ -2260,6 +2553,33 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
     list->EndConditional();
   DrawProfEnd();
   DrawCheckpoint(g_frame.list, g_frame.num, g_frame.draws, true);
+  if (raw_written) {
+    EndRegion();
+    for (GuestBufferWrite& write : raw_writes) {
+      if (!write.buffer || !write.bytes)
+        continue;
+      const u64 base = write.base, bytes = write.bytes;
+      if (!FinishGuestBufferWrite(write)) {
+        BASE_LOGW("gpuvk", "draw's buffer writes to {:#x} (+{}) not published",
+                  base, bytes);
+        continue;
+      }
+      InvalidateTexRange(base, bytes);
+      CsForgetGuestRange(base, bytes);
+    }
+  }
+  if (flat_binding >= 0) {
+    EndRegion();
+    const bool written = d.recomp->guest_memory_written;
+    const base::Vector<GuestFlatWindow> windows = flat_view.windows;
+    if (!FinishGuestFlatView(flat_view, written))
+      BASE_LOGW("gpuvk", "draw's FLAT writes not all published");
+    if (written)
+      for (const GuestFlatWindow& w : windows) {
+        InvalidateTexRange(w.base, w.bytes);
+        CsForgetGuestRange(w.base, w.bytes);
+      }
+  }
   {
     static int seq = 0;
     if (seq < kSeqN) {

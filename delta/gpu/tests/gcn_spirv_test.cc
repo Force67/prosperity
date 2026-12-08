@@ -69,6 +69,18 @@ bool HasBuiltin(const base::Vector<u32>& spirv, u32 builtin) {
   return false;
 }
 
+bool HasOp(const base::Vector<u32>& spirv, u32 op) {
+  for (size_t i = 5; i < spirv.size();) {
+    const u32 word_count = spirv[i] >> 16;
+    if (!word_count || i + word_count > spirv.size())
+      return false;
+    if ((spirv[i] & 0xFFFF) == op)
+      return true;
+    i += word_count;
+  }
+  return false;
+}
+
 bool Recompile(base::Vector<u32> code) {
   code.push_back(kEndPgm);
   code.resize(4096);
@@ -242,20 +254,23 @@ TEST(GcnSpirv, AcceptsImplementedNeoVectorFamilies) {
   EXPECT_TRUE(Recompile(base::move(code))) << "VOP3P";
 }
 
-TEST(GcnSpirv, RejectsUnsupportedNeoForms) {
+TEST(GcnSpirv, NeoOperandFormsAndStageLimits) {
   const IsaScope neo(gpu::gcn::IsaMode::kNeo);
 
-  EXPECT_FALSE(Recompile({Vop1(0x50, 249), 0}));
+  // SDWA (src0 = 249) and LDS_DIRECT (254) translate; their semantics are
+  // checked on the GPU in gcn_exec_sdwa_dpp_test.
+  EXPECT_TRUE(Recompile({Vop1(0x50, 249), 0}));
 
+  // The f16 interpolation reads the PS attribute setup; this is a VS.
   base::Vector<u32> interp;
   AppendVop3(interp, 0x342);
   EXPECT_FALSE(Recompile(base::move(interp)));
 
   base::Vector<u32> div_fixup;
   AppendVop3(div_fixup, 0x35f);
-  EXPECT_FALSE(Recompile(base::move(div_fixup)));
+  EXPECT_TRUE(Recompile(base::move(div_fixup)));
 
-  EXPECT_FALSE(Recompile({Vop1(0x50, 254)}));
+  EXPECT_TRUE(Recompile({Vop1(0x50, 254)}));
 }
 
 class WaveScope {
@@ -428,13 +443,34 @@ TEST(GcnSpirv, BaseVop3OutputModifiersAreNotIgnored) {
   EXPECT_TRUE(Recompile(base::move(integer)));
 }
 
+TEST(GcnSpirv, ComputedJumpsDeclineOnlyOutsideTheProgram) {
+  const auto sop1 = [](u32 op, u32 sdst, u32 s0) {
+    return (0x17du << 23) | (sdst << 16) | (op << 8) | s0;
+  };
+  const auto sop2 = [](u32 op, u32 sdst, u32 s0, u32 s1) {
+    return (2u << 30) | (op << 23) | (sdst << 16) | (s1 << 8) | s0;
+  };
+  // s_setpc_b64 / s_rfe_b64 through a pair the program never derives from
+  // its own address (user data): code we never saw.
+  EXPECT_FALSE(Recompile({sop1(0x20, 0, 2), 0xbf810000}));
+  EXPECT_FALSE(Recompile({sop1(0x22, 0, 2), 0xbf810000}));
+  // A target computed from s_getpc in another pair is dispatched at run time.
+  EXPECT_TRUE(Recompile({sop1(0x1f, 0, 0), sop2(0x00, 2, 0, 8),
+                         sop2(0x04, 3, 1, 128), sop1(0x20, 0, 2),
+                         0xbf810000}));
+}
+
 TEST(GcnSpirv, BaseSeaIslandsCorrectionsAreAcceptedOrRejectedExplicitly) {
   const IsaScope base(gpu::gcn::IsaMode::kBase);
 
   EXPECT_TRUE(Recompile({Vopc(0x88)}));
   EXPECT_TRUE(Recompile({(0xbu << 28) | (0x10u << 23)}));
+  // s_ttracedata (SIMM16 unused) and the s_cbranch_cdbg* debugger branches,
+  // which are never taken without a debugger, whatever their offset.
   EXPECT_TRUE(Recompile({0xbf960000}));
-  EXPECT_FALSE(Recompile({0xbf960001}));
+  EXPECT_TRUE(Recompile({0xbf960001}));
+  EXPECT_TRUE(Recompile({0xbf970001, 0xbe800380}));
+  EXPECT_TRUE(Recompile({0xbf9a0001, 0xbe800380}));
 
   base::Vector<u32> shift64;
   AppendVop3(shift64, 0x161);
@@ -448,9 +484,10 @@ TEST(GcnSpirv, BaseSeaIslandsCorrectionsAreAcceptedOrRejectedExplicitly) {
 
   base::Vector<u32> div_scale;
   AppendVop3(div_scale, 0x16d);
-  EXPECT_FALSE(Recompile(base::move(div_scale)));
+  EXPECT_TRUE(Recompile(base::move(div_scale)));
 
-  EXPECT_FALSE(Recompile({
+  // FLAT runs in a vertex shader too, through the draw's guest address map.
+  EXPECT_TRUE(Recompile({
       (0x37u << 26) | (0x0cu << 18),
       2u << 24,
   }));
@@ -489,4 +526,66 @@ TEST(GcnSpirv, SeedsPixelPositionFromFragCoord) {
   EXPECT_TRUE(HasBuiltin(recompiled.fs_spirv, 15));
 }
 
+// A depth-only alpha test: lanes the compare drops from EXEC are not valid at
+// "exp null done vm", so the pixel is discarded although nothing is exported.
+TEST(GcnSpirv, NullExportWithValidMaskDiscardsInactiveLanes) {
+  constexpr u32 kOpKill = 252;
+  const IsaScope base(gpu::gcn::IsaMode::kBase);
+  const u32 vs[4096] = {kEndPgm};
+  const u32 user_data[16] = {};
+  const u32 ps_input_ena = 1u << 1;
+  // v_cmpx_gt_f32 vcc, 0.5, v0; exp null [off x4] done vm
+  const u32 with_vm[4096] = {0x7c2800f0, 0xf8001890, 0, kEndPgm};
+  const auto killed =
+      gpu::gcn::Recompile(vs, with_vm, user_data, user_data, ps_input_ena);
+  ASSERT_TRUE(killed.ok);
+  EXPECT_TRUE(HasOp(killed.fs_spirv, kOpKill));
+  // Without vm the exec mask is not the valid mask: nothing is discarded.
+  const u32 no_vm[4096] = {0x7c2800f0, 0xf8000890, 0, kEndPgm};
+  const auto kept =
+      gpu::gcn::Recompile(vs, no_vm, user_data, user_data, ps_input_ena);
+  ASSERT_TRUE(kept.ok);
+  EXPECT_FALSE(HasOp(kept.fs_spirv, kOpKill));
+}
+
+bool HasDecoration(const base::Vector<u32>& spirv, u32 decoration) {
+  for (size_t i = 5; i < spirv.size();) {
+    const u32 word_count = spirv[i] >> 16;
+    if (!word_count || i + word_count > spirv.size())
+      return false;
+    if ((spirv[i] & 0xFFFF) == 71 && word_count >= 3 &&
+        spirv[i + 2] == decoration)
+      return true;
+    i += word_count;
+  }
+  return false;
+}
+
+// A parameter the PS reads both flat (P0) and per vertex (P10, passthrough
+// mode) must not leave the VS as a Flat output: the per-vertex input would
+// then see the provoking vertex's value at all three vertices.
+TEST(GcnSpirv, PerVertexReadParameterIsNotAFlatOutput) {
+  constexpr u32 kFlat = 14;
+  const IsaScope base(gpu::gcn::IsaMode::kBase);
+  // exp param0 v0, v0, v0, v0 done
+  const u32 vs[4096] = {0xf800020f, 0, kEndPgm};
+  const u32 user_data[16] = {};
+  u32 cntl[32] = {};
+  cntl[0] = 0x420;  // FLAT_SHADE | OFFSET[5]: passthrough
+  // v_interp_mov_f32 v1, p0, attr0.x; [v_interp_mov_f32 v0, p10, attr0.x;]
+  // exp mrt0 v0, v1, v0, v0 done vm
+  const u32 per_vertex[4096] = {0xc8060002, 0xc8020000, 0xf800180f,
+                                0x00000100, kEndPgm};
+  const auto pv = gpu::gcn::Recompile(vs, per_vertex, user_data, user_data,
+                                      0x2, cntl, 1);
+  ASSERT_TRUE(pv.ok);
+  EXPECT_FALSE(HasDecoration(pv.vs_spirv, kFlat));
+  const u32 flat_only[4096] = {0xc8060002, 0xf800180f, 0x00000101, kEndPgm};
+  const auto flat = gpu::gcn::Recompile(vs, flat_only, user_data, user_data,
+                                        0x2, cntl, 1);
+  ASSERT_TRUE(flat.ok);
+  EXPECT_TRUE(HasDecoration(flat.vs_spirv, kFlat));
+}
+
 }  // namespace
+

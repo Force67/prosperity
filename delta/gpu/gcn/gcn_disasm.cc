@@ -663,7 +663,11 @@ base::String DsName(u32 op) {
       return "ds_or_src2_b32";
     case 0x8b:
       return "ds_xor_src2_b32";
+    // The Sea Islands document puts the src2 writes at 0x8c/0xcc, LLVM's
+    // gfx6/gfx7 tables at 0x8d/0xcd; the other slot is free either way, so
+    // both decode.
     case 0x8c:
+    case 0x8d:
       return "ds_write_src2_b32";
     case 0x92:
       return "ds_min_src2_f32";
@@ -694,6 +698,7 @@ base::String DsName(u32 op) {
     case 0xcb:
       return "ds_xor_src2_b64";
     case 0xcc:
+    case 0xcd:
       return "ds_write_src2_b64";
     case 0xd2:
       return "ds_min_src2_f64";
@@ -1498,8 +1503,8 @@ base::String OperandsDs(const Inst& inst) {
     dst_count = 2;
     data0_count = 2;
     data1_count = 2;
-  } else if ((op >= 0x80 && op <= 0x8c) || (op >= 0x92 && op <= 0x93) ||
-             (op >= 0xc0 && op <= 0xcc) || (op >= 0xd2 && op <= 0xd3)) {
+  } else if ((op >= 0x80 && op <= 0x8d) || (op >= 0x92 && op <= 0x93) ||
+             (op >= 0xc0 && op <= 0xcd) || (op >= 0xd2 && op <= 0xd3)) {
     src2_offset = true;
   } else if (op == 0xde || op == 0xdf) {
     data0_count = op == 0xde ? 3 : 4;
