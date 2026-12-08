@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "base/arch.h"
+#include "base/atomic.h"
 #include "base/logging.h"
 #include "guest/session.h"
 #include "guest_abi.h"
@@ -621,15 +622,36 @@ uintptr_t Lv2Trampoline(const void* handler, u32 sid) {
 #endif
 }
 
-uintptr_t Lv2Lookup(u32 sid) {
+static uintptr_t Lv2Resolve(u32 sid, bool ps5) {
   if (const ContextHandler handler = Lv2ContextHandler(sid))
     if (const uintptr_t trampoline = Lv2ContextTrampoline(handler, sid))
       return trampoline;
   // PS5 titles route to the Prospero table (FreeBSD 11 ABI); never the Orbis
   // one.
+  return ps5 ? Lv2GetPs5(sid) : Lv2Get(sid);
+}
+
+// Resolving an id scans its table, and a title that spins on sched_yield
+// (P.T.: 5 million a second) pays that on every call, so each id's answer is
+// kept per platform for the session.
+uintptr_t Lv2Lookup(u32 sid) {
+  constexpr u32 kCached = 1024;
+  static base::Atomic<uintptr_t> cache[2][kCached];
+  static const guest::SessionReset reset_cache([] {
+    for (auto& platform : cache)
+      for (auto& entry : platform)
+        entry.store(0, base::memory_order_relaxed);
+  });
   auto* pr = Process::GetActive();
-  if (pr && pr->GetPlatform() == Process::Platform::kPs5)
-    return Lv2GetPs5(sid);
-  return Lv2Get(sid);
+  const bool ps5 = pr && pr->GetPlatform() == Process::Platform::kPs5;
+  if (!pr || sid >= kCached)
+    return Lv2Resolve(sid, ps5);
+  base::Atomic<uintptr_t>& entry = cache[ps5][sid];
+  uintptr_t handler = entry.load(base::memory_order_relaxed);
+  if (!handler) {
+    handler = Lv2Resolve(sid, ps5);
+    entry.store(handler, base::memory_order_relaxed);
+  }
+  return handler;
 }
 }  // namespace kern
