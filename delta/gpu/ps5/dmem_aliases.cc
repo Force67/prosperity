@@ -44,10 +44,32 @@ base::Vector<Piece> FilePieces() {
   return pieces;
 }
 
-base::Vector<Range> FindAliased(base::Vector<Piece> pieces) {
-  base::Sort(pieces.begin(), pieces.end(), [](const Piece& a, const Piece& b) {
+// Bottom-up merge sort by file, then offset. base::Sort goes quadratic on
+// these lists, and FindAliased does not depend on the order of equal keys.
+void SortPieces(base::Vector<Piece>& pieces) {
+  const auto less = [](const Piece& a, const Piece& b) {
     return a.file != b.file ? a.file < b.file : a.offset < b.offset;
-  });
+  };
+  const size_t n = pieces.size();
+  base::Vector<Piece> merged(n);
+  for (size_t width = 1; width < n; width *= 2) {
+    for (size_t lo = 0; lo < n; lo += 2 * width) {
+      const size_t mid = base::Min(lo + width, n);
+      const size_t hi = base::Min(lo + 2 * width, n);
+      size_t a = lo, b = mid, out = lo;
+      while (a < mid && b < hi)
+        merged[out++] = less(pieces[b], pieces[a]) ? pieces[b++] : pieces[a++];
+      while (a < mid)
+        merged[out++] = pieces[a++];
+      while (b < hi)
+        merged[out++] = pieces[b++];
+    }
+    pieces.swap(merged);
+  }
+}
+
+base::Vector<Range> FindAliased(base::Vector<Piece> pieces) {
+  SortPieces(pieces);
   base::Vector<Range> aliased;
   u64 previous_end = 0;
   for (size_t i = 0; i < pieces.size(); i++) {
@@ -98,9 +120,9 @@ bool Overlaps(const base::Vector<Range>& set, u64 first, u64 end) {
 
 void Refresh() {
   HostMappings();
-  if (g_aliased_version == HostMappingsVersion())
+  if (g_aliased_version == HostFileMappingsVersion())
     return;
-  g_aliased_version = HostMappingsVersion();
+  g_aliased_version = HostFileMappingsVersion();
   static base::Vector<Piece> files;
   static const guest::SessionReset reset_files(
       [] { guest::ResetResource(files); });

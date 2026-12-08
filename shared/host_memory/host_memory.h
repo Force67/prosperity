@@ -70,6 +70,8 @@ bool IsMemoryRangeMapped(const void* addr, size_t len);
 void TrackMemoryMapping(void* addr, size_t len, bool reserved = false);
 void ForgetMemoryMapping(void* addr, size_t len);
 u64 MemoryMappingIdentity(const void* addr, size_t len);
+// Changes whenever a tracked mapping is added or removed.
+u64 MemoryMappingGeneration();
 
 size_t MappedMemoryPrefix(const void* addr, size_t max_len);
 

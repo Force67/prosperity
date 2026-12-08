@@ -5,14 +5,19 @@
 #include "base/algorithm.h"
 #include "base/atomic.h"
 #include "base/containers/hash_map.h"
+#include "base/containers/pair.h"
 #include "base/containers/vector.h"
+#include "base/logging.h"
 #include "base/math/value_bounds.h"
+#include "base/memory/move.h"
 #include "base/threading/lock_guard.h"
 #include "base/threading/mutex.h"
+#include "base/time/time.h"
 #include "gpu/guest_memory.h"
 #include "gpu/ps5/guest_address.h"
 #include "guest/session.h"
 #include "host_memory/host_memory.h"
+#include "options/options.h"
 
 namespace gpu::ps5 {
 namespace {
@@ -20,6 +25,30 @@ base::Atomic<bool> g_mappings_stale{true};
 base::Atomic<bool> g_mappings_forced{false};
 base::Atomic<bool> g_remaps_reported{false};
 u64 g_mappings_version = 0;
+u64 g_file_mappings_version = 0;
+
+DELTA_OPTION(bool, kMapsStats, "DELTA_GPU_MAPS_STATS", false);
+
+struct MapsStats {
+  u64 window_ns = 0, parse_ns = 0;
+  u32 frame = 0, stale = 0, forced = 0, changed = 0, lines = 0, found = 0;
+};
+MapsStats g_maps_stats;
+
+void ReportMapsStats(u64 now) {
+  MapsStats& s = g_maps_stats;
+  if (!s.window_ns)
+    s.window_ns = now;
+  if (now - s.window_ns < 5'000'000'000ull)
+    return;
+  BASE_LOGI("maps",
+            "parses frame={} stale={} forced={} changed={} found={} lines={} "
+            "parse={:.1f} ms/s",
+            s.frame, s.stale, s.forced, s.changed, s.found, s.lines,
+            s.parse_ns / 1e6 / ((now - s.window_ns) / 1e9));
+  s = {};
+  s.window_ns = now;
+}
 }  // namespace
 
 bool ParseHostMapping(std::string_view line, HostMapping& mapping) {
@@ -74,6 +103,10 @@ u64 HostMappingsVersion() {
   return g_mappings_version;
 }
 
+u64 HostFileMappingsVersion() {
+  return g_file_mappings_version;
+}
+
 void MarkHostMappingsStale() {
   g_mappings_stale.store(true, base::memory_order_release);
 }
@@ -98,20 +131,57 @@ const base::Vector<HostMapping>& HostMappings() {
        !g_mappings_stale.exchange(false, base::memory_order_acq_rel)))
     return mappings;
   g_mappings_stale.store(false, base::memory_order_release);
+  const u64 parse_start = kMapsStats ? base::TickClock::NowNs() : 0;
+  if (kMapsStats)
+    (new_frame ? g_maps_stats.frame
+               : forced ? g_maps_stats.forced
+                        : g_maps_stats.stale)++;
   parsed_in_frame++;
   generation = gpu::MemoryGeneration();
-  g_mappings_version++;
-  mappings.clear();
+  base::Vector<HostMapping> parsed;
   FILE* maps = std::fopen("/proc/self/maps", "r");
-  if (!maps)
-    return mappings;
-  char line[1024];
-  while (std::fgets(line, sizeof(line), maps)) {
-    HostMapping m{};
-    if (ParseHostMapping(line, m) && m.perm[0] == 'r')
-      mappings.push_back(m);
+  if (maps) {
+    char line[1024];
+    while (std::fgets(line, sizeof(line), maps)) {
+      HostMapping m{};
+      if (ParseHostMapping(line, m) && m.perm[0] == 'r')
+        parsed.push_back(m);
+    }
+    std::fclose(maps);
   }
-  std::fclose(maps);
+  // Consumers key their derived state on the version; an identical parse
+  // keeps it.
+  const auto same = [](const HostMapping& a, const HostMapping& b) {
+    return a.begin == b.begin && a.end == b.end && a.offset == b.offset &&
+           a.inode == b.inode && a.major == b.major && a.minor == b.minor &&
+           !std::memcmp(a.perm, b.perm, 4);
+  };
+  bool changed = !maps || parsed.size() != mappings.size();
+  for (u32 i = 0; !changed && i < parsed.size(); i++)
+    changed = !same(parsed[i], mappings[i]);
+  if (changed) {
+    u32 a = 0, b = 0;
+    for (;; a++, b++) {
+      while (a < parsed.size() && !parsed[a].inode)
+        a++;
+      while (b < mappings.size() && !mappings[b].inode)
+        b++;
+      if (a == parsed.size() || b == mappings.size() ||
+          !same(parsed[a], mappings[b]))
+        break;
+    }
+    if (a != parsed.size() || b != mappings.size())
+      g_file_mappings_version++;
+    g_mappings_version++;
+    mappings.swap(parsed);
+  }
+  if (kMapsStats) {
+    const u64 now = base::TickClock::NowNs();
+    g_maps_stats.parse_ns += now - parse_start;
+    g_maps_stats.lines = static_cast<u32>(mappings.size());
+    g_maps_stats.changed += changed;
+    ReportMapsStats(now);
+  }
   return mappings;
 }
 
@@ -130,6 +200,15 @@ bool IsGuestWritable(u64 base, u64 bytes) {
   return at >= end;
 }
 
+u32 FindHostMapping(const base::Vector<HostMapping>& mappings, u64 address) {
+  const HostMapping* above = base::UpperBound(
+      mappings.data(), mappings.data() + mappings.size(), address,
+      [](u64 v, const HostMapping& m) { return v < m.begin; });
+  if (above != mappings.data() && address < (above - 1)->end)
+    return static_cast<u32>(above - 1 - mappings.data());
+  return static_cast<u32>(mappings.size());
+}
+
 base::Vector<render::GuestMemoryRange> GuestMemoryRanges(
     const base::Vector<u64>& addresses) {
   base::Vector<render::GuestMemoryRange> result;
@@ -141,10 +220,8 @@ base::Vector<render::GuestMemoryRange> GuestMemoryRanges(
     pools.assign(noted.ranges, noted.ranges + noted.count.load());
   }
   const auto known = [](u64 address) {
-    for (const HostMapping& m : HostMappings())
-      if (address >= m.begin && address < m.end)
-        return true;
-    return false;
+    const base::Vector<HostMapping>& mappings = HostMappings();
+    return FindHostMapping(mappings, address) < mappings.size();
   };
   static base::HashSet<u64> unmapped;
   static const guest::SessionReset reset_unmapped(
@@ -156,11 +233,74 @@ base::Vector<render::GuestMemoryRange> GuestMemoryRanges(
   }
   bool stale = false;
   for (u64 address : addresses)
-    if (!known(address) && unmapped.insert(address & ~u64(0xFFF)).second)
+    if (!known(address) && unmapped.insert(address & ~u64(0xFFF)).second) {
+      if (kMapsStats && g_maps_stats.forced < 4)
+        BASE_LOGI("maps", "unknown {:#x} mapped={}", address,
+                  host_memory::IsMemoryRangeMapped(
+                      reinterpret_cast<const void*>(address), 1));
       stale = true;
+    }
   if (stale)
     g_mappings_forced.store(true, base::memory_order_release);
-  for (const HostMapping& m : HostMappings()) {
+  const base::Vector<HostMapping>& mappings = HostMappings();
+  const u32 count = static_cast<u32>(mappings.size());
+  if (kMapsStats && stale)
+    for (u64 address : addresses)
+      if (FindHostMapping(mappings, address) < count &&
+          unmapped.find(address & ~u64(0xFFF)) != unmapped.end())
+        g_maps_stats.found++;
+
+  // The answer depends only on the parsed mappings, the tracked host
+  // mappings, the pools and which mappings hold an explicit address.
+  struct Memo {
+    u64 version = ~0ull, host_generation = 0;
+    u32 pools = 0;
+    base::HashMap<u64, base::Pair<base::Vector<u32>,
+                                  base::Vector<render::GuestMemoryRange>>>
+        results;
+  };
+  static Memo memo;
+  static const guest::SessionReset reset_memo(
+      [] { guest::ResetResource(memo); });
+  const u64 host_generation = host_memory::MemoryMappingGeneration();
+  if (memo.version != HostMappingsVersion() ||
+      memo.host_generation != host_generation ||
+      memo.pools != pools.size()) {
+    memo.version = HostMappingsVersion();
+    memo.host_generation = host_generation;
+    memo.pools = static_cast<u32>(pools.size());
+    memo.results.clear();
+  }
+  base::Vector<u32> explicit_maps;
+  for (u64 address : addresses) {
+    const u32 at = FindHostMapping(mappings, address);
+    if (at < count)
+      explicit_maps.push_back(at);
+  }
+  base::Sort(explicit_maps.begin(), explicit_maps.end());
+  explicit_maps.erase(base::Unique(explicit_maps.begin(), explicit_maps.end()),
+                      explicit_maps.end());
+  u64 memo_key = 1469598103934665603ull;
+  for (u32 i : explicit_maps)
+    memo_key = (memo_key ^ i) * 1099511628211ull;
+  if (const auto it = memo.results.find(memo_key);
+      it != memo.results.end() && it->second.first == explicit_maps)
+    return it->second.second;
+
+  // Mappings are in address order, so each pool overlaps a run of them.
+  base::Vector<u32> candidates = explicit_maps;
+  for (const auto& pool : pools) {
+    const HostMapping* at = base::UpperBound(
+        mappings.data(), mappings.data() + count, pool.base,
+        [](u64 v, const HostMapping& m) { return v < m.end; });
+    for (; at != mappings.data() + count && at->begin < pool.end; ++at)
+      candidates.push_back(static_cast<u32>(at - mappings.data()));
+  }
+  base::Sort(candidates.begin(), candidates.end());
+  candidates.erase(base::Unique(candidates.begin(), candidates.end()),
+                   candidates.end());
+  for (u32 index : candidates) {
+    const HostMapping& m = mappings[index];
     const unsigned long long begin = m.begin, end = m.end, offset = m.offset,
                              inode = m.inode;
     const unsigned major = m.major, minor = m.minor;
@@ -173,9 +313,11 @@ base::Vector<render::GuestMemoryRange> GuestMemoryRanges(
       if (!identity)
         identity = 1;
     }
-    const bool explicit_address = base::AnyOf(
-        addresses.begin(), addresses.end(),
-        [&](u64 address) { return address >= begin && address < end; });
+    const u32* found = base::LowerBound(
+        explicit_maps.data(), explicit_maps.data() + explicit_maps.size(),
+        index);
+    const bool explicit_address =
+        found != explicit_maps.data() + explicit_maps.size() && *found == index;
     const auto add_range = [&](u64 lo, u64 hi) {
       const u64 backing = inode
                               ? identity
@@ -220,6 +362,12 @@ base::Vector<render::GuestMemoryRange> GuestMemoryRanges(
     }
     unique.push_back(range);
   }
+  if (memo.results.size() > 256)
+    memo.results.clear();
+  memo.results.insert_or_assign(
+      memo_key,
+      base::Pair<base::Vector<u32>, base::Vector<render::GuestMemoryRange>>{
+          base::move(explicit_maps), unique});
   return unique;
 #else
   return result;
@@ -232,6 +380,7 @@ const guest::SessionReset g_session_reset([] {
   guest::ResetResource(g_mappings_forced);
   guest::ResetResource(g_remaps_reported);
   guest::ResetResource(g_mappings_version);
+  guest::ResetResource(g_file_mappings_version);
 });
 }  // namespace
 

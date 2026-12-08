@@ -31,6 +31,7 @@ struct MappingRegistry {
   base::Mutex lock;
   base::Map<uintptr_t, Mapping> mappings;
   u64 next_identity = 0;
+  base::Atomic<u64> generation{0};
   bool session = false;
   base::Map<uintptr_t, uintptr_t> owned;
   MappingStats stats;
@@ -42,6 +43,7 @@ MappingRegistry& MappingState() {
 }
 
 void ForgetMapping(MappingRegistry& state, uintptr_t begin, uintptr_t end) {
+  state.generation.fetch_add(1, base::memory_order_release);
   auto& mappings = state.mappings;
   auto it = mappings.upper_bound(begin);
   if (it != mappings.begin())
@@ -123,6 +125,10 @@ u64 MemoryMappingIdentity(const void* addr, size_t len) {
     ++it;
   }
   return hash ? hash : 1;
+}
+
+u64 MemoryMappingGeneration() {
+  return MappingState().generation.load(base::memory_order_acquire);
 }
 
 static int ProtectionToPosix(PageProtection prot) {

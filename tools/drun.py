@@ -555,7 +555,7 @@ class Perf:
                "--proc-map-timeout", "60000", "--", "sleep", str(self.secs)]
         if os.environ.get("DRUN_PERF_CALLGRAPH"):
             cmd[cmd.index("4000")] = "1000"
-            cmd[2:2] = ["--call-graph", "dwarf,16384"]
+            cmd[2:2] = ["--user-callchains", "--call-graph", "dwarf,16384"]
         # DRUN_PERF_EVENT=sched:sched_switch: where the threads block.
         if os.environ.get("DRUN_PERF_EVENT"):
             i = cmd.index("cpu-clock:u")
