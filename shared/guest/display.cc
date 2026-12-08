@@ -83,7 +83,7 @@ void WaitVblank() {
 void SetFlipRate(int rate) {
   auto& state = Display();
   base::LockGuard lock(state.mutex);
-  state.rate = std::clamp(rate, 0, 2);
+  state.rate = std::clamp(kFlipRate >= 0 ? kFlipRate : rate, 0, 2);
 }
 
 bool QueueFlip(int mode, base::Function<void()> complete) {

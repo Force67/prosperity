@@ -283,6 +283,7 @@ i32 DceDevice::Ioctl(u32 cmd, void* data) {
         return 0;
       case 6:
         // video output client's flip-rate backend passes {6, handle, rate}.
+        BASE_LOGI("dce", "flip rate {} (every {} vblanks)", s[2], s[2] + 1);
         guest::display::SetFlipRate(static_cast<int>(s[2]));
         return 0;
       case 9: {
