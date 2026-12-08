@@ -418,6 +418,16 @@ void DispatchCompute(render::Renderer&,
 }
 }  // namespace gpu::ps5
 
+namespace gpu::rdna {
+u64 MeshProbeShader() {
+  return 0;
+}
+}  // namespace gpu::rdna
+
+namespace gpu::render::trace {
+void InitMeshProbe() {}
+}  // namespace gpu::render::trace
+
 namespace gpu::render {
 struct BackendState {};
 u32 g_submit_queue = 0;
@@ -460,6 +470,9 @@ void EndFrame(Renderer&, u64 base) {
 }
 void Draw(Renderer&, const DrawInfo&) {}
 bool FlushCsWrites(Renderer&, const char*) {
+  return true;
+}
+bool FlushCsWritesForReaders(Renderer&, const char*) {
   return true;
 }
 bool ReadGds(Renderer&, u32 offset, void* data, u32 bytes) {

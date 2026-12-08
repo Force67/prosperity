@@ -140,21 +140,30 @@ add_delta_test(memory_budget_test
   SOURCES memory_budget_test.cc
   DEPS delta_kern)
 
-add_delta_test(context_test
-  SOURCES context_test.cc
-  DEPS delta_kern xbyak)
+# Emits x86-64 with xbyak and runs it on the host.
+if(DELTA_BACKEND STREQUAL "NATIVE")
+  add_delta_test(context_test
+    SOURCES context_test.cc
+    DEPS delta_kern xbyak)
+endif()
 
 add_delta_test(streamwrite_test
   SOURCES streamwrite_test.cc
   DEPS delta_kern)
 
-add_delta_test(signal_test
-  SOURCES signal_test.cc
-  DEPS delta_kern xbyak)
+# Emits x86-64 with xbyak and runs it on the host.
+if(DELTA_BACKEND STREQUAL "NATIVE")
+  add_delta_test(signal_test
+    SOURCES signal_test.cc
+    DEPS delta_kern xbyak)
+endif()
 
-add_delta_test(pmc_test
-  SOURCES pmc_test.cc
-  DEPS delta_kern)
+# Programs AMD event selects, which only an x86 host PMU counts.
+if(DELTA_BACKEND STREQUAL "NATIVE")
+  add_delta_test(pmc_test
+    SOURCES pmc_test.cc
+    DEPS delta_kern)
+endif()
 
 add_delta_test(apr_test
   SOURCES apr_test.cc

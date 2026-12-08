@@ -164,6 +164,7 @@ inline bool TrkRd64(u64 va, u64& out) {
   return true;
 }
 
+#if defined(__x86_64__)
 // Skipped guest asserts, counted per site: the first hit of every site and each
 // power of ten after it are logged, so a site that fires in a loop shows up as
 // one climbing line instead of hiding behind the first sites to assert.
@@ -237,6 +238,7 @@ void NoteSkippedAssert(const greg_t* g, u8 vector) {
   if (kAssertDump && rip == kAssertDump && hits <= 3)
     DumpAssertSite(g);
 }
+#endif
 // Re-walk the title's size-ordered free tree like the faulting insert and name
 // the FIELD holding the bad pointer (the insert only ever has the VALUE in a
 // register). The walk (eboot+0x48a70, dlmalloc-shaped): state+0x80 is tree head

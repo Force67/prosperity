@@ -20,6 +20,8 @@
 #include "options/options.h"
 
 namespace kern::probe {
+// Host debug registers and int3 single-stepping: native x86-64 only.
+#if defined(__x86_64__)
 namespace {
 DELTA_OPTION(const char*,
              kHwWatch,
@@ -181,5 +183,13 @@ bool OnHwWatchTrap(siginfo_t* si, void* ucv) {
   }
   return false;
 }
+
+#else
+void ArmHwWatchThread() {}
+
+bool OnHwWatchTrap(siginfo_t*, void*) {
+  return false;
+}
+#endif
 
 }  // namespace kern::probe

@@ -18,6 +18,8 @@
 #include "options/options.h"
 
 namespace kern::probe {
+// Host debug registers and int3 single-stepping: native x86-64 only.
+#if defined(__x86_64__)
 namespace {
 DELTA_OPTION(const char*,
              kGuestBreak,
@@ -193,5 +195,13 @@ bool OnGuestBreakTrap(void* ucv) {
   }
   return false;
 }
+
+#else
+void ArmGuestBreaks(Module&) {}
+
+bool OnGuestBreakTrap(void*) {
+  return false;
+}
+#endif
 
 }  // namespace kern::probe

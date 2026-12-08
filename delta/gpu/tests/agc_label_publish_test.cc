@@ -13,7 +13,7 @@ Renderer& DefaultRenderer() {
   static Renderer renderer;
   return renderer;
 }
-bool FlushCsWrites(Renderer&, const char*) {
+bool FlushCsWritesForReaders(Renderer&, const char*) {
   g_guest_result = g_staged_result;
   return true;
 }
