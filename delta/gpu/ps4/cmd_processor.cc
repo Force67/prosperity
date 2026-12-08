@@ -961,6 +961,24 @@ u32 WalkDcb(render::Renderer& renderer,
       case IT_DMA_DATA:
         QueueDmaData(renderer, body, count);
         break;
+      case IT_COND_EXEC: {
+        // The next `skip` dwords run only while the flag dword is nonzero.
+        if (count < 4)
+          break;
+        const u64 flag = PacketAddress(body, 0);
+        const u32 skip = body[3] & 0x3FFF;
+        if (!IsGuestAddress(flag) || !gpu::IsReadableRangeCached(flag, 4))
+          break;
+        u32 value = 0;
+        if (!GuestRenderQueue().running() ||
+            !GuestRenderQueue().PendingWriteValue(flag, &value)) {
+          FlushForWalkRead(renderer, flag, 4, "cond-exec");
+          value = *reinterpret_cast<const volatile u32*>(flag);
+        }
+        if (value == 0)
+          i += base::Min(skip, words - (i + 1 + count));
+        break;
+      }
       case IT_WRITE_DATA:
         if (count == 4 || count == 5)
           GuestRenderQueue().NotePendingValue(

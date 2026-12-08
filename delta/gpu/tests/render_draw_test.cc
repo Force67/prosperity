@@ -1201,6 +1201,44 @@ TEST(VkDraw, LdsBindingsDoNotRequireRawBufferDescriptors) {
   EXPECT_EQ(pixel[3], 255);
 }
 
+TEST(GcnCompute, Ps4CondExecSkipsItsBlockWhileTheFlagIsZero) {
+  options::Init();
+  auto& renderer = gpu::render::DefaultRenderer();
+  if (!gpu::render::Init(renderer))
+    GTEST_SKIP() << "A graphics device is required";
+  EnableWriteTracking();
+  auto* memory = static_cast<u32*>(
+      host_memory::AllocMem(reinterpret_cast<void*>(0x1250000000ull), 65536,
+                            host_memory::PageProtection::kW,
+                            host_memory::AllocationType::kReservecommit));
+  ASSERT_NE(memory, nullptr);
+  const u64 flag = reinterpret_cast<u64>(memory);
+  const u64 target = reinterpret_cast<u64>(memory + 64);
+  for (u32 value : {0u, 1u}) {
+    SCOPED_TRACE(value);
+    memory[0] = value;
+    memory[64] = 0;
+    gpu::render::CollectGuestWrites();
+    base::Vector<u32> packets;
+    const auto packet = [&](u32 opcode, std::initializer_list<u32> body) {
+      packets.push_back(0xc0000000u | ((body.size() - 1) << 16) |
+                        (opcode << 8));
+      packets.insert(packets.end(), body);
+    };
+    // The block is the WRITE_DATA packet: a header and four body dwords.
+    packet(gpu::IT_COND_EXEC, {u32(flag), u32(flag >> 32), 0, 5});
+    packet(gpu::IT_WRITE_DATA,
+           {5u << 8, u32(target), u32(target >> 32), 0x12345678});
+    gpu::render::BeginFrame(renderer);
+    gpu::ps4::SubmitRingDcb(packets.data(), packets.size() * sizeof(u32));
+    gpu::ps4::StopRenderQueue();
+    gpu::render::EndFrame(renderer, 0);
+    gpu::render::Device().WaitIdle();
+    EXPECT_EQ(memory[64], value ? 0x12345678u : 0u);
+  }
+  host_memory::FreeMem(memory, 65536);
+}
+
 TEST(GcnCompute, Ps4IndirectPacketsKeepGroupCountsOnTheGpu) {
   const StagedComputeOnly staged;
   options::Init();
