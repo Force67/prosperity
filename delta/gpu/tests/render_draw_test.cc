@@ -3248,6 +3248,48 @@ TEST(VkDraw, IndexedRawVerticesUseLoadedDescriptorStride) {
   EXPECT_EQ(halves, (base::Array<u32, 2>{1, 1}));
 }
 
+// A PS5 draw cache key does not cover descriptor contents, so the translator
+// must report every descriptor field it compiles in: the draw path compares
+// them and takes a variant when they differ.
+TEST(VkDraw, RdnaReportsTheDescriptorStrideAndFormatItBakes) {
+  options::Init();
+  auto& renderer = gpu::render::DefaultRenderer();
+  if (!gpu::render::Init(renderer))
+    GTEST_SKIP() << "A Vulkan device is required";
+  const u32 vs[4096] = {0x7e020280, 0x7e040280, 0x7e0602f2,
+                        0xf80008cf, 0x03020100, 0xbf810000};
+  // A pixel shader buffer_load_format_xy; a vertex shader fetch would become
+  // a vertex input instead, which takes its stride from each draw.
+  const u32 ps[4096] = {0xf4080400, 0xfa000000, 0xe0042000,
+                        0x80040000, 0x7e0002f2, 0x7e020280,
+                        0xf800080f, 0x00010100, 0xbf810000};
+  const base::Array<float, 4> vertices = {-.5f, 99.f, .5f, 99.f};
+  const u64 vb = reinterpret_cast<u64>(vertices.data());
+  constexpr u32 kWord3 = 0x21014fac;
+  for (u32 stride : {8u, 16u}) {
+    SCOPED_TRACE(stride);
+    const u32 descriptor[4] = {u32(vb), u32(vb >> 32) | (stride << 16), 2,
+                               kWord3};
+    const u64 table = reinterpret_cast<u64>(descriptor);
+    const u32 user_data[32] = {u32(table), u32(table >> 32)};
+    gpu::rdna::NextProgramGeneration();
+    const auto program = gpu::rdna::Recompile({.vs_code = vs,
+                                               .ps_code = ps,
+                                               .vs_user_data = user_data,
+                                               .ps_user_data = user_data});
+    ASSERT_TRUE(program.ok);
+    // Direct guest memory reads the descriptor at run time.
+    if (program.direct) {
+      EXPECT_TRUE(program.baked_buffers.empty());
+      continue;
+    }
+    ASSERT_EQ(program.baked_buffers.size(), 1u);
+    const gpu::gcn::BakedBuffer& baked = program.baked_buffers[0];
+    EXPECT_EQ(baked.stage, 1u);
+    EXPECT_EQ(baked.format_stride, ((kWord3 >> 12) & 0x7F) | stride << 8);
+  }
+}
+
 TEST(VkDraw, Ps5DepthClearUsesRegisterValueInsteadOfVertexDepth) {
   options::Init();
   auto& renderer = gpu::render::DefaultRenderer();

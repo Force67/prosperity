@@ -26,6 +26,7 @@
 #include "gpu/ps5/guest_address.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
 #include "gpu/ps5/shader_cache.h"
+#include "hash/fnv.h"
 
 namespace {
 DELTA_OPTION(bool, kNoDepth, "DELTA_GPU_NODEPTH", false);
@@ -325,6 +326,54 @@ void ResolveRasterState(const Regs& regs, render::DrawInfo& d) {
     d.viewport_y_scale = d.rt_h * -0.5f;
     d.viewport_y_offset = d.rt_h * 0.5f;
   }
+}
+
+// 0 when this draw's buffer descriptors match the ones `rc` compiled in;
+// otherwise a hash of this draw's values, which keys the variant that matches.
+// Each stage resolves exactly as rdna::Recompile does (ResolveBuffers is
+// memoized, so this repeats a lookup, not a walk). A descriptor the draw cannot
+// resolve keeps its baked value: the compile could not have baked another.
+u64 BakedVariant(const gcn::Recompiled& rc, const GraphicsShaderState& s) {
+  if (rc.baked_buffers.empty())
+    return 0;
+  const u64 gs_table = s.ngg.gs_code ? s.ngg.gs_user_data_addr : 0;
+  ResolvedBuffers stages[3];
+  bool resolved[3] = {};
+  const auto stage_buffers = [&](u8 stage) -> const ResolvedBuffers& {
+    if (!resolved[stage]) {
+      resolved[stage] = true;
+      if (stage == 0)
+        stages[0] = rdna::ResolveBuffers(
+            reinterpret_cast<const u32*>(s.vs_addr), s.vs_user_data,
+            s.vs_user_sgprs, 8, 4096, gs_table);
+      else if (stage == 1 && s.ps_addr)
+        stages[1] =
+            rdna::ResolveBuffers(reinterpret_cast<const u32*>(s.ps_addr),
+                                 s.ps_user_data, s.ps_user_sgprs, 0);
+      else if (stage == 2 && s.ngg.gs_code)
+        stages[2] = rdna::ResolveBuffers(s.ngg.gs_code, s.vs_user_data,
+                                         s.vs_user_sgprs, 8, 4096, gs_table);
+    }
+    return stages[stage];
+  };
+  bool differs = false;
+  u64 h = hash::kFnvOffset;
+  for (const gcn::BakedBuffer& b : rc.baked_buffers) {
+    if (b.stage > 2)
+      continue;
+    const ResolvedBuffers& stage = stage_buffers(b.stage);
+    const auto it = stage.find(b.pc);
+    u32 format_stride = b.format_stride, soffset = b.soffset;
+    if (it != stage.end() && it->second.descriptor_valid) {
+      format_stride = rdna::BakedFormatStride(it->second);
+      if (b.uses_soffset && it->second.soffset_valid)
+        soffset = it->second.soffset;
+    }
+    differs |= format_stride != b.format_stride || soffset != b.soffset;
+    h = hash::Fnv1a64Mix(h, u64(b.stage) << 32 | b.pc);
+    h = hash::Fnv1a64Mix(h, u64(soffset) << 32 | format_stride);
+  }
+  return differs ? h | 1 : 0;
 }
 
 void BindVertexAttributes(const gcn::Recompiled& rc,
@@ -740,21 +789,37 @@ void ResolveRecompiledShaders(const Regs& regs,
                   regs[mmVGT_GS_ONCHIP_CNTL], inputs, lds);
     }
   }
-  const gcn::Recompiled& rc =
-      GetGraphicsShader({.vs_addr = binding.vs_addr,
-                         .ps_addr = binding.ps_addr,
-                         .fetch_addr = fetch,
-                         .vs_user_sgprs = vs_user_sgprs,
-                         .ps_user_sgprs = ps_user_sgprs,
-                         .ps_input_ena = regs[mmSPI_PS_INPUT_ENA],
-                         .ps_in_cntl = regs.At(mmSPI_PS_INPUT_CNTL_0),
-                         .ps_num_interp = regs[mmSPI_PS_IN_CONTROL] & 0x3F,
-                         .gl_clip = !((regs[mmPA_CL_CLIP_CNTL] >> 19) & 1),
-                         .vs_user_data = binding.vs_user_data,
-                         .ps_user_data = binding.ps_user_data,
-                         .ngg = ngg});
-  if (!rc.ok)
+  GraphicsShaderState shader_state{
+      .vs_addr = binding.vs_addr,
+      .ps_addr = binding.ps_addr,
+      .fetch_addr = fetch,
+      .vs_user_sgprs = vs_user_sgprs,
+      .ps_user_sgprs = ps_user_sgprs,
+      .ps_input_ena = regs[mmSPI_PS_INPUT_ENA],
+      .ps_in_cntl = regs.At(mmSPI_PS_INPUT_CNTL_0),
+      .ps_num_interp = regs[mmSPI_PS_IN_CONTROL] & 0x3F,
+      .gl_clip = !((regs[mmPA_CL_CLIP_CNTL] >> 19) & 1),
+      .vs_user_data = binding.vs_user_data,
+      .ps_user_data = binding.ps_user_data,
+      .ngg = ngg};
+  const gcn::Recompiled* shader = &GetGraphicsShader(shader_state);
+  if (!shader->ok)
     return;
+  shader_state.baked_variant = BakedVariant(*shader, shader_state);
+  if (shader_state.baked_variant) {
+    shader = &GetGraphicsShader(shader_state);
+    if (!shader->ok)
+      return;
+    if (BakedVariant(*shader, shader_state)) {
+      static int warned = 0;
+      if (!warned++)
+        BASE_LOGW("agc",
+                  "vs {:#x} ps {:#x}: the variant for this draw's buffer "
+                  "descriptors baked different ones",
+                  binding.vs_addr, binding.ps_addr);
+    }
+  }
+  const gcn::Recompiled& rc = *shader;
   if (rc.direct) {
     render::PrefillGuestDirect(binding.vs_user_data, vs_user_sgprs);
     if (binding.ps_addr)

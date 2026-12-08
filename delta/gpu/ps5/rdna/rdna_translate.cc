@@ -968,6 +968,18 @@ void RdnaEmitSmem(Translator& t, const Inst& inst, StageContext& sc) {
 thread_local u64 g_ps_addr = 0;
 
 thread_local base::HashMap<u32, BufferResource> g_stage_bufs;
+// The stage g_stage_bufs belongs to, as gcn::BakedBuffer::stage, and what the
+// stage baked so far. Only Recompile records (0xFF outside it).
+thread_local u8 g_stage_id = 0xFF;
+thread_local base::Vector<gpu::gcn::BakedBuffer> g_baked;
+
+struct BakedScope {
+  BakedScope() {
+    g_baked.clear();
+    g_stage_id = 0xFF;
+  }
+  ~BakedScope() { g_stage_id = 0xFF; }
+};
 
 thread_local bool g_warned_store = false;
 
@@ -1082,11 +1094,16 @@ bool RdnaEmitBufFormatLoad(Translator& t, const Inst& inst, StageContext& sc) {
 
   const u32 soffset_field = (w1 >> 24) & 0xFF;
   u32 soffset = 0;
-  if (!typed && soffset_field != 125 && soffset_field != 128) {
+  const bool uses_soffset =
+      !typed && soffset_field != 125 && soffset_field != 128;
+  if (uses_soffset) {
     if (!res->second.soffset_valid)
       return false;
     soffset = res->second.soffset;
   }
+  if (!typed && g_stage_id != 0xFF)
+    g_baked.push_back({g_stage_id, inst.pc, BakedFormatStride(res->second),
+                       soffset, uses_soffset});
   const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
   const Id stride =
       typed ? t.And(t.Shr(t.Sg(srsrc + 1), t.U32(16)), t.U32(0x3FFF))
@@ -3655,6 +3672,7 @@ bool TranslateMesh(Program es_program,
                            ((sc.tex_3d_mask >> i) & 1u) != 0});
     g_stage_bufs = ResolveBuffers(half ? cfg.gs_code : es_code, user_data,
                                   user_sgprs, 8, 4096, cfg.gs_user_data_addr);
+    g_stage_id = half ? 2 : 0;
     t.predicate_vector = false;
     SeedUserData(t, push, 8, user_sgprs);
     const Id root_lo = t.DrawDataDword(gpu::gcn::kIndirectGsUserDataAddr);
@@ -4682,6 +4700,7 @@ Recompiled Recompile(const GfxShaderInputs& in) {
               gl_clip_space, vs_user_sgprs, ps_user_sgprs, ps_in_cntl,
               ps_num_interp, ngg] = in;
   const memory_debug::Scope memory_scope(memory_debug::Bucket::kShaderCache);
+  const BakedScope baked_scope;
   Recompiled r;
   if (!vs_code || !vs_user_data || !ps_user_data)
     return r;
@@ -4730,6 +4749,7 @@ Recompiled Recompile(const GfxShaderInputs& in) {
   g_vs_addr = reinterpret_cast<uintptr_t>(vs_code);
   g_stage_bufs = ResolveBuffers(vs_code, vs_user_data, vs_user_sgprs, 8, 4096,
                                 ngg ? ngg->gs_user_data_addr : 0);
+  g_stage_id = 0;
   g_warned_store = false;
   const u32 ps_tex_count =
       ps_code ? static_cast<u32>(RdnaPlanMimg(ps_program).binding_srsrc.size())
@@ -4753,6 +4773,7 @@ Recompiled Recompile(const GfxShaderInputs& in) {
   tp.user_data_slot = 1;
   g_ps_addr = reinterpret_cast<uintptr_t>(ps_code);
   g_stage_bufs = ResolveBuffers(ps_code, ps_user_data, ps_user_sgprs, 0);
+  g_stage_id = 1;
   g_warned_store = false;
   tp.movrel_m0 = PlanMovrelIndices(ps_program);
   tp.InitTypes(&ps_program);
@@ -4814,6 +4835,7 @@ Recompiled Recompile(const GfxShaderInputs& in) {
   else if (gpu::gcn::TraceEnabled())
     BASE_LOGI("rdna", "RECTLIST GS invalid: {}", gs_err.c_str());
   r.ok = (!r.vs_spirv.empty() || !r.mesh_spirv.empty()) && !r.fs_spirv.empty();
+  r.baked_buffers = base::move(g_baked);
   return r;
 }
 

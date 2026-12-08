@@ -31,6 +31,13 @@ struct BufferResource {
   bool soffset_valid = false;
 };
 
+// The descriptor's data format and stride, as an untyped buffer-format load
+// compiles them in.
+inline u32 BakedFormatStride(const BufferResource& b) {
+  return ((b.descriptor[3] >> 12) & 0x7F) | ((b.descriptor[1] >> 16) & 0x3FFF)
+                                                << 8;
+}
+
 inline Smem DecodeSmem(const gpu::gcn::Inst& inst) {
   return {
       .op = inst.opcode,

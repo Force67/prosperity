@@ -47,6 +47,7 @@ struct GraphicsKey {
   base::Array<u32, 6> ngg{};
   u64 direct_table = 0;
   u64 code_base = 0;
+  u64 baked = 0;
 
   bool operator==(const GraphicsKey& other) const = default;
 };
@@ -58,6 +59,7 @@ struct GraphicsKeyHash {
     MixHash(h, k.gs);
     MixHash(h, k.direct_table);
     MixHash(h, k.code_base);
+    MixHash(h, k.baked);
     for (u32 value : k.ngg)
       MixHash(h, value);
     MixHash(h, k.vs_user_sgprs);
@@ -203,6 +205,7 @@ const gcn::Recompiled& GetGraphicsShader(const GraphicsShaderState& state) {
                   state.ps_num_interp};
   key.gl_clip = state.gl_clip;
   key.direct_table = gcn::g_direct_table;
+  key.baked = state.baked_variant;
   if (state.ngg.gs_code) {
     // NGG modules may bake their code address in for s_getpc.
     key.code_base = state.vs_addr ^ (reinterpret_cast<u64>(state.ngg.gs_code)

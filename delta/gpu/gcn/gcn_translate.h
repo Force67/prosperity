@@ -133,8 +133,21 @@ struct GsPipeline {
   u32 instances = 1;
 };
 
+// A buffer descriptor field the RDNA translator compiled in as a constant
+// (format, stride and the scalar offset of an untyped buffer-format load).
+// The cache key does not cover descriptor contents, so a draw compares these
+// with its own descriptors and takes a variant when they differ.
+struct BakedBuffer {
+  u8 stage = 0;  // 0 vertex (or NGG ES), 1 pixel, 2 NGG GS
+  u32 pc = 0;
+  u32 format_stride = 0;
+  u32 soffset = 0;
+  bool uses_soffset = false;
+};
+
 struct Recompiled {
   bool ok = false;
+  base::Vector<BakedBuffer> baked_buffers;
   bool guest_gs = false;
   bool writes_layer = false;
   base::Vector<u32> vs_spirv;

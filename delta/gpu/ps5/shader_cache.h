@@ -20,6 +20,9 @@ struct GraphicsShaderState {
   const u32* vs_user_data = nullptr;
   const u32* ps_user_data = nullptr;
   rdna::NggConfig ngg;
+  // 0, or the hash of the draw's baked descriptor fields when they differ
+  // from the ones the first compile of this code baked in.
+  u64 baked_variant = 0;
 };
 
 const gcn::Recompiled& GetGraphicsShader(const GraphicsShaderState& state);
