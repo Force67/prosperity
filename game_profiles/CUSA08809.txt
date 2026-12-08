@@ -42,6 +42,30 @@
 // frame). Removing that wait means resolving those descriptors on the GPU.
 // DELTA_SOTC_7CORE=1 (a 7th job worker) measured no gain.
 //
+// MIP-PREFIX TEXTURE BRIDGE (2026-10-28). Post-process chains are written by
+// compute with 9 mips and sampled as 2-4 mip textures; the bridge declined
+// those ("layers/mips" in DELTA_GPU_CS_TEXBRIDGE_TRACE), so each was written
+// back to guest memory and uploaded again. Supplying the prefix from the
+// compute buffer: write-backs 151.5 -> 100.5 MB/frame, GPU spans 36.1 ->
+// 31.7 ms (tiling 6.9 -> 5.9, barriers 9.3 -> 8.1), attract demo 18.0 ->
+// 22.1 fps, means of four back-to-back pairs (60-175 s, DELTA_GPU_LISTPROF),
+// each pair favouring it. Saturated red/green tile-pattern blocks show in
+// 6/55 snapshots with it and 4/46 without: pre-existing, same shapes.
+// Kill switch: DELTA_GPU_CS_TEXBRIDGE_PREFIX=0.
+// With unified_memory forced off (the discrete path: VRAM compute buffers
+// plus a host mirror), two pairs: 13.5 -> 16.3 fps and 151 -> 100 MB/frame
+// of VRAM -> host write-back, i.e. PCIe on a real discrete card.
+// What else would cross PCIe on a discrete card, per frame in the attract
+// demo: draw rings 0.6 MB (DELTA_GPU_DRAWPROF), host-imported raw buffers
+// bound to draws <= 6.6 MB (window sizes); every other direct bind is a
+// compute-owned buffer, already in VRAM there. Write-backs are the traffic
+// that matters on non-unified boxes, not draw-time placement.
+// TRIED AND DROPPED: copying only the CPU-written span of a clean 64 KB
+// mirror block at copy-in (non-unified mirror-in is 8-12 ms/frame, ~100-150
+// MB). Two forced-discrete pairs: copy-in 118.6/147.5 vs 149.3/101.2
+// MB/frame, GPU spans 45.9/47.9 vs 45.1/43.5 ms. Run-to-run spread swamps
+// it, so most copy-ins are blocks that were never clean.
+//
 // Older notes follow.
 // Boots, loads its modules, returns from LoadInitialWorld and runs the main
 // loop with the renderer live, and RENDERS ITS INTRO: the "Sony Interactive
