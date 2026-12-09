@@ -381,6 +381,9 @@ class VulkanDevice final : public rhi::Device {
   base::Mutex side_mutex_;
   base::Atomic<u64> rebar_used_{0};
   bool memory_budget_ = false;
+  // The driver's budget as of fits_ns_, for VramFits; refreshed every 1 ms.
+  mutable base::Mutex fits_mutex_;
+  mutable u64 fits_ns_ = 0, fits_used_ = 0, fits_budget_ = 0, fits_held_ = 0;
   u64 submitted_ = 0;
   ImageAllocator images_;
   base::Mutex set_pool_mutex_;

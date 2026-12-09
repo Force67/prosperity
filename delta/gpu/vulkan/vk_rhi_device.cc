@@ -2215,9 +2215,19 @@ bool VulkanDevice::VramFits(u64 bytes) const {
   // Emulating a split, the driver's figures are for the whole shared heap.
   if (limits_.emulate_split)
     return true;
-  u64 used = 0, budget = 0;
-  QueryMemoryBudget(&used, &budget);
-  return !budget || used + bytes + limits_.vram_headroom <= budget;
+  // Querying the driver costs about 10 us; between queries, this device's
+  // own allocations move the figure.
+  base::LockGuard<base::Mutex> lock(fits_mutex_);
+  const u64 now = NowNs(), held = VramHeld();
+  if (!fits_ns_ || now - fits_ns_ > 1'000'000) {
+    QueryMemoryBudget(&fits_used_, &fits_budget_);
+    fits_ns_ = now;
+    fits_held_ = held;
+  }
+  const u64 used = fits_used_ + held > fits_held_
+                       ? fits_used_ + held - fits_held_
+                       : 0;
+  return !fits_budget_ || used + bytes + limits_.vram_headroom <= fits_budget_;
 }
 
 bool VulkanDevice::CountsAsVram(u32 memory_type, bool refused) const {
