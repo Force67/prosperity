@@ -50,6 +50,10 @@ void DeclareGuestMemory(Translator& t,
   t.m.Decorate(sc.cs_guest_table, spv::Decoration::Binding, {binding});
   t.m.Decorate(sc.cs_guest_table, spv::Decoration::NonWritable);
   t.m.Name(sc.cs_guest_table, "guest_address_map");
+  const Id p_wide = t.m.TypePointer(spv::StorageClass::Private, wide);
+  for (Id* cache : {&sc.cs_guest_lo, &sc.cs_guest_hi, &sc.cs_guest_delta})
+    *cache = t.m.Variable(p_wide, spv::StorageClass::Private,
+                          t.m.ConstNull(wide));
   base::Vector<Id> args;
   sc.cs_guest_translate = t.m.BeginFunction(
       wide, t.m.TypeFunction(wide, {wide, t.t_u, t.t_u}), {wide, t.t_u, t.t_u},
@@ -173,9 +177,15 @@ void DeclareGuestMemory(Translator& t,
            {flag, t.U32(static_cast<u32>(spv::Scope::Device)), zero, t.U32(1)});
   t.m.Branch(marked);
   t.m.OpenBlock(marked);
-  const Id translated =
-      t.m.Emit(spv::Op::OpIAdd, wide,
-               {host, t.m.Emit(spv::Op::OpISub, wide, {args[0], base})});
+  const Id delta = t.m.Emit(spv::Op::OpISub, wide, {host, base});
+  const Id translated = t.m.Emit(spv::Op::OpIAdd, wide, {args[0], delta});
+  const auto keep = [&](Id cache, Id value) {
+    t.m.Store(cache, t.m.Emit(spv::Op::OpSelect, wide,
+                              {valid, value, t.m.Load(wide, cache)}));
+  };
+  keep(sc.cs_guest_lo, base);
+  keep(sc.cs_guest_hi, end);
+  keep(sc.cs_guest_delta, delta);
   t.m.EmitVoid(spv::Op::OpReturnValue, {t.m.Emit(spv::Op::OpSelect, wide,
                                                  {valid, translated, zero64})});
   t.m.EndFunction();
@@ -372,8 +382,36 @@ Id CsGuestAddress(Translator& t,
                   bool write) {
   if (sc.direct && !write)
     sc.r->direct_reads = true;
-  return t.m.Emit(spv::Op::OpFunctionCall, t.m.TypeInt(64, false),
-                  {sc.cs_guest_translate, address, bytes, t.U32(write)});
+  const Id wide = t.m.TypeInt(64, false);
+  if (write || !sc.cs_guest_lo)
+    return t.m.Emit(spv::Op::OpFunctionCall, wide,
+                    {sc.cs_guest_translate, address, bytes, t.U32(write)});
+  // Writes always search: the search also marks the window written.
+  const Id end = t.m.Emit(spv::Op::OpIAdd, wide, {address, Wide(t, bytes)});
+  Id hit = t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool,
+                    {t.m.Load(wide, sc.cs_guest_lo), address});
+  hit = t.LAnd(hit, t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool,
+                             {end, t.m.Load(wide, sc.cs_guest_hi)}));
+  hit = t.LAnd(hit, t.IsNonZero(bytes));
+  hit = t.LAnd(hit, t.IsZero(t.And(t.m.Emit(spv::Op::OpUConvert, t.t_u,
+                                            {address}),
+                                   t.U32(3))));
+  const Id fast = t.m.NewBlock(), slow = t.m.NewBlock(),
+           merge = t.m.NewBlock();
+  t.m.SelectionMerge(merge);
+  t.m.BranchConditional(hit, fast, slow);
+  t.m.OpenBlock(fast);
+  const Id near = t.m.Emit(spv::Op::OpIAdd, wide,
+                           {address, t.m.Load(wide, sc.cs_guest_delta)});
+  const Id fast_end = t.m.CurrentBlock();
+  t.m.Branch(merge);
+  t.m.OpenBlock(slow);
+  const Id far = t.m.Emit(spv::Op::OpFunctionCall, wide,
+                          {sc.cs_guest_translate, address, bytes, t.U32(0)});
+  const Id slow_end = t.m.CurrentBlock();
+  t.m.Branch(merge);
+  t.m.OpenBlock(merge);
+  return t.m.Emit(spv::Op::OpPhi, wide, {near, fast_end, far, slow_end});
 }
 
 Id CsPhysicalLoad(Translator& t, StageContext& sc, Id address) {

@@ -1072,6 +1072,9 @@ struct StageContext {
   base::HashMap<u32, Id> cs_ssbo64;
   Id cs_bounds_var = 0;
   Id cs_guest_table = 0, cs_guest_translate = 0;
+  // The window the invocation's last valid translation found: guest reads
+  // inside it skip the table search.
+  Id cs_guest_lo = 0, cs_guest_hi = 0, cs_guest_delta = 0;
   // A graphics stage's guest address map for FLAT, apart from the direct
   // map a direct-mode stage keeps in cs_guest_translate for its loads.
   Id gfx_guest_table = 0, gfx_guest_translate = 0;
