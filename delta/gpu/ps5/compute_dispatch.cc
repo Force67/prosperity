@@ -168,16 +168,32 @@ ResourceRange ResolveBufferResource(const gcn::CsResource& res,
     out.base = (static_cast<u64>(descriptor[1] & 0xFFFF) << 32) | descriptor[0];
     out.size = res.min_bytes;
     constexpr u64 kMaxWindow = 64ull << 20;
-    u64 pool_base = 0, pool_end = 0;
+    u64 region_base = 0, region_end = 0;
     if ((res.min_bytes >= 0x10000 || res.runtime_address) && out.base &&
-        GpuPoolRange(out.base, pool_base, pool_end)) {
-      out.size = base::Min<u64>(pool_end - out.base, kMaxWindow);
+        GpuPoolRange(out.base, region_base, region_end)) {
+      out.size = base::Min<u64>(region_end - out.base, kMaxWindow);
     } else if (res.runtime_address && out.base) {
       const base::Vector<HostMapping>& mappings = HostMappings();
       const u32 at = FindHostMapping(mappings, out.base);
-      if (at < mappings.size())
+      if (at < mappings.size()) {
+        region_base = mappings[at].begin;
+        region_end = mappings[at].end;
         out.size = base::Max<u64>(
-            out.size, base::Min<u64>(mappings[at].end - out.base, kMaxWindow));
+            out.size, base::Min<u64>(region_end - out.base, kMaxWindow));
+      }
+    }
+    // A runtime-address shader reaches memory by absolute address, so where
+    // its window starts does not matter to it. Pointers a few KB apart would
+    // each get their own window and their own copy of the same memory;
+    // aligned, they share one.
+    constexpr u64 kWindowAlign = 1ull << 20;
+    if (res.runtime_address && region_end && out.size >= kWindowAlign) {
+      const u64 lo = base::Max(region_base, out.base & ~(kWindowAlign - 1));
+      const u64 hi = base::Min(region_end, lo + kMaxWindow + kWindowAlign);
+      if (hi >= out.base + out.size) {
+        out.base = lo;
+        out.size = hi - lo;
+      }
     }
     return out;
   }
