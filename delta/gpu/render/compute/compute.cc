@@ -458,6 +458,59 @@ void ReleaseRetiredCsBuffers() {
   g_cs.frame_retired.clear();
 }
 
+namespace {
+
+// Recycled buffers no range holds; nothing in flight uses them. The oldest
+// go first.
+u64 TrimCsFreeList(const TrimRequest& request) {
+  u64 released = 0;
+  size_t dropped = 0;
+  for (; dropped < g_cs.free_list.size() && released < request.bytes;
+       dropped++) {
+    const CsFreeBuffer& f = g_cs.free_list[dropped];
+    Device().Destroy(f.buf);
+    released += f.cap;
+  }
+  g_cs.free_list.erase(g_cs.free_list.begin(),
+                       g_cs.free_list.begin() + dropped);
+  g_cs.free_bytes -= released;
+  return released;
+}
+
+// Ranges whose bytes guest memory still holds: the GPU wrote nothing that
+// was not written back, and no dispatch used them for the requested frames
+// (three at least).
+u64 TrimCleanCsRanges(const TrimRequest& request) {
+  const int idle_frames =
+      static_cast<int>(base::Max<u32>(request.min_idle_frames, 3));
+  base::Vector<base::Pair<int, u64>> idle;
+  for (const auto& [base, r] : g_cs.ranges)
+    if (r.buf && r.buf->in_vram() && !r.gpu_dirty && !r.truth &&
+        !r.rt_sourced && !r.pending_batch && !r.imported &&
+        !CsFrameReferenced(r) && r.last_used_frame + idle_frames <= g_frame.num)
+      idle.push_back({r.last_used_frame, base});
+  base::Sort(idle.begin(), idle.end(),
+             [](const auto& a, const auto& b) { return a.first < b.first; });
+  u64 released = 0;
+  for (const auto& [frame, base] : idle) {
+    if (released >= request.bytes)
+      break;
+    auto it = g_cs.ranges.find(base);
+    released += it->second.cap;
+    EraseCsRange(it);
+  }
+  // Erased ranges park their buffers on the free list; release those too.
+  TrimRequest parked = request;
+  parked.bytes = g_cs.free_bytes;
+  TrimCsFreeList(parked);
+  return released;
+}
+
+const VramTrimmer g_trim_free_list(Pool::kCompute, 0, TrimCsFreeList);
+const VramTrimmer g_trim_clean_ranges(Pool::kCompute, 40, TrimCleanCsRanges);
+
+}  // namespace
+
 }  // namespace gpu::render
 
 namespace gpu::render::cs {

@@ -42,6 +42,13 @@ class ImageAllocator {
     MemorySpanAllocator spans;
     [[no_unique_address]] memory_debug::Record debug_backing;
   };
+  bool AllocateIn(VulkanDevice& device,
+                  VkImage image,
+                  const VkMemoryRequirements& mr,
+                  bool dedicated,
+                  u32 type,
+                  Allocation& out);
+
   base::Mutex mutex_;
   base::Vector<Block> blocks_;
 };
@@ -60,6 +67,7 @@ class VulkanBuffer final : public rhi::Buffer {
   [[no_unique_address]] memory_debug::Record debug_memory;
   void SetMapped(u8* p) { mapped_ = p; }
   void SetAddress(u64 a) { address_ = a; }
+  void SetInVram(bool vram) { in_vram_ = vram; }
 };
 
 class VulkanTexture final : public rhi::Texture {
@@ -70,6 +78,7 @@ class VulkanTexture final : public rhi::Texture {
   rhi::MemoryCharge charge;
   [[no_unique_address]] memory_debug::Record debug_memory;
   VkImageAspectFlags aspects = 0;
+  void SetInVram(bool vram) { in_vram_ = vram; }
 };
 
 class VulkanView final : public rhi::TextureView {
@@ -319,6 +328,8 @@ class VulkanDevice final : public rhi::Device {
                  VkDescriptorBufferInfo& buffer) const;
   u32 FindMemoryType(u32 bits, VkMemoryPropertyFlags want) const;
   u32 FindRebarMemoryType(u32 bits) const;
+  u32 FindSystemMemoryType(u32 bits, VkMemoryPropertyFlags want) const;
+  void NoteVramExhausted(const char* name, u64 bytes) const;
   VkPipelineStageFlags ShaderStages() const { return shader_stages_; }
 
   NativeDevice native;

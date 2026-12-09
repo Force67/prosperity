@@ -571,6 +571,8 @@ struct Caps {
   bool rebar = false;
   // The largest device-local heap.
   u64 vram_bytes = 0;
+  // Buffers and textures report in_vram() and are counted per pool.
+  bool memory_accounting = false;
   bool debug_labels = false;
   bool timestamps = false;
   double timestamp_period_ns = 1.0;

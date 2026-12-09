@@ -384,23 +384,36 @@ bool ImageAllocator::Allocate(VulkanDevice& device,
   const VkMemoryRequirements& mr = req.memoryRequirements;
   GPU_BUGCHECK(mr.memoryTypeBits != 0, "image reports no memory types");
   u32 type = UINT32_MAX;
-  if (device.VramFits(mr.size)) {
+  if (device.VramFits(mr.size))
     type = device.FindMemoryType(mr.memoryTypeBits,
                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  } else {
+  else
     // VRAM nearly spent: system memory keeps the driver's own room.
-    const VkPhysicalDeviceMemoryProperties& props = device.memory_properties;
-    for (u32 i = 0; i < props.memoryTypeCount && type == UINT32_MAX; i++)
-      if ((mr.memoryTypeBits & (1u << i)) &&
-          !(props.memoryTypes[i].propertyFlags &
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-        type = i;
-  }
+    type = device.FindSystemMemoryType(mr.memoryTypeBits, 0);
   if (type == UINT32_MAX)
     type = device.FindMemoryType(mr.memoryTypeBits, 0);
+  const bool dedicated_only = dedicated.requiresDedicatedAllocation;
+  if (AllocateIn(device, image, mr, dedicated_only, type, out))
+    return true;
+  if (!device.IsVram(type))
+    return false;
+  // Some drivers (NVIDIA on Linux) fail the allocation instead of paging VRAM
+  // out, so the image goes to system memory.
+  const u32 system = device.FindSystemMemoryType(mr.memoryTypeBits, 0);
+  if (system == UINT32_MAX)
+    return false;
+  device.NoteVramExhausted("image", mr.size);
+  return AllocateIn(device, image, mr, dedicated_only, system, out);
+}
 
-  if (!dedicated.requiresDedicatedAllocation &&
-      mr.size <= kImageBlockSize / 2) {
+bool ImageAllocator::AllocateIn(VulkanDevice& device,
+                                VkImage image,
+                                const VkMemoryRequirements& mr,
+                                bool dedicated,
+                                u32 type,
+                                Allocation& out) {
+  VkDevice dev = device.native.device;
+  if (!dedicated && mr.size <= kImageBlockSize / 2) {
     base::LockGuard<base::Mutex> lock(mutex_);
     auto try_block = [&](Block& block) {
       u64 offset = 0;
@@ -535,6 +548,32 @@ u32 VulkanDevice::FindMemoryType(u32 bits, VkMemoryPropertyFlags want) const {
         (memory_properties.memoryTypes[i].propertyFlags & want) == want)
       return i;
   return UINT32_MAX;
+}
+
+// The first type outside VRAM with the wanted properties.
+u32 VulkanDevice::FindSystemMemoryType(u32 bits,
+                                       VkMemoryPropertyFlags want) const {
+  for (u32 i = 0; i < memory_properties.memoryTypeCount; i++) {
+    const VkMemoryPropertyFlags flags =
+        memory_properties.memoryTypes[i].propertyFlags;
+    if ((bits & (1u << i)) && (flags & want) == want &&
+        !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+      return i;
+  }
+  return UINT32_MAX;
+}
+
+void VulkanDevice::NoteVramExhausted(const char* name, u64 bytes) const {
+  static base::Atomic<u32> logged{0};
+  const u32 n = logged.fetch_add(1);
+  if (n < 8 || n % 1024 == 0) {
+    u64 used = 0, budget = 0;
+    QueryMemoryBudget(&used, &budget);
+    BASE_LOGI("gpuvk",
+              "{} ({} KiB): VRAM allocation failed with {} of {} MiB in "
+              "use; retrying in system memory",
+              name, bytes >> 10, used >> 20, budget >> 20);
+  }
 }
 
 // CPU-writable VRAM, but only through resizable BAR: the type's heap must be
@@ -1043,6 +1082,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
   caps_.unified_memory = FindMemoryType(~0u, kUnified) != UINT32_MAX;
   caps_.rebar = FindRebarMemoryType(~0u) != UINT32_MAX;
+  caps_.memory_accounting = true;
   for (u32 i = 0; i < memory_properties.memoryHeapCount; i++)
     if (memory_properties.memoryHeaps[i].flags &
         VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
@@ -1113,6 +1153,7 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
       vkDestroyBuffer(dev, buffer->buffer, nullptr);
       return nullptr;
     }
+    buffer->SetInVram(IsVram(buffer->memory_type));
     if (address) {
       VkBufferDeviceAddressInfo info{
           VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -1164,15 +1205,7 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
         }
         // VRAM nearly spent: system memory, so the driver keeps room for
         // its own allocations.
-        for (u32 i = 0; i < memory_properties.memoryTypeCount; i++) {
-          const VkMemoryPropertyFlags fl =
-              memory_properties.memoryTypes[i].propertyFlags;
-          if ((mr.memoryTypeBits & (1u << i)) && (fl & kHost) == kHost &&
-              !(fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-            type = i;
-            break;
-          }
-        }
+        type = FindSystemMemoryType(mr.memoryTypeBits, kHost);
         break;
       case rhi::MemoryKind::kUpload:
         type = FindMemoryType(mr.memoryTypeBits, kHost);
@@ -1222,6 +1255,17 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   VkResult allocated =
       type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT
                          : vkAllocateMemory(dev, &ai, nullptr, &buffer->memory);
+  if (allocated != VK_SUCCESS && !desc.host_pointer &&
+      desc.memory == rhi::MemoryKind::kDevice && IsVram(type)) {
+    // Some drivers (NVIDIA on Linux) fail the allocation instead of paging
+    // VRAM out, so the buffer goes to system memory.
+    const u32 system = FindSystemMemoryType(mr.memoryTypeBits, kHost);
+    if (system != UINT32_MAX) {
+      NoteVramExhausted(desc.name ? desc.name : "buffer", mr.size);
+      ai.memoryTypeIndex = type = system;
+      allocated = vkAllocateMemory(dev, &ai, nullptr, &buffer->memory);
+    }
+  }
   if (allocated != VK_SUCCESS && buffer->rebar_bytes) {
     rebar_used_.fetch_sub(buffer->rebar_bytes);
     buffer->rebar_bytes = 0;
@@ -1290,7 +1334,8 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   if (desc.host_pointer) {
     memory_debug::ChangeImported(desc.size);
   } else {
-    Count(buffer->charge, desc.pool, IsVram(type), ai.allocationSize);
+    buffer->SetInVram(IsVram(type));
+    Count(buffer->charge, desc.pool, buffer->in_vram(), ai.allocationSize);
     const auto bucket = desc.memory == rhi::MemoryKind::kReadback
                             ? memory_debug::Bucket::kReadback
                         : desc.memory == rhi::MemoryKind::kDevice
@@ -1403,7 +1448,8 @@ rhi::Texture* VulkanDevice::CreateTexture(const rhi::TextureDesc& desc) {
                          : VK_IMAGE_ASPECT_COLOR_BIT;
   if (desc.name)
     SetName(&*texture, desc.name);
-  Count(texture->charge, desc.pool, IsVram(texture->allocation.type),
+  texture->SetInVram(IsVram(texture->allocation.type));
+  Count(texture->charge, desc.pool, texture->in_vram(),
         texture->allocation.size);
   const bool target =
       desc.usage & (rhi::kTextureColorTarget | rhi::kTextureDepthTarget);

@@ -136,6 +136,8 @@ set_tests_properties(render_guest_direct_test PROPERTIES
 add_delta_test(render_placement_test
   SOURCES render_placement_test.cc
   DEPS delta_gpu)
+set_tests_properties(render_placement_test PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_ASYNC_PIPELINES=0")
 
 add_delta_test(vk_memory_span_test
   SOURCES

@@ -73,13 +73,67 @@ rhi::Buffer* CreateBuffer(Pool pool, rhi::BufferDesc desc);
 rhi::Texture* CreateTexture(Pool pool, rhi::TextureDesc desc);
 
 // The VRAM budget: DELTA_GPU_VRAM_BUDGET_MB caps the renderer's own VRAM,
-// DELTA_GPU_VRAM_HEADROOM_MB keeps room below the driver's budget, and
-// CPU-writable VRAM gets a sixteenth of the heap.
+// DELTA_GPU_VRAM_HEADROOM_MB keeps room below the driver's budget (0 for an
+// eighth of VRAM, 1 to 5 GiB), and CPU-writable VRAM gets a sixteenth of the
+// heap.
 rhi::MemoryLimits MemoryLimitsFor(const rhi::Caps& caps,
                                   u64 budget_mb,
                                   u64 headroom_mb);
 // Hands the limits to the device. Call once, right after it is created.
 void ApplyMemoryLimits();
+
+// Bytes to release so the device holds at most 7/8 of what the limits allow,
+// or 0 while it holds at most 15/16 of it. `driver_used` and `driver_budget`
+// come from the driver (0 when it reports none); `held` is the device's own
+// VRAM.
+u64 TrimBytes(const rhi::MemoryLimits& limits,
+              u64 driver_used,
+              u64 driver_budget,
+              u64 held);
+
+// What the budget asks the caches to release this frame. Eviction must not
+// hitch: an evicted resource that comes back is rebuilt within one frame, and
+// destroying many at once costs driver time. So under soft pressure (nearing
+// the budget) caches release only what has been idle a while, a bounded
+// amount per frame; under hard pressure (past the budget, or an allocation
+// spilled to system RAM) whatever the last frame did not use.
+struct TrimRequest {
+  u64 bytes = 0;
+  // Release only what no frame used in the last `min_idle_frames` frames.
+  u32 min_idle_frames = 0;
+  bool hard = false;
+};
+
+constexpr u32 kSoftIdleFrames = 60;
+constexpr u32 kHardIdleFrames = 1;
+
+// The request for this frame. `spilled` is what VRAM allocations placed in
+// system RAM since the last trim; `pending` what earlier trims released that
+// is not freed yet.
+TrimRequest PlanTrim(const rhi::MemoryLimits& limits,
+                     u64 driver_used,
+                     u64 driver_budget,
+                     u64 held,
+                     u64 spilled,
+                     u64 pending);
+
+// A cache that guest memory can rebuild. The budget asks it to release up to
+// `request.bytes` of what has been idle `request.min_idle_frames`; it returns
+// how many it released, freed now or once the frames still using them retire.
+using TrimFn = u64 (*)(const TrimRequest& request);
+// Registers a cache, typically as a namespace-scope object. Caches are asked
+// in ascending `cost`: the cheapest to rebuild give memory back first.
+struct VramTrimmer {
+  VramTrimmer(Pool pool, u32 cost, TrimFn trim);
+};
+
+// Once per frame, before retired resources are released: trims caches while
+// VRAM use is above the budget, or after an allocation spilled to system RAM.
+// A trim that releases nothing waits kTrimBackoffFrames before the next, unless
+// an allocation spills: what is over the budget then is memory no cache can
+// give back, such as the rings, and scanning every frame would cost CPU time.
+void TrimToBudget();
+constexpr u32 kTrimBackoffFrames = 60;
 
 // One log line of VRAM and system memory per pool.
 void ReportPoolMemory(u64 frame);

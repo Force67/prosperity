@@ -817,6 +817,36 @@ bool EvictTextures(u64 bytes, u64 budget) {
   return true;
 }
 
+namespace {
+
+// Images no draw sampled for the requested frames, least recently used
+// first. A dropped image is uploaded from guest memory again on its next use.
+u64 TrimTextures(const TrimRequest& request) {
+  const int idle_frames =
+      static_cast<int>(base::Max<u32>(request.min_idle_frames, 1));
+  base::Vector<base::Pair<int, TexImageKey>> old;
+  for (const auto& [key, entry] : g_texture_cache.images)
+    if (entry.last_used_frame + idle_frames <= g_frame.num && entry.image &&
+        entry.image->in_vram())
+      old.push_back({entry.last_used_frame, key});
+  base::Sort(old.begin(), old.end(),
+             [](const auto& a, const auto& b) { return a.first < b.first; });
+  u64 released = 0;
+  TexImageKeySet retire;
+  for (const auto& [frame, key] : old) {
+    if (released >= request.bytes)
+      break;
+    released += g_texture_cache.images[key].allocation_size;
+    retire.insert(key);
+  }
+  RetireTextureImages(retire);
+  return released;
+}
+
+const VramTrimmer g_trim_textures(Pool::kTextures, 30, TrimTextures);
+
+}  // namespace
+
 static rhi::TextureView* ResolveTextureView(u64 base,
                                             u32 w,
                                             u32 h,

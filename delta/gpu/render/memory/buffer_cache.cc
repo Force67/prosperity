@@ -34,6 +34,8 @@ struct Block {
   rhi::Buffer* buffer = nullptr;
   u8* map = nullptr;
   base::Map<u64, u64> free;
+  // Trimmed: takes no new entries and is freed once all its space is back.
+  bool releasing = false;
 };
 
 struct Entry {
@@ -84,7 +86,15 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
   bytes = (bytes + kAlign - 1) & ~(kAlign - 1);
   if (bytes > kBlockBytes)
     return false;
+  u32 live_blocks = 0, empty_slot = ~0u;
   for (u32 i = 0; i < g_buffers.blocks.size(); i++) {
+    if (!g_buffers.blocks[i].buffer) {
+      empty_slot = base::Min(empty_slot, i);
+      continue;
+    }
+    live_blocks++;
+    if (g_buffers.blocks[i].releasing)
+      continue;
     for (auto it = g_buffers.blocks[i].free.begin();
          it != g_buffers.blocks[i].free.end(); ++it) {
       if (it->second < bytes)
@@ -98,7 +108,7 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
       return true;
     }
   }
-  if ((g_buffers.blocks.size() + 1) * kBlockBytes > u64(kBufferCacheMb) << 20)
+  if ((live_blocks + 1) * kBlockBytes > u64(kBufferCacheMb) << 20)
     return false;
   rhi::BufferDesc desc;
   desc.size = kBlockBytes;
@@ -115,8 +125,13 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
     return false;
   }
   block.free.emplace(bytes, kBlockBytes - bytes);
-  g_buffers.blocks.push_back(base::move(block));
-  block_index = static_cast<u32>(g_buffers.blocks.size() - 1);
+  if (empty_slot < g_buffers.blocks.size()) {
+    g_buffers.blocks[empty_slot] = base::move(block);
+    block_index = empty_slot;
+  } else {
+    g_buffers.blocks.push_back(base::move(block));
+    block_index = static_cast<u32>(g_buffers.blocks.size() - 1);
+  }
   offset = 0;
   return true;
 }
@@ -216,6 +231,13 @@ void BufferCacheEndFrame() {
     Free(g_buffers.blocks[r.block], r.offset, r.bytes);
     return true;
   });
+  for (Block& block : g_buffers.blocks)
+    if (block.releasing && block.free.size() == 1 &&
+        block.free.begin()->first == 0 &&
+        block.free.begin()->second == kBlockBytes) {
+      Device().Destroy(block.buffer);
+      block = Block{};
+    }
   if (g_frame.num % 64 == 0) {
     g_buffers.index.clear();
     for (u32 handle = 0; handle < g_buffers.pool.size(); handle++)
@@ -227,6 +249,42 @@ void BufferCacheEndFrame() {
 u64 CachedBufferBytes() {
   return g_buffers.live_bytes;
 }
+
+namespace {
+
+// Releases whole VRAM blocks, coldest first: a block goes only when no entry
+// in it was used for the requested frames (two at least).
+u64 TrimBufferCache(const TrimRequest& request) {
+  const int idle_frames =
+      static_cast<int>(base::Max<u32>(request.min_idle_frames, 2));
+  u64 released = 0;
+  while (released < request.bytes) {
+    base::Vector<int> newest(g_buffers.blocks.size(), -1);
+    for (const Entry& e : g_buffers.pool)
+      if (e.bytes)
+        newest[e.block] = base::Max(newest[e.block], e.last_used);
+    int coldest = -1;
+    for (u32 i = 0; i < g_buffers.blocks.size(); i++)
+      if (g_buffers.blocks[i].buffer && g_buffers.blocks[i].buffer->in_vram() &&
+          !g_buffers.blocks[i].releasing &&
+          newest[i] + idle_frames <= g_frame.num &&
+          (coldest < 0 || newest[i] < newest[coldest]))
+        coldest = static_cast<int>(i);
+    if (coldest < 0)
+      break;
+    for (u32 handle = 0; handle < g_buffers.pool.size(); handle++)
+      if (g_buffers.pool[handle].bytes &&
+          g_buffers.pool[handle].block == u32(coldest))
+        Drop(handle);
+    g_buffers.blocks[coldest].releasing = true;
+    released += kBlockBytes;
+  }
+  return released;
+}
+
+const VramTrimmer g_trim_buffer_cache(Pool::kBufferCache, 10, TrimBufferCache);
+
+}  // namespace
 
 namespace {
 const guest::SessionReset g_session_reset([] {

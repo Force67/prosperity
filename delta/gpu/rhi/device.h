@@ -30,19 +30,24 @@ class Buffer : public Object {
   const BufferDesc& desc() const { return desc_; }  // NOLINT: accessor
   u8* mapped() const { return mapped_; }            // NOLINT: accessor
   u64 address() const { return address_; }          // NOLINT: accessor
+  // The memory is device-local. Backends that do not count report false.
+  bool in_vram() const { return in_vram_; }  // NOLINT: accessor
 
  protected:
   BufferDesc desc_;
   u8* mapped_ = nullptr;
   u64 address_ = 0;
+  bool in_vram_ = false;
 };
 
 class Texture : public Object {
  public:
   const TextureDesc& desc() const { return desc_; }  // NOLINT: accessor
+  bool in_vram() const { return in_vram_; }          // NOLINT: accessor
 
  protected:
   TextureDesc desc_;
+  bool in_vram_ = false;
 };
 
 class TextureView : public Object {

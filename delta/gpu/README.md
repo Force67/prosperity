@@ -70,7 +70,7 @@ Behind it, one unit per decision, roughly in dependency order:
 | `guest_format` | every guest encoding -> `rhi` mapping (surface, vertex, blend, topology) |
 | `hash` | key mixing and the guest-memory content fingerprint |
 | `guest_memory_table` | which guest pages are imported as GPU memory |
-| `placement` | the host memory model (unified, discrete with or without resizable BAR), which memory each kind of buffer gets, the VRAM budget the backend applies, and the pool every allocation is counted against (`DELTA_GPU_MEMSTAT` reports them) |
+| `placement` | the host memory model (unified, discrete with or without resizable BAR), which memory each kind of buffer gets, the VRAM budget the backend applies, the pool every allocation is counted against (`DELTA_GPU_MEMSTAT` reports them), and trimming the caches guest memory can rebuild when VRAM use nears the budget |
 | `index_upload`, `index_convert` | native index uploads and GPU index widening / quad expansion |
 | `mesh_args` | GPU draw metadata snapshots and mesh workgroup counts |
 | `upload_ring` | how per-draw vertices, indices and constants reach the GPU each frame |
@@ -85,6 +85,19 @@ Behind it, one unit per decision, roughly in dependency order:
 | `perf` | reporting `gpu_perf.h`'s counters: the FPS line and the on-screen overlay |
 | `labels` / `trace` | debug labels and names for capture tools, the barrier and message trace |
 | `capture` / `present` / `png` | frames out to disk / to the window |
+
+VRAM is one budget: the driver's, less `DELTA_GPU_VRAM_HEADROOM_MB` (by
+default an eighth of VRAM, 1 to 5 GiB), and at most `DELTA_GPU_VRAM_BUDGET_MB`
+when set. Allocations past it go to system RAM, and so do allocations the
+driver refuses: NVIDIA on Linux fails them instead of paging VRAM out. Past
+15/16 of the budget, each frame start asks the caches that guest memory can
+rebuild to release what has been idle for 60 frames, a 64th of the budget per
+frame at most, so trims never hitch. After a spill or past the budget itself it
+releases what the last frame did not use, without the per-frame limit. The
+order is cheapest to rebuild first: idle compute buffers, buffer-cache blocks,
+compute scratch, sampled textures, then clean compute ranges, until use is back
+at 7/8. Data only the GPU holds (dirty compute output, mirror blocks, render
+targets) is never trimmed.
 
 Rendering is offscreen: there is no swapchain on the device. Each draw renders
 into the image for its `rt_base`. Presentation shares an exported GPU image

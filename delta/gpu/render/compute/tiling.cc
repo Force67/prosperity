@@ -510,6 +510,39 @@ bool StageImageOnGpu(const ComputeInfo::Res& res, CsRange& e) {
   return RecordGuestImageStage(g_cs.list, res, e);
 }
 
+namespace {
+
+// Scratch no dispatch of this frame owns, coldest first. A cached image view
+// is rebuilt from guest memory on its next use.
+u64 TrimScratch(const TrimRequest& request) {
+  const int idle_frames =
+      static_cast<int>(base::Max<u32>(request.min_idle_frames, 1));
+  u64 released = 0;
+  while (released < request.bytes) {
+    size_t coldest = SIZE_MAX;
+    for (size_t i = 0; i < g_cs.scratch.size(); i++) {
+      const CsScratch& s = g_cs.scratch[i];
+      if (s.owner != g_cs.scratch_owner &&
+          s.last_frame + idle_frames <= g_frame.num &&
+          s.buf && s.buf->in_vram() &&
+          (coldest == SIZE_MAX ||
+           s.last_frame < g_cs.scratch[coldest].last_frame))
+        coldest = i;
+    }
+    if (coldest == SIZE_MAX)
+      break;
+    g_cs.frame_retired.push_back(g_cs.scratch[coldest].buf);
+    g_cs.scratch_bytes -= g_cs.scratch[coldest].cap;
+    released += g_cs.scratch[coldest].cap;
+    g_cs.scratch.erase(g_cs.scratch.begin() + coldest);
+  }
+  return released;
+}
+
+const VramTrimmer g_trim_scratch(Pool::kComputeScratch, 20, TrimScratch);
+
+}  // namespace
+
 }  // namespace gpu::render::cs
 
 namespace gpu::render {

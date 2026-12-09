@@ -923,6 +923,7 @@ void BeginFrame(Renderer& renderer) {
     return;
   if (!g_ring.ubo_bytes)
     g_ring.ubo_bytes = UboRingBytes();
+  TrimToBudget();
   {
     DELTA_ZONE("gpu.bf_release");
     ReleaseRetiredTextures();
