@@ -521,6 +521,7 @@ VulkanDevice::~VulkanDevice() {
       vkDestroyDescriptorPool(native.device, pool, nullptr);
     if (timeline_)
       vkDestroySemaphore(native.device, timeline_, nullptr);
+    FreeRetiredSparse(true);
     if (sparse_timeline_)
       vkDestroySemaphore(native.device, sparse_timeline_, nullptr);
     if (command_pool)
@@ -1984,8 +1985,8 @@ void VulkanDevice::Destroy(rhi::Object* object) {
     Uncount(b->charge);
     vkDestroyBuffer(dev, b->buffer, nullptr);
     vkFreeMemory(dev, b->memory, nullptr);
-    for (VkDeviceMemory block : b->blocks)
-      vkFreeMemory(dev, block, nullptr);
+    for (const VulkanBuffer::SparseBlock& block : b->blocks)
+      vkFreeMemory(dev, block.memory, nullptr);
   } else if (auto* t = dynamic_cast<VulkanTexture*>(object)) {
     Uncount(t->charge);
     vkDestroyImage(dev, t->image, nullptr);
@@ -2064,13 +2065,22 @@ bool VulkanDevice::CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
   if (!b || !b->desc().sparse || !page || !bytes ||
       offset + bytes > b->desc().size)
     return false;
+  FreeRetiredSparse();
   constexpr u64 kBlock = 64ull << 20;
   base::Vector<VkSparseMemoryBind> binds;
   bool complete = true;
+  // Pages a decommit unbound are reused first, then the tail of a block.
+  u32 at_block = 0;
   for (u64 at = offset & ~(page - 1); at < offset + bytes; at += page) {
-    if (b->committed.count(at))
+    if (b->committed.find(at) != b->committed.end())
       continue;
-    if (b->blocks.empty() || b->block_used + page > kBlock) {
+    while (at_block < b->blocks.size()) {
+      const VulkanBuffer::SparseBlock& k = b->blocks[at_block];
+      if (k.memory && (!k.free.empty() || k.used + page <= kBlock))
+        break;
+      at_block++;
+    }
+    if (at_block == b->blocks.size()) {
       if (!VramFits(kBlock)) {
         static int n = 0;
         if (n++ < 4)
@@ -2087,43 +2097,107 @@ bool VulkanDevice::CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
       }
       ai.allocationSize = kBlock;
       ai.memoryTypeIndex = b->memory_type;
-      VkDeviceMemory block;
-      if (vkAllocateMemory(native.device, &ai, nullptr, &block) != VK_SUCCESS) {
+      VkDeviceMemory memory;
+      if (vkAllocateMemory(native.device, &ai, nullptr, &memory) !=
+          VK_SUCCESS) {
         complete = false;
         break;
       }
-      b->blocks.push_back(block);
+      // A slot a freed block left takes the new one.
+      at_block = 0;
+      while (at_block < b->blocks.size() && b->blocks[at_block].memory)
+        at_block++;
+      if (at_block == b->blocks.size())
+        b->blocks.push_back({});
+      b->blocks[at_block].memory = memory;
       Count(b->charge, b->desc().pool, IsVram(b->memory_type), kBlock);
       b->debug_memory.AddBacking(kBlock);
-      b->block_used = 0;
     }
+    VulkanBuffer::SparseBlock& k = b->blocks[at_block];
+    u64 memory_offset;
+    if (!k.free.empty()) {
+      memory_offset = k.free.back();
+      k.free.pop_back();
+    } else {
+      memory_offset = k.used;
+      k.used += page;
+    }
+    k.live++;
     VkSparseMemoryBind bind{};
     bind.resourceOffset = at;
     bind.size = page;
-    bind.memory = b->blocks.back();
-    bind.memoryOffset = b->block_used;
-    b->block_used += page;
-    b->committed.insert(at);
+    bind.memory = k.memory;
+    bind.memoryOffset = memory_offset;
+    b->committed[at] = {at_block, memory_offset};
     b->debug_memory.AddLive(page);
     binds.push_back(bind);
   }
   if (binds.empty())
     return complete;
-  DELTA_ZONE("vk.commit_sparse");
+  return BindSparse(b, binds, false) && complete;
+}
+
+u64 VulkanDevice::DecommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
+  auto* b = static_cast<VulkanBuffer*>(buffer);
+  const u64 page = caps_.sparse_page;
+  if (!b || !b->desc().sparse || !page || offset + bytes > b->desc().size)
+    return 0;
+  base::Vector<VkSparseMemoryBind> binds;
+  const u64 end = (offset + bytes) & ~(page - 1);
+  for (u64 at = (offset + page - 1) & ~(page - 1); at < end; at += page) {
+    const auto found = b->committed.find(at);
+    if (found == b->committed.end())
+      continue;
+    VkSparseMemoryBind bind{};
+    bind.resourceOffset = at;
+    bind.size = page;
+    binds.push_back(bind);
+    VulkanBuffer::SparseBlock& k = b->blocks[found->second.block];
+    k.free.push_back(found->second.offset);
+    k.live--;
+    b->committed.erase(found);
+    b->debug_memory.SubLive(page);
+  }
+  if (binds.empty() || !BindSparse(b, binds, true))
+    return 0;
+  // An empty block is freed once the unbind has run; its pages are not
+  // handed out again before then.
+  constexpr u64 kBlock = 64ull << 20;
+  for (VulkanBuffer::SparseBlock& k : b->blocks) {
+    if (!k.memory || k.live)
+      continue;
+    sparse_frees_.push_back({k.memory, sparse_value_});
+    Uncount(b->charge, kBlock);
+    b->debug_memory.SubBacking(kBlock);
+    k = {};
+  }
+  return binds.size() * page;
+}
+
+// Binds in queue order after the earlier binds; `after_submitted` also waits
+// for the work submitted so far, so an unbind never pulls memory from under
+// it. The next submit waits for the bind.
+bool VulkanDevice::BindSparse(VulkanBuffer* b,
+                              const base::Vector<VkSparseMemoryBind>& binds,
+                              bool after_submitted) {
+  DELTA_ZONE("vk.bind_sparse");
   VkSparseBufferMemoryBindInfo buffer_binds{
       b->buffer, static_cast<u32>(binds.size()), binds.data()};
   base::LockGuard<base::Mutex> lock(queue_mutex);
-  const uint64_t wait = sparse_value_, signal = sparse_value_ + 1;
+  const VkSemaphore waits[2] = {sparse_timeline_, timeline_};
+  const uint64_t wait_values[2] = {sparse_value_, submitted_};
+  const uint64_t signal = sparse_value_ + 1;
+  const u32 wait_count = after_submitted && submitted_ ? 2 : 1;
   VkTimelineSemaphoreSubmitInfo ti{
       VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-  ti.waitSemaphoreValueCount = 1;
-  ti.pWaitSemaphoreValues = &wait;
+  ti.waitSemaphoreValueCount = wait_count;
+  ti.pWaitSemaphoreValues = wait_values;
   ti.signalSemaphoreValueCount = 1;
   ti.pSignalSemaphoreValues = &signal;
   VkBindSparseInfo info{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
   info.pNext = &ti;
-  info.waitSemaphoreCount = 1;
-  info.pWaitSemaphores = &sparse_timeline_;
+  info.waitSemaphoreCount = wait_count;
+  info.pWaitSemaphores = waits;
   info.signalSemaphoreCount = 1;
   info.pSignalSemaphores = &sparse_timeline_;
   info.bufferBindCount = 1;
@@ -2131,7 +2205,23 @@ bool VulkanDevice::CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
   if (vkQueueBindSparse(native.queue, 1, &info, VK_NULL_HANDLE) != VK_SUCCESS)
     return false;
   sparse_value_ = signal;
-  return complete;
+  return true;
+}
+
+void VulkanDevice::FreeRetiredSparse(bool all) {
+  if (sparse_frees_.empty())
+    return;
+  uint64_t done = ~0ull;
+  if (!all)
+    vkGetSemaphoreCounterValue(native.device, sparse_timeline_, &done);
+  u32 kept = 0;
+  for (const auto& [memory, value] : sparse_frees_) {
+    if (value <= done)
+      vkFreeMemory(native.device, memory, nullptr);
+    else
+      sparse_frees_[kept++] = {memory, value};
+  }
+  sparse_frees_.resize(kept);
 }
 
 void VulkanDevice::SetName(rhi::Object* object, const char* name) {
@@ -2402,6 +2492,7 @@ void VulkanDevice::WritePipelineCache(bool force) {
 
 void VulkanDevice::Maintain() {
   SavePipelineCache(false);
+  FreeRetiredSparse();
 }
 
 void VulkanDevice::ReportDeviceLoss() {

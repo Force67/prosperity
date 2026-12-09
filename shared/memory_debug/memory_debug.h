@@ -129,6 +129,18 @@ class Record {
     Change(bucket_, 0, bytes, 0);
 #endif
   }
+  void SubLive(u64 bytes) {
+#if defined(DELTA_MEMORY_DEBUG)
+    stats_.live -= bytes;
+    Change(bucket_, -static_cast<i64>(bytes), 0, 0);
+#endif
+  }
+  void SubBacking(u64 bytes) {
+#if defined(DELTA_MEMORY_DEBUG)
+    stats_.backing -= bytes;
+    Change(bucket_, 0, -static_cast<i64>(bytes), 0);
+#endif
+  }
   void Reset() {
 #if defined(DELTA_MEMORY_DEBUG)
     Change(bucket_, -static_cast<i64>(stats_.live),

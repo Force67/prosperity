@@ -286,6 +286,64 @@ TEST_P(RhiConformance, VramCapSendsBuffersToSystemMemory) {
   device_->Destroy(buffer);
 }
 
+TEST_P(RhiConformance, SparseDecommitReusesPagesAndFreesEmptyBlocks) {
+  if (!device_->caps().sparse_buffer)
+    GTEST_SKIP() << "sparse buffers unsupported";
+  constexpr u8 kPool = 5;
+  constexpr u64 kBlock = 64ull << 20;
+  BufferDesc bd;
+  bd.size = 2 * kBlock;
+  bd.usage = kBufferStorage | kBufferCopySrc | kBufferCopyDst;
+  bd.sparse = true;
+  bd.pool = kPool;
+  Buffer* buf = Own(device_->CreateBuffer(bd));
+  ASSERT_NE(buf, nullptr);
+  const u64 page = device_->caps().sparse_page;
+  ASSERT_GT(page, 0u);
+  const auto held = [&] {
+    const MemoryUsage u = device_->PoolUsage(kPool);
+    return u.vram + u.system;
+  };
+  const u64 empty = held();
+  Buffer* rb = Readback(3 * 4);
+  // Fills the first word of pages 0-2 and reads them back.
+  const auto check = [&](u32 a, u32 b, u32 c) {
+    const u32 values[3] = {a, b, c};
+    for (u32 i = 0; i < 3; i++)
+      if (values[i])
+        list_->FillBuffer(buf, i * page, 4, values[i]);
+    list_->Barrier(kAccessCopyWrite, kAccessCopyRead);
+    for (u32 i = 0; i < 3; i++)
+      list_->CopyBuffer(rb, i * 4, buf, i * page, 4);
+    list_->Barrier(kAccessCopyWrite, kAccessHostRead);
+    Submit();
+    const u32* out = reinterpret_cast<const u32*>(rb->mapped());
+    for (u32 i = 0; i < 3; i++)
+      if (values[i])
+        EXPECT_EQ(out[i], values[i]) << "page " << i;
+  };
+  list_->Begin();
+  ASSERT_TRUE(device_->CommitSparse(buf, 0, 3 * page));
+  EXPECT_EQ(held() - empty, kBlock);
+  check(1, 2, 3);
+  // Dropping one page keeps the block; committing it again reuses the page.
+  EXPECT_EQ(device_->DecommitSparse(buf, page, page), page);
+  EXPECT_EQ(held() - empty, kBlock);
+  ASSERT_TRUE(device_->CommitSparse(buf, page, page));
+  EXPECT_EQ(held() - empty, kBlock);
+  check(0, 4, 0);
+  check(1, 0, 3);
+  // A range covering part of a page leaves that page bound.
+  EXPECT_EQ(device_->DecommitSparse(buf, 1, 3 * page - 1), 2 * page);
+  EXPECT_EQ(held() - empty, kBlock);
+  EXPECT_EQ(device_->DecommitSparse(buf, 0, 3 * page), page);
+  EXPECT_EQ(held(), empty);
+  ASSERT_TRUE(device_->CommitSparse(buf, 0, page));
+  EXPECT_EQ(held() - empty, kBlock);
+  check(5, 0, 0);
+  list_->End();
+}
+
 TEST_P(RhiConformance, ClearByLoadOp) {
   Texture* t = Target();
   TextureView* v = View(t);

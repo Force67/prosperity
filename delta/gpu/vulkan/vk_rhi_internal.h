@@ -60,9 +60,20 @@ class VulkanBuffer final : public rhi::Buffer {
   VulkanBuffer(const rhi::BufferDesc& desc) { desc_ = desc; }
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
-  base::HashSet<u64> committed;
-  base::Vector<VkDeviceMemory> blocks;
-  u64 block_used = 0;
+  // Sparse: the backing block and offset each committed page is bound to.
+  struct SparsePage {
+    u32 block;
+    u64 offset;
+  };
+  struct SparseBlock {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    u64 used = 0;
+    u32 live = 0;
+    // Unbound pages below `used`.
+    base::Vector<u64> free;
+  };
+  base::HashMap<u64, SparsePage> committed;
+  base::Vector<SparseBlock> blocks;
   u32 memory_type = 0;
   u64 rebar_bytes = 0;
   rhi::MemoryCharge charge;
@@ -295,6 +306,7 @@ class VulkanDevice final : public rhi::Device {
   void SetName(rhi::Object* object, const char* name) override;
   bool SupportsFormat(rhi::Format format, u32 usage) const override;
   bool CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) override;
+  u64 DecommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) override;
   int ExportFd(rhi::Texture* texture, u64* bytes) override;
   bool AllocateExported(VkImage image, Allocation& out);
   bool CopyAfter(rhi::Buffer* src,
@@ -373,6 +385,12 @@ class VulkanDevice final : public rhi::Device {
   VkSemaphore sparse_timeline_ = VK_NULL_HANDLE;
   u64 sparse_value_ = 0;
   u64 sparse_waited_ = 0;
+  // Sparse blocks to free once the unbind that emptied them has run.
+  base::Vector<base::Pair<VkDeviceMemory, u64>> sparse_frees_;
+  void FreeRetiredSparse(bool all = false);
+  bool BindSparse(VulkanBuffer* b,
+                  const base::Vector<VkSparseMemoryBind>& binds,
+                  bool after_submitted);
   VkQueue side_queue_ = VK_NULL_HANDLE;
   VkCommandPool side_pool_ = VK_NULL_HANDLE;
   VkCommandBuffer side_cmd_ = VK_NULL_HANDLE;

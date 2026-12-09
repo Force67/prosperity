@@ -273,6 +273,10 @@ class Device {
 
   virtual void Destroy(Object* object) = 0;
   virtual bool CommitSparse(Buffer*, u64, u64) { return false; }
+  // Unbinds the whole pages of [offset, offset+bytes) after the work already
+  // submitted; their contents are gone. Work recorded later must not read
+  // them before committing them again. Returns the bytes unbound.
+  virtual u64 DecommitSparse(Buffer*, u64, u64) { return 0; }
   virtual bool CopyAfter(Buffer*, u64, Buffer*, u64, u64, u64) { return false; }
   virtual int ExportFd(Texture*, u64*) { return -1; }
   virtual void SetName(Object*, const char*) {}
@@ -338,6 +342,15 @@ class Device {
       vram_total_.fetch_add(bytes);
     if (charge.spilled)
       spilled_[charge.pool].fetch_add(bytes);
+  }
+  // Takes `bytes` of a charge back.
+  void Uncount(MemoryCharge& charge, u64 bytes) {
+    (charge.vram ? vram_ : system_)[charge.pool].fetch_sub(bytes);
+    if (charge.vram)
+      vram_total_.fetch_sub(bytes);
+    if (charge.spilled)
+      spilled_[charge.pool].fetch_sub(bytes);
+    charge.bytes -= bytes;
   }
   void Uncount(MemoryCharge& charge) {
     (charge.vram ? vram_ : system_)[charge.pool].fetch_sub(charge.bytes);
