@@ -201,10 +201,11 @@ TEST(Placement, TrimsTowardTheBudgetOncePerRelease) {
   ASSERT_GE(device.VramHeld(), desc.size);
   rhi::MemoryLimits capped = saved;
   capped.vram_cap = device.VramHeld() / 2;
+  // Only the cap applies: the driver's figure moves with other processes, and
+  // on unified memory it is the whole of system RAM.
+  capped.emulate_split = true;
   device.SetMemoryLimits(capped);
-  u64 used = 0, budget = 0;
-  device.QueryMemoryBudget(&used, &budget);
-  const u64 need = TrimBytes(capped, used, budget, device.VramHeld());
+  const u64 need = TrimBytes(capped, 0, 0, device.VramHeld());
   ASSERT_GT(need, 0u);
   g_trim_asked = g_trim_calls = 0;
   TrimToBudget();
