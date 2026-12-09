@@ -24,7 +24,7 @@ void FrameBegin(int frame_num);
 void InitVsProbe();
 // Allocates the DELTA_GPU_RDNA_MESHPROBE buffer before shaders translate.
 void InitMeshProbe();
-void FrameEnd(u64 scanout_base);
+void FrameEnd(Renderer& renderer, u64 scanout_base);
 
 struct RegionInfo {
   const u64* mrt_base = nullptr;

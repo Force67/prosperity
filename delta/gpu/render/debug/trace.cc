@@ -1044,6 +1044,8 @@ base::String IndirectWords(u64 args) {
 }
 
 base::Set<u64> g_frame_shaders;
+// Indirect argument blocks the captured frame's draws read.
+base::Set<u64> g_frame_indirect;
 
 void DumpShaderListing(u64 addr, u32 dwords) {
   if (!dwords || !g_frame_shaders.insert(addr).second)
@@ -1648,6 +1650,7 @@ void FrameBegin(int frame_num) {
   g_draw_seq = 0;
   g_frame_texs.clear();
   g_frame_shaders.clear();
+  g_frame_indirect.clear();
   BASE_LOGI("gpucap", "capturing frame {} -> {}", frame_num, path.c_str());
   Line l("capture");
   l.Int("version", 1)
@@ -1664,9 +1667,18 @@ void FrameBegin(int frame_num) {
   f.Emit();
 }
 
-void FrameEnd(u64 scanout_base) {
+void FrameEnd(Renderer& renderer, u64 scanout_base) {
   if (!g_recording)
     return;
+  // What the draws' indirect arguments hold once the frame's GPU work is
+  // done; indirect_cpu is what guest memory held when each draw was recorded.
+  for (const u64 args : g_frame_indirect) {
+    if (!args || !FlushCsWritesRange(renderer, args, 20, "capture-indirect"))
+      continue;
+    Line l("indirect_end");
+    l.U("seq", g_seq++).Hex("args", args).Raw("words", IndirectWords(args));
+    l.Emit();
+  }
   DrainSnapshots();
   DumpFrameResources();
   DumpVsProbe();
@@ -1914,7 +1926,8 @@ void RecordDraw(const render::DrawInfo& d,
       .U("vertex_count", d.vertex_count)
       .U("instance_count", d.instance_count)
       .Hex("indirect", d.indirect_args)
-      .Raw("indirect_cpu", IndirectWords(d.indirect_args))
+      .Raw("indirect_cpu", (g_frame_indirect.insert(d.indirect_args),
+                            IndirectWords(d.indirect_args)))
       .Bool("predicated", GuestPredicate(&predicate_offset) != nullptr)
       .Raw("vbufs", vbufs.Done())
       .Raw("vattrs", vattrs.Done())

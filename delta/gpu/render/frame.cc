@@ -1253,7 +1253,7 @@ void EndFrame(Renderer& renderer, u64 scanout_base) {
   cur.scanout_base = scanout_base;
   cur.readback = g_frame.readback;
 
-  trace::FrameEnd(scanout_base);
+  trace::FrameEnd(renderer, scanout_base);
 
   static int room_streak = 0;
   if (g_frame.had_room && g_frame.draws > 20 && ++room_streak >= 4)
