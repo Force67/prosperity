@@ -57,6 +57,19 @@ struct PageInfo {
 using MappingChangedHook = void (*)(u64 base, u64 bytes);
 void SetMappingChangedHook(MappingChangedHook hook);
 
+// Told when a guest range becomes the only mapping of its direct memory, and
+// when a range mapped alone gains another mapping of the same memory, so the
+// GPU can keep such memory in VRAM while one mapping holds it. Called after
+// the mapping is made, without the VM lock, on the mapping thread.
+struct DirectMemoryHooks {
+  void (*mapped_alone)(u64 base, u64 bytes, u64 phys_offset, int memory_type) =
+      nullptr;
+  // `backing_fd` maps the direct memory by its physical offset.
+  void (*shared)(u64 base, u64 bytes, int backing_fd, u64 phys_offset) =
+      nullptr;
+};
+void SetDirectMemoryHooks(const DirectMemoryHooks& hooks);
+
 class VmMap {
  public:
   VmMap(ProcessInfo&);

@@ -8,6 +8,7 @@
 #include "base/arch.h"
 #include "base/atomic.h"
 #include "base/containers/hash_map.h"
+#include "base/containers/map.h"
 #include "base/containers/vector.h"
 #include "base/strings/xstring.h"
 #include "base/threading/mutex.h"
@@ -55,6 +56,23 @@ class ImageAllocator {
   base::Vector<Block> blocks_;
 };
 
+// Memory mapped at a fixed address by BufferDesc::place_at. Buffers that
+// import host pointers inside the range bind it too, and the last one
+// destroyed frees it.
+struct PlacedMemory {
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  u8* at = nullptr;
+  u64 size = 0;
+  u32 type = 0;
+  u32 refs = 1;
+  // Mapped by the driver (VK_EXT_map_memory_placed), not through a dma-buf.
+  bool by_driver = false;
+  // Something else is mapped at the address now.
+  bool lost = false;
+  u64 rebar_bytes = 0;
+  rhi::MemoryCharge charge;
+};
+
 class VulkanBuffer final : public rhi::Buffer {
  public:
   VulkanBuffer(const rhi::BufferDesc& desc) { desc_ = desc; }
@@ -76,9 +94,9 @@ class VulkanBuffer final : public rhi::Buffer {
   base::Vector<SparseBlock> blocks;
   u32 memory_type = 0;
   u64 rebar_bytes = 0;
-  // Where place_at mapped the memory, and whether the driver placed it.
-  void* placed_at = nullptr;
-  bool placed_by_driver = false;
+  // Set when the buffer's memory is mapped at a fixed address: made with
+  // place_at, or importing a host pointer inside such a range.
+  PlacedMemory* placed = nullptr;
   rhi::MemoryCharge charge;
   [[no_unique_address]] memory_debug::Record debug_memory;
   void SetMapped(u8* p) { mapped_ = p; }
@@ -310,6 +328,7 @@ class VulkanDevice final : public rhi::Device {
   bool SupportsFormat(rhi::Format format, u32 usage) const override;
   bool CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) override;
   u64 DecommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) override;
+  void PlacedAddressLost(rhi::Buffer* buffer) override;
   bool SparseBacking(rhi::Buffer* buffer,
                      u64 offset,
                      u32* block,
@@ -410,7 +429,12 @@ class VulkanDevice final : public rhi::Device {
   bool map_placed_ = false;
   bool unmap_reserve_ = false;
   bool PlaceMemory(VulkanBuffer* b, void* address, u64 bytes);
-  void UnplaceMemory(VulkanBuffer* b);
+  void UnplaceMemory(PlacedMemory* placed);
+  PlacedMemory* AcquirePlaced(u8* at, u64 bytes);
+  void ReleasePlaced(PlacedMemory* placed);
+  // Placed memory by address, for host pointers that fall inside it.
+  base::Mutex placed_mutex_;
+  base::Map<u64, PlacedMemory*> placed_;
   // The driver's budget as of fits_ns_, for VramFits; refreshed every 1 ms.
   mutable base::Mutex fits_mutex_;
   mutable u64 fits_ns_ = 0, fits_used_ = 0, fits_budget_ = 0, fits_held_ = 0;

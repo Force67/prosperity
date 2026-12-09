@@ -112,6 +112,12 @@ void MirrorWritesCollected();
 bool DescribeCsRangeCovering(u64 addr, char* out, size_t out_size);
 
 void NoteGuestRemap(u64 base, u64 bytes);
+// DELTA_GPU_GUEST_VRAM: the kernel's direct-memory hooks (kern::
+// DirectMemoryHooks) move guest memory mapped alone into VRAM.
+bool GuestVramEnabled();
+void PlaceGuestDirectMemory(u64 base, u64 bytes, u64 phys_offset,
+                            int memory_type);
+void GuestDirectMemoryShared(u64 base, u64 bytes, int backing_fd, u64 phys);
 
 Renderer& DefaultRenderer();
 

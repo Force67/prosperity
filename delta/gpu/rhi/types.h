@@ -164,7 +164,8 @@ struct BufferDesc {
   // replacing what is mapped there and keeping its bytes. The caller keeps
   // other threads off the range meanwhile. Destroying the buffer leaves the
   // range reserved and inaccessible, for the caller to map its own memory
-  // over again.
+  // over again. A host_pointer import that falls inside the range binds the
+  // same memory instead of importing the mapping.
   void* place_at = nullptr;
   bool sparse = false;
   u8 pool = 0;

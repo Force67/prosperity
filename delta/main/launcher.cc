@@ -289,6 +289,12 @@ bool Launcher::Init() {
   gpu::ps4::SetWriteWatchCallback(&kern::probe::StartWriteWatch);
   kern::SetCsRangeDescriber(&gpu::render::DescribeCsRangeCovering);
   kern::SetMappingChangedHook(&gpu::render::NoteGuestRemap);
+  if (gpu::render::GuestVramEnabled()) {
+    kern::DirectMemoryHooks hooks;
+    hooks.mapped_alone = &gpu::render::PlaceGuestDirectMemory;
+    hooks.shared = &gpu::render::GuestDirectMemoryShared;
+    kern::SetDirectMemoryHooks(hooks);
+  }
   kern::SetMainImageHook([](const kern::MainImage& image) {
     base::Vector<patch::Segment> segments;
     for (const kern::ModuleSeg& s : image.segments)

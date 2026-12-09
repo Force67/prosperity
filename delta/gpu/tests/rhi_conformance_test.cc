@@ -391,7 +391,26 @@ TEST_P(RhiConformance, PlacedBufferKeepsBytesAndSharesThemWithTheGpu) {
   EXPECT_EQ(words[16], 0x55AA55AAu);
   EXPECT_EQ(words[19], 0x55AA55AAu);
   EXPECT_EQ(words[20], 61u);
+  // A host pointer inside the range binds the placed memory, which outlives
+  // the placed buffer while the import holds it.
+  BufferDesc inner;
+  inner.size = align;
+  inner.usage = kBufferStorage | kBufferCopySrc;
+  inner.host_pointer = at + align;
+  Buffer* alias = size > align ? device_->CreateBuffer(inner) : nullptr;
   device_->Destroy(buf);
+  if (size > align) {
+    ASSERT_NE(alias, nullptr);
+    words[align / 4] = 0x600DF00Du;
+    list_->Begin();
+    list_->CopyBuffer(rb, 0, alias, 0, 16);
+    list_->Barrier(kAccessCopyWrite, kAccessHostRead);
+    Submit();
+    list_->End();
+    EXPECT_EQ(out[0], 0x600DF00Du);
+    EXPECT_EQ(out[1], (align / 4 + 1) * 3 + 1);
+    device_->Destroy(alias);
+  }
   // The range stays reserved for the caller to map over.
   void* probe = mmap(at, align, PROT_READ,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);

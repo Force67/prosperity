@@ -92,6 +92,14 @@ void SetMappingChangedHook(MappingChangedHook hook) {
   g_mapping_changed = hook;
 }
 
+namespace {
+DirectMemoryHooks g_direct_hooks;
+}  // namespace
+
+void SetDirectMemoryHooks(const DirectMemoryHooks& hooks) {
+  g_direct_hooks = hooks;
+}
+
 void VmMap::Add(u8* ptr,
                 size_t size,
                 Mprot prot,
@@ -136,15 +144,49 @@ void VmMap::AddDirect(u8* ptr,
                       Mprot prot,
                       u32 sce_prot,
                       u64 phys_offset) {
-  base::LockGuard lock(vmlock_);
-  timestamp_++;
-  host_memory::CancelDiscard(ptr, size);
-  host_memory::TrackMemoryMapping(ptr, size);
-  PunchHoleLocked(ptr, size);
-  MappingChanged(ptr, size);
-  rt_pages_.emplace_back(ptr, size, prot, sce_prot, false);
-  rt_pages_.back().phys_offset = phys_offset;
-  rt_pages_.back().has_phys = true;
+  struct Shared {
+    u8* ptr;
+    size_t size;
+    u64 phys_offset;
+  };
+  // Other mappings of the same direct memory.
+  base::Vector<Shared> shared;
+  const bool hooked = g_direct_hooks.mapped_alone || g_direct_hooks.shared;
+  {
+    base::LockGuard lock(vmlock_);
+    timestamp_++;
+    host_memory::CancelDiscard(ptr, size);
+    host_memory::TrackMemoryMapping(ptr, size);
+    PunchHoleLocked(ptr, size);
+    MappingChanged(ptr, size);
+    if (hooked)
+      for (const auto& page : rt_pages_) {
+        if (!page.has_phys)
+          continue;
+        const u64 first = base::Max(phys_offset, page.phys_offset);
+        const u64 end =
+            base::Min(phys_offset + size, page.phys_offset + page.size);
+        if (first < end)
+          shared.push_back(
+              {page.ptr + first - page.phys_offset, end - first, first});
+      }
+    rt_pages_.emplace_back(ptr, size, prot, sce_prot, false);
+    rt_pages_.back().phys_offset = phys_offset;
+    rt_pages_.back().has_phys = true;
+  }
+  if (!hooked)
+    return;
+  // Outside the VM lock: both take the direct-memory lock.
+  if (shared.empty()) {
+    if (g_direct_hooks.mapped_alone)
+      g_direct_hooks.mapped_alone(reinterpret_cast<u64>(ptr), size,
+                                  phys_offset, DmemTypeForOffset(phys_offset));
+  } else if (g_direct_hooks.shared) {
+    const int fd = DmemBackingFd();
+    for (const Shared& s : shared)
+      g_direct_hooks.shared(reinterpret_cast<u64>(s.ptr), s.size, fd,
+                            s.phys_offset);
+  }
 }
 
 void VmMap::Remove(u8* ptr, size_t size) {

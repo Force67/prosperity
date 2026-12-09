@@ -1198,22 +1198,53 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
       (desc.usage & rhi::kBufferAddress) && caps_.buffer_address;
   if (address)
     bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  // A host pointer inside placed memory binds that memory: the mapping there
+  // can't be imported.
+  PlacedMemory* const alias =
+      desc.host_pointer && !desc.sparse
+          ? AcquirePlaced(static_cast<u8*>(desc.host_pointer), desc.size)
+          : nullptr;
   VkExternalMemoryBufferCreateInfo ext{
       VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-  if (place_by_fd) {
+  if (place_by_fd || (alias && !alias->by_driver)) {
     ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     bi.pNext = &ext;
-  }
-  if (desc.host_pointer) {
+  } else if (desc.host_pointer && !alias) {
     if (!caps_.host_import)
       return nullptr;
     ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     bi.pNext = &ext;
   }
-  if (vkCreateBuffer(dev, &bi, nullptr, &buffer->buffer) != VK_SUCCESS)
+  if (vkCreateBuffer(dev, &bi, nullptr, &buffer->buffer) != VK_SUCCESS) {
+    if (alias)
+      ReleasePlaced(alias);
     return nullptr;
+  }
   VkMemoryRequirements mr;
   vkGetBufferMemoryRequirements(dev, buffer->buffer, &mr);
+  if (alias) {
+    const u64 offset = static_cast<u8*>(desc.host_pointer) - alias->at;
+    if (!(mr.memoryTypeBits & (1u << alias->type)) || offset % mr.alignment ||
+        vkBindBufferMemory(dev, buffer->buffer, alias->memory, offset) !=
+            VK_SUCCESS) {
+      vkDestroyBuffer(dev, buffer->buffer, nullptr);
+      ReleasePlaced(alias);
+      return nullptr;
+    }
+    buffer->placed = alias;
+    buffer->memory_type = alias->type;
+    buffer->SetInVram(IsVram(alias->type));
+    buffer->SetMapped(static_cast<u8*>(desc.host_pointer));
+    if (address) {
+      VkBufferDeviceAddressInfo info{
+          VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+      info.buffer = buffer->buffer;
+      buffer->SetAddress(vkGetBufferDeviceAddress(dev, &info));
+    }
+    if (desc.name)
+      SetName(&*buffer, desc.name);
+    return gpu::rhi::Release(buffer, this);
+  }
   if (desc.sparse) {
     buffer->memory_type =
         FindMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -1435,6 +1466,13 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
                             : memory_debug::Bucket::kUpload;
     buffer->debug_memory.Set(bucket, desc.size, ai.allocationSize);
   }
+  if (buffer->placed) {
+    // The memory outlives the buffer while host pointers bind it.
+    buffer->placed->charge = buffer->charge;
+    buffer->placed->rebar_bytes = buffer->rebar_bytes;
+    buffer->charge = {};
+    buffer->rebar_bytes = 0;
+  }
   return gpu::rhi::Release(buffer, this);
 }
 
@@ -1462,7 +1500,6 @@ bool VulkanDevice::PlaceMemory(VulkanBuffer* b, void* address, u64 bytes) {
     void* mapped = nullptr;
     if (map2(dev, &info, &mapped) != VK_SUCCESS || mapped != address)
       return false;
-    b->placed_by_driver = true;
   } else {
     VkMemoryGetFdInfoKHR fd_info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
     fd_info.memory = b->memory;
@@ -1483,30 +1520,87 @@ bool VulkanDevice::PlaceMemory(VulkanBuffer* b, void* address, u64 bytes) {
       return false;
     }
   }
-  b->placed_at = address;
-  b->SetMapped(static_cast<u8*>(address));
+  auto* placed = new PlacedMemory;
+  placed->memory = b->memory;
+  placed->at = static_cast<u8*>(address);
+  placed->size = bytes;
+  placed->type = b->memory_type;
+  placed->by_driver = map_placed_;
+  b->placed = placed;
+  b->SetMapped(placed->at);
+  base::LockGuard lock(placed_mutex_);
+  placed_[reinterpret_cast<u64>(address)] = placed;
   return true;
+}
+
+PlacedMemory* VulkanDevice::AcquirePlaced(u8* at, u64 bytes) {
+  base::LockGuard lock(placed_mutex_);
+  if (placed_.empty())
+    return nullptr;
+  auto it = placed_.upper_bound(reinterpret_cast<u64>(at));
+  if (it == placed_.begin())
+    return nullptr;
+  PlacedMemory* placed = (--it)->second;
+  if (placed->lost || at + bytes > placed->at + placed->size)
+    return nullptr;
+  placed->refs++;
+  return placed;
+}
+
+void VulkanDevice::PlacedAddressLost(rhi::Buffer* buffer) {
+  auto* b = static_cast<VulkanBuffer*>(buffer);
+  if (!b || !b->placed)
+    return;
+  base::LockGuard lock(placed_mutex_);
+  if (b->placed->lost)
+    return;
+  b->placed->lost = true;
+  placed_.erase(reinterpret_cast<u64>(b->placed->at));
+}
+
+void VulkanDevice::ReleasePlaced(PlacedMemory* placed) {
+  {
+    base::LockGuard lock(placed_mutex_);
+    if (--placed->refs)
+      return;
+    if (!placed->lost)
+      placed_.erase(reinterpret_cast<u64>(placed->at));
+  }
+  rebar_used_.fetch_sub(placed->rebar_bytes);
+  Uncount(placed->charge);
+  if (!placed->lost) {
+    UnplaceMemory(placed);
+  } else if (placed->by_driver) {
+    // The driver would unmap whatever is at the address now.
+    static u64 orphaned = 0;
+    orphaned += placed->size;
+    BASE_LOGI("gpuvk", "placed memory at {:p} lost its address: {} MiB kept",
+              static_cast<void*>(placed->at), orphaned >> 20);
+    delete placed;
+    return;
+  }
+  vkFreeMemory(native.device, placed->memory, nullptr);
+  delete placed;
 }
 
 // Leaves the range reserved, so nothing else maps there before the owner
 // maps its memory back.
-void VulkanDevice::UnplaceMemory(VulkanBuffer* b) {
+void VulkanDevice::UnplaceMemory(PlacedMemory* placed) {
   VkDevice dev = native.device;
-  void* const at = b->placed_at;
-  const u64 bytes = b->desc().size;
-  b->placed_at = nullptr;
-  if (b->placed_by_driver && unmap_reserve_) {
+  void* const at = placed->at;
+  const u64 bytes = placed->size;
+  if (placed->by_driver && unmap_reserve_) {
     const auto unmap2 = reinterpret_cast<PFN_vkUnmapMemory2KHR>(
         vkGetDeviceProcAddr(dev, "vkUnmapMemory2KHR"));
     VkMemoryUnmapInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR};
     info.flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
-    info.memory = b->memory;
+    info.memory = placed->memory;
     if (unmap2 && unmap2(dev, &info) == VK_SUCCESS)
       return;
   }
   constexpr int kReserve = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-  if (b->placed_by_driver) {
-    vkUnmapMemory(dev, b->memory);
+  if (placed->by_driver) {
+    vkUnmapMemory(dev, placed->memory);
     if (mmap(at, bytes, PROT_NONE, kReserve | MAP_FIXED_NOREPLACE, -1, 0) ==
         MAP_FAILED)
       BASE_LOGI("gpuvk", "placed range {:p} taken before it was reserved", at);
@@ -2138,16 +2232,17 @@ void VulkanDevice::Destroy(rhi::Object* object) {
     return;
   VkDevice dev = native.device;
   if (auto* b = dynamic_cast<VulkanBuffer*>(object)) {
-    if (b->desc().host_pointer) {
+    if (b->desc().host_pointer && !b->placed) {
       memory_debug::ChangeImported(-static_cast<i64>(b->desc().size));
       host_memory::ForgetPinned(b->desc().host_pointer, b->desc().size);
     }
     rebar_used_.fetch_sub(b->rebar_bytes);
     Uncount(b->charge);
-    if (b->placed_at)
-      UnplaceMemory(b);
     vkDestroyBuffer(dev, b->buffer, nullptr);
-    vkFreeMemory(dev, b->memory, nullptr);
+    if (b->placed)
+      ReleasePlaced(b->placed);
+    else
+      vkFreeMemory(dev, b->memory, nullptr);
     for (const VulkanBuffer::SparseBlock& block : b->blocks)
       vkFreeMemory(dev, block.memory, nullptr);
   } else if (auto* t = dynamic_cast<VulkanTexture*>(object)) {

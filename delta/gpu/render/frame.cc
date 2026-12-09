@@ -6,6 +6,7 @@
 #include "base/arch.h"
 #include "gpu/render/image/bindless.h"
 #include "gpu/render/memory/buffer_cache.h"
+#include "gpu/render/memory/guest_vram.h"
 #include "gpu/render/memory/placement.h"
 #include "gpu/write_tracker.h"
 #include "guest/session.h"
@@ -929,6 +930,7 @@ void BeginFrame(Renderer& renderer) {
     ReleaseRetiredTextures();
     ReleaseRetiredTargets();
     ReleaseRetiredCsBuffers();
+    ReleaseLostGuestVram();
   }
   CsSubmitBatchBeforeFrame();
   if (!CreateTextureDescriptors())

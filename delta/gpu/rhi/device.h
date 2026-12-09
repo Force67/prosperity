@@ -282,6 +282,10 @@ class Device {
   virtual bool SparseBacking(Buffer*, u64, u32* block, u32* pages) {
     return false;
   }
+  // Something else is now mapped where a place_at buffer was placed. Host
+  // pointers there stop sharing its memory, and destroying it leaves the
+  // address alone.
+  virtual void PlacedAddressLost(Buffer*) {}
   virtual bool CopyAfter(Buffer*, u64, Buffer*, u64, u64, u64) { return false; }
   virtual int ExportFd(Texture*, u64*) { return -1; }
   virtual void SetName(Object*, const char*) {}

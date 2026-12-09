@@ -116,6 +116,22 @@ spilled, a swap trim releases data idle for 60 frames to make room for them.
 `DELTA_GPU_MEMORY_MODEL=discrete` on unified memory counts what the budget
 refuses as system memory, so all of this runs there too.
 
+`DELTA_GPU_GUEST_VRAM=1` (off by default) moves write-combined garlic direct
+memory into CPU-writable VRAM when the guest maps it at one address only; `2`
+moves any direct memory. The device memory is mapped over the guest's range
+(`VK_EXT_map_memory_placed`, or a dma-buf export), so the guest's CPU writes
+land in VRAM, and host-pointer imports inside the range bind that memory
+instead of importing the mapping. `DELTA_GPU_GUEST_VRAM_MB` caps the total
+(2048). When a second mapping of the same memory appears, the bytes are
+written back to the direct-memory file and the file is mapped at the address
+again. When the guest maps over or frees the range, the memory goes when the
+last import does. Memory the driver placed stays allocated then, because
+freeing it would unmap whatever is at the address now. Costs: the CPU reads
+the range uncached across PCIe, which includes the command processor and the
+shader translator. The write tracker may fail to watch device mappings with
+userfaultfd; this is not tested. Tested only through lavapipe with an opaque-fd
+stand-in for dma-bufs.
+
 Rendering is offscreen: there is no swapchain on the device. Each draw renders
 into the image for its `rt_base`. Presentation shares an exported GPU image
 with the host compositor when supported. Readback serves captures and hosts

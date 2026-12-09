@@ -16,6 +16,7 @@
 #include "gpu/render/device.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/memory/guest_direct.h"
+#include "gpu/render/memory/guest_vram.h"
 #include "gpu/render/image/guest_format.h"
 #include "gpu/render/draw/index_convert.h"
 #include "gpu/render/draw/index_upload.h"
@@ -442,6 +443,7 @@ void NoteGuestRemap(u64 base, u64 bytes) {
   gpu::InvalidateReadable(base, bytes);
   gpu::NoteGuestRemap(base, bytes);
   NoteGuestDirectRemap(base, bytes);
+  NoteGuestVramRemap(base, bytes);
   gpu::GuestMappingGeneration().fetch_add(1, base::memory_order_release);
 }
 
