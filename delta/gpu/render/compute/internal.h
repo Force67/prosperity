@@ -403,8 +403,10 @@ struct BatchedDispatch {
   u64 cs_addr;
   u32 groups[3];
   u32 num_res;
-  u64 res_base[4];
-  u64 res_size[4];
+  // The first kLoggedRes resources, named when a batch stalls.
+  static constexpr u32 kLoggedRes = 8;
+  u64 res_base[kLoggedRes];
+  u64 res_size[kLoggedRes];
   u8 res_img;
   u8 res_write;
   bool traced = false;

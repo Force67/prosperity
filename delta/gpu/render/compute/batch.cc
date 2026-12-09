@@ -64,7 +64,7 @@ bool CsBatchInit() {
 void CsBatchLogDispatches(const CsBatch& b) {
   for (const auto& d : b.log) {
     base::String res;
-    for (u32 i = 0; i < d.num_res && i < 4; i++)
+    for (u32 i = 0; i < d.num_res && i < BatchedDispatch::kLoggedRes; i++)
       base::FormatTo(res, " [{}]{:#x}+{:#x}{}{}", i,
                      (unsigned long)d.res_base[i], (unsigned long)d.res_size[i],
                      (d.res_img >> i) & 1 ? " img" : " buf",

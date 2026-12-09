@@ -1060,8 +1060,12 @@ bool EmitCsMemory(Translator& t, const Inst& inst, StageContext& sc) {
   const bool writes =
       (inst.enc == Enc::kMubuf &&
        ((op >= 0x04 && op <= 0x07) || (op >= 0x18 && op <= 0x1f) ||
-        (op >= 0x30 && op <= 0x5f))) ||
-      (inst.enc == Enc::kMtbuf && op >= 0x04 && op <= 0x07) ||
+        op == 0x27 || (op >= 0x30 && op <= 0x5f) ||
+        (op >= 0x84 && op <= 0x87))) ||
+      (inst.enc == Enc::kMtbuf &&
+       ((op >= 0x04 && op <= 0x07) || (op >= 0x0c && op <= 0x0f))) ||
+      (inst.enc == Enc::kFlat && ((inst.raw[0] >> 14) & 3) == 1 &&
+       op >= 0x18 && op <= 0x1f) ||
       (inst.enc == Enc::kMimg &&
        (op == 0x08 || op == 0x09 || (op >= 0x0f && op <= 0x1b))) ||
       (inst.enc == Enc::kDs && op != 0x35 && !(op >= 0x36 && op <= 0x38) &&

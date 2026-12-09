@@ -1618,7 +1618,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
                        ci.num_res, {},
                        {},         0,
                        0};
-    for (u32 i = 0; i < ci.num_res && i < 4; i++) {
+    for (u32 i = 0; i < ci.num_res && i < BatchedDispatch::kLoggedRes; i++) {
       bd.res_base[i] = ci.res[i].base;
       bd.res_size[i] = ci.res[i].size;
       if (ci.res[i].image_staging)

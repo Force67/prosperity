@@ -441,6 +441,7 @@ AtomicPair EmitLockedRmw64(Translator& t,
   const u32 memory = AtomicMemorySemantics(storage);
   const Id scope_id = t.U32(static_cast<u32>(scope));
   const Id relaxed = t.U32(0);
+  const Id rounds = t.BeginRetry();
   const Id header = t.m.NewBlock(), body = t.m.NewBlock(),
            critical = t.m.NewBlock(), joined = t.m.NewBlock(),
            retry = t.m.NewBlock(), done = t.m.NewBlock();
@@ -477,7 +478,7 @@ AtomicPair EmitLockedRmw64(Translator& t,
       t.m.Emit(spv::Op::OpPhi, t.t_u, {old.hi, critical_end, t.U32(0), body})};
   const Id left = t.m.Emit(spv::Op::OpPhi, t.t_u,
                            {released, critical_end, t.U32(0), body});
-  t.m.BranchConditional(t.IsNonZero(left), done, retry);
+  t.m.BranchConditional(t.RetryStop(rounds, t.IsNonZero(left)), done, retry);
   t.m.OpenBlock(retry);
   t.m.Branch(header);
   t.m.OpenBlock(done);
