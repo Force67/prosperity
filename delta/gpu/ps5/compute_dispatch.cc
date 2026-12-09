@@ -438,11 +438,24 @@ void DispatchCompute(render::Renderer& renderer,
         formats.push_back(r.binding << 16 |
                           ((it->second.descriptor[1] >> 20) & 0x3FF));
     }
-  const gcn::RecompiledCs* module =
-      &GetComputeShader(shader, native, uint_mask, false, formats);
+  // A buffer V# the CPU replay could not resolve (one per workgroup, loaded
+  // through a table) is read on the GPU instead of skipping the dispatch.
+  u64 runtime_mask = 0;
+  if (plan.ok)
+    for (const gcn::CsResource& r : plan.resources) {
+      if (r.kind != 0 || r.runtime_address || r.inline_user_data ||
+          r.binding >= 64)
+        continue;
+      const auto it = resolved.find(r.use_pc);
+      if (it == resolved.end() || !it->second.descriptor_valid ||
+          it->second.descriptor_dwords < 4)
+        runtime_mask |= 1ull << r.binding;
+    }
+  const gcn::RecompiledCs* module = &GetComputeShader(
+      shader, native, uint_mask, false, formats, runtime_mask);
   if (!module->ok && native) {
     native = 0;
-    module = &GetComputeShader(shader, 0, 0, false, formats);
+    module = &GetComputeShader(shader, 0, 0, false, formats, runtime_mask);
   }
   const gcn::RecompiledCs& rc = *module;
   if (!rc.ok) {
@@ -523,9 +536,13 @@ void DispatchCompute(render::Renderer& renderer,
   for (const gcn::CsResource& r : rc.resources) {
     const u32 dwords = r.kind == 1 ? 8u : r.kind == 2 ? 2u : 4u;
     const bool sampled = r.binding < 64 && ((native >> r.binding) & 1);
+    // Bound to nothing: the shader reaches it some other way.
+    const bool unbound =
+        sampled || r.direct ||
+        (r.binding < 64 && ((runtime_mask >> r.binding) & 1));
     const u32* desc = nullptr;
     base::Array<u32, 8> table_descriptor;
-    if (sampled || r.direct) {
+    if (unbound) {
     } else if (const auto it = resolved.find(r.use_pc);
                it != resolved.end() && it->second.descriptor_valid &&
                it->second.descriptor_dwords >= dwords) {
@@ -540,7 +557,7 @@ void DispatchCompute(render::Renderer& renderer,
     }
 
     ResourceRange range;
-    if (sampled || r.direct) {
+    if (unbound) {
       range.zero_fill = true;
       range.size = 16;
     } else if (base::AllOf(desc, desc + dwords, [](u32 w) { return w == 0; })) {

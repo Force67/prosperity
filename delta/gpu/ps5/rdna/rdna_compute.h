@@ -25,6 +25,8 @@ struct CsShaderInputs {
   bool wave32 = false;
   u64 native_mask = 0;
   u64 uint_mask = 0;
+  // Buffer bindings to address at run time (see PlanResources).
+  u64 runtime_mask = 0;
   bool plan_only = false;
   base::Vector<u32> formats;
   const u32* user_data = nullptr;

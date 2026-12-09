@@ -46,6 +46,7 @@ const gcn::RecompiledCs& GetComputeShader(
     u64 native_mask = 0,
     u64 uint_mask = 0,
     bool plan_only = false,
-    const base::Vector<u32>& formats = {});
+    const base::Vector<u32>& formats = {},
+    u64 runtime_mask = 0);
 
 }  // namespace gpu::ps5

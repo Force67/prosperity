@@ -157,6 +157,7 @@ bool CsMimgSupported(u32 op) {
 bool PlanResources(const Program& program,
                    u32 lds_dwords,
                    u32 user_sgpr,
+                   u64 runtime_mask,
                    RecompiledCs& r,
                    base::HashMap<u32, u32>& bind) {
   const ScalarReplayPlan replay = PlanScalarReplay(program);
@@ -394,6 +395,11 @@ bool PlanResources(const Program& program,
   }
   if (uses_gds)
     r.gds_binding = static_cast<int>(r.resources.size());
+  // Buffers whose V# the dispatch could not work out on the CPU (one per
+  // workgroup, say) read it from their SGPRs and reach memory by address.
+  for (CsResource& res : r.resources)
+    if (res.kind == 0 && res.binding < 64 && ((runtime_mask >> res.binding) & 1))
+      res.runtime_address = true;
   // Read-only buffers go through the direct table when nothing else needs the
   // per-dispatch guest map, which the direct table cannot share a kernel with.
   if (kCsDirect && gpu::gcn::g_direct_table &&
@@ -680,6 +686,7 @@ bool TranslateCs(const Program& program,
                  bool wave32,
                  u64 native_mask,
                  u64 uint_mask,
+                 u64 runtime_mask,
                  bool plan_only,
                  const base::Vector<u32>& formats,
                  u32 scratch_lane_bytes,
@@ -693,7 +700,8 @@ bool TranslateCs(const Program& program,
     sc.staged_formats[f >> 16] = f & 0xFFFF;
   sc.is_cs = true;
   sc.lds_dwords = lds_dwords * 128;
-  if (!PlanResources(program, sc.lds_dwords, user_sgpr, r, sc.cs_bind) ||
+  if (!PlanResources(program, sc.lds_dwords, user_sgpr, runtime_mask, r,
+                     sc.cs_bind) ||
       r.resources.empty())
     return false;
   r.native_candidates = NativeImageCandidates(program, r, sc.cs_bind);
@@ -1086,7 +1094,8 @@ bool EmitCsMemory(Translator& t, const Inst& inst, StageContext& sc) {
 gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
   const auto& [cs_code, num_thread_x, num_thread_y, num_thread_z, user_sgpr,
                tgid_enable, lds_dwords, trap_present, wave32, native_mask,
-               uint_mask, plan_only, formats, user_data, scratch_lane_bytes] =
+               uint_mask, runtime_mask, plan_only, formats, user_data,
+               scratch_lane_bytes] =
       in;
   RecompiledCs r;
   const u32 code_dwords = ComputeCodeDwords(cs_code);
@@ -1117,6 +1126,7 @@ gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
   gpu::gcn::ResetUnsupported();
   if (!TranslateCs(program, num_thread_x, num_thread_y, num_thread_z, user_sgpr,
                    tgid_enable, lds_dwords, wave32, native_mask, uint_mask,
+                   runtime_mask,
                    plan_only, formats, scratch_lane_bytes, tmp, t) ||
       gpu::gcn::HadUnsupported()) {
     ReportDecline(cs_code, program.size());

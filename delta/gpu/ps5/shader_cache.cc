@@ -79,7 +79,7 @@ struct ComputeKey {
   u32 user_sgpr = 0, tgid_enable = 0, lds_dwords = 0;
   bool trap_present = false;
   bool wave32 = false;
-  u64 native_mask = 0, uint_mask = 0;
+  u64 native_mask = 0, uint_mask = 0, runtime_mask = 0;
   bool plan_only = false;
   base::Vector<u32> formats;
   u64 calls = 0;
@@ -101,6 +101,7 @@ struct ComputeKeyHash {
     MixHash(h, key.wave32);
     MixHash(h, key.native_mask);
     MixHash(h, key.uint_mask);
+    MixHash(h, key.runtime_mask);
     MixHash(h, key.plan_only);
     for (u32 f : key.formats)
       MixHash(h, f);
@@ -253,7 +254,8 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
                                           u64 native_mask,
                                           u64 uint_mask,
                                           bool plan_only,
-                                          const base::Vector<u32>& formats) {
+                                          const base::Vector<u32>& formats,
+                                          u64 runtime_mask) {
   static base::HashMap<ComputeKey, gcn::RecompiledCs, ComputeKeyHash> cache;
   static const guest::SessionReset reset_cache(
       [] { guest::ResetResource(cache); });
@@ -276,6 +278,7 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
       state.wave32,
       native_mask,
       uint_mask,
+      runtime_mask,
       plan_only,
       formats,
       calls,
@@ -298,6 +301,7 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
                          .wave32 = state.wave32,
                          .native_mask = native_mask,
                          .uint_mask = uint_mask,
+                         .runtime_mask = runtime_mask,
                          .plan_only = plan_only,
                          .formats = formats,
                          .user_data = state.user_data,
