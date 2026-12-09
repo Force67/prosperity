@@ -43,8 +43,11 @@ class ImageAllocator {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     u32 type = 0;
     MemorySpanAllocator spans;
+    // The block's unused bytes: the images in it charge only their own size.
+    rhi::MemoryCharge slack;
     [[no_unique_address]] memory_debug::Record debug_backing;
   };
+  void ChargeSlack(VulkanDevice& device, Block& block);
   bool AllocateIn(VulkanDevice& device,
                   VkImage image,
                   const VkMemoryRequirements& mr,
@@ -345,6 +348,12 @@ class VulkanDevice final : public rhi::Device {
   void QueryMemoryBudget(u64* used, u64* budget) const override;
   bool VramFits(u64 bytes) const;
   bool IsVram(u32 memory_type) const;
+  // Moves `charge` to `bytes`, counted against the pool-less "other" pool.
+  void ChargeTo(rhi::MemoryCharge& charge, bool vram, u64 bytes);
+  // The driver reserves VRAM for the largest per-invocation private array any
+  // pipeline has (NVIDIA local memory: bytes x every resident thread), outside
+  // the memory budget it reports. Counts that reservation as ours.
+  void NoteLocalMemory(const rhi::ShaderCode& code);
   // Whether memory of `memory_type` counts as VRAM, given the limits refused
   // VRAM for it.
   bool CountsAsVram(u32 memory_type, bool refused) const;
@@ -425,6 +434,11 @@ class VulkanDevice final : public rhi::Device {
   base::Mutex side_mutex_;
   base::Atomic<u64> rebar_used_{0};
   bool memory_budget_ = false;
+  // Threads the GPU keeps resident at once; 0 when unknown.
+  u64 resident_threads_ = 0;
+  base::Mutex local_mutex_;
+  u64 local_bytes_ = 0;
+  rhi::MemoryCharge local_charge_;
   // VK_EXT_map_memory_placed, with VK_MEMORY_UNMAP_RESERVE_BIT_EXT.
   bool map_placed_ = false;
   bool unmap_reserve_ = false;

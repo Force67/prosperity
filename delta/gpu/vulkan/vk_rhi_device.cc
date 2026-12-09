@@ -15,6 +15,8 @@
 #include "base/logging.h"
 
 #include "base/algorithm.h"
+#include "base/containers/hash_map.h"
+#include "base/containers/pair.h"
 #include "base/containers/vector.h"
 #include "base/math/value_bounds.h"
 #include "base/memory/move.h"
@@ -309,6 +311,99 @@ struct PipeTraceScope {
   }
 };
 
+// Bytes per invocation of the module's Private and Function arrays: the
+// driver keeps dynamically indexed arrays in local memory. `largest` gets the
+// debug name of the biggest one.
+u64 PrivateArrayBytes(const rhi::ShaderCode& code, const char** largest) {
+  enum : u32 {
+    kName = 5, kConstantComposite = 44, kConstantNull = 46, kTypeBool = 20, kTypeInt = 21, kTypeFloat = 22, kTypeVector = 23,
+    kTypeMatrix = 24, kTypeArray = 28, kTypeStruct = 30, kTypePointer = 32,
+    kConstant = 43, kSpecConstant = 50, kVariable = 59,
+  };
+  constexpr u32 kPrivate = 6, kFunction = 7;
+  base::HashMap<u32, u64> size, constant;
+  base::HashMap<u32, bool> has_array;
+  base::HashMap<u32, base::Pair<u32, u32>> pointer;
+  base::HashMap<u32, const char*> names;
+  base::HashMap<u32, u32> kinds;
+  u64 total = 0, biggest = 0;
+  *largest = "";
+  for (u32 at = 5; at < code.count;) {
+    const u32* w = code.words + at;
+    const u32 n = w[0] >> 16, op = w[0] & 0xffff;
+    if (!n || at + n > code.count)
+      break;
+    switch (op) {
+      case kName:
+        if (n > 2)
+          names[w[1]] = reinterpret_cast<const char*>(w + 2);
+        break;
+      case kTypeBool:
+        size[w[1]] = 4;
+        break;
+      case kTypeInt:
+      case kTypeFloat:
+        size[w[1]] = w[2] / 8;
+        break;
+      case kTypeVector:
+      case kTypeMatrix:
+        size[w[1]] = size[w[2]] * w[3];
+        has_array[w[1]] = has_array[w[2]];
+        break;
+      case kTypeArray:
+        size[w[1]] = size[w[2]] * constant[w[3]];
+        has_array[w[1]] = true;
+        break;
+      case kTypeStruct: {
+        u64 bytes = 0;
+        bool arrays = false;
+        for (u32 k = 2; k < n; k++) {
+          bytes += size[w[k]];
+          arrays |= has_array[w[k]];
+        }
+        size[w[1]] = bytes;
+        has_array[w[1]] = arrays;
+        break;
+      }
+      case kTypePointer:
+        pointer[w[1]] = {w[2], w[3]};
+        break;
+      case kConstant:
+      case kSpecConstant:
+        if (n >= 4)
+          constant[w[2]] = w[3];
+        break;
+      case kConstantComposite:
+      case kConstantNull:
+        kinds[w[2]] = op;
+        break;
+      case kVariable: {
+        const auto p = pointer.find(w[1]);
+        if (p != pointer.end() &&
+            (p->second.first == kPrivate || p->second.first == kFunction) &&
+            has_array[p->second.second]) {
+          const u64 bytes = size[p->second.second];
+          total += bytes;
+          if (bytes > biggest) {
+            biggest = bytes;
+            const auto name = names.find(w[2]);
+            const auto init = n > 4 ? kinds.find(w[4]) : kinds.end();
+            *largest = name != names.end() ? name->second
+                       : init == kinds.end() ? "uninitialised"
+                       : init->second == kConstantNull ? "zero-initialised"
+                                                       : "constant table";
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    at += n;
+  }
+  return total;
+}
+
 VkShaderModule MakeModule(VkDevice device, const rhi::ShaderCode& code) {
   if (PipeTraceDir())
     PipeTraceModule(code);
@@ -428,22 +523,27 @@ bool ImageAllocator::AllocateIn(VulkanDevice& device,
         block.spans.Free(offset, mr.size);
         return false;
       }
+      ChargeSlack(device, block);
       out = {block.memory, offset, mr.size, type, false};
       return true;
     };
     for (auto& block : blocks_)
       if (try_block(block))
         return true;
+    // A new block takes its whole size from the budget; when that does not
+    // fit, the image gets memory of its own size instead.
     Block block;
     block.type = type;
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = kImageBlockSize;
     ai.memoryTypeIndex = type;
-    if (vkAllocateMemory(dev, &ai, nullptr, &block.memory) == VK_SUCCESS) {
+    if ((!device.IsVram(type) || device.VramFits(kImageBlockSize)) &&
+        vkAllocateMemory(dev, &ai, nullptr, &block.memory) == VK_SUCCESS) {
       block.debug_backing.Set(memory_debug::Bucket::kImagePool, 0,
                               kImageBlockSize);
       block.spans.Reset(kImageBlockSize);
       blocks_.push_back(base::move(block));
+      ChargeSlack(device, blocks_.back());
       if (try_block(blocks_.back()))
         return true;
     }
@@ -476,12 +576,22 @@ void ImageAllocator::Free(VulkanDevice& device, Allocation& allocation) {
   } else {
     base::LockGuard<base::Mutex> lock(mutex_);
     bool found = false;
-    for (auto& block : blocks_)
-      if (block.memory == allocation.memory) {
-        block.spans.Free(allocation.offset, allocation.size);
-        found = true;
-        break;
+    for (size_t i = 0; i < blocks_.size(); i++) {
+      Block& block = blocks_[i];
+      if (block.memory != allocation.memory)
+        continue;
+      block.spans.Free(allocation.offset, allocation.size);
+      found = true;
+      // An empty block goes back to the driver, so trims free real VRAM.
+      if (block.spans.FreeBytes() == kImageBlockSize) {
+        device.ChargeTo(block.slack, false, 0);
+        vkFreeMemory(device.native.device, block.memory, nullptr);
+        blocks_.erase(blocks_.begin() + i);
+      } else {
+        ChargeSlack(device, block);
       }
+      break;
+    }
     GPU_BUGCHECK(found, "image allocation freed against an unknown block");
   }
   allocation = {};
@@ -489,9 +599,16 @@ void ImageAllocator::Free(VulkanDevice& device, Allocation& allocation) {
 
 void ImageAllocator::Release(VulkanDevice& device) {
   base::LockGuard lock(mutex_);
-  for (const auto& block : blocks_)
+  for (auto& block : blocks_) {
+    device.ChargeTo(block.slack, false, 0);
     vkFreeMemory(device.native.device, block.memory, nullptr);
+  }
   blocks_ = {};
+}
+
+void ImageAllocator::ChargeSlack(VulkanDevice& device, Block& block) {
+  device.ChargeTo(block.slack, device.IsVram(block.type),
+                  block.spans.FreeBytes());
 }
 
 void VulkanDevice::ReleaseSessionObjects() {
@@ -1072,10 +1189,21 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
     placed_props.pNext = id.pNext;
     id.pNext = &placed_props;
   }
+  VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+  const bool sm_known =
+      HasExtension(exts, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME);
+  if (sm_known) {
+    sm.pNext = id.pNext;
+    id.pNext = &sm;
+  }
   VkPhysicalDeviceProperties2 props2{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
   props2.pNext = &id;
   vkGetPhysicalDeviceProperties2(phys, &props2);
+  if (sm_known)
+    resident_threads_ =
+        u64(sm.shaderSMCount) * sm.shaderWarpsPerSM * subgroup.subgroupSize;
   caps_.placed_alignment =
       map_placed_ ? base::Max<u64>(placed_props.minPlacedMemoryMapAlignment,
                                    sysconf(_SC_PAGESIZE))
@@ -2026,6 +2154,7 @@ rhi::Pipeline* VulkanDevice::CreateGraphicsPipeline(
     VkShaderModule m = MakeModule(dev, code);
     if (!m)
       return false;
+    NoteLocalMemory(code);
     modules[stage_count] = m;
     stages[stage_count] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stages[stage_count].stage = stage;
@@ -2167,6 +2296,7 @@ rhi::Pipeline* VulkanDevice::CreateComputePipeline(
   VkShaderModule module = MakeModule(native.device, desc.code);
   if (!module)
     return nullptr;
+  NoteLocalMemory(desc.code);
   VkComputePipelineCreateInfo ci{
       VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
   ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -2591,6 +2721,30 @@ bool VulkanDevice::VramFits(u64 bytes) const {
                        ? fits_used_ + held - fits_held_
                        : 0;
   return !fits_budget_ || used + bytes + limits_.vram_headroom <= fits_budget_;
+}
+
+void VulkanDevice::NoteLocalMemory(const rhi::ShaderCode& code) {
+  if (!resident_threads_)
+    return;
+  const char* largest = "";
+  const u64 bytes = PrivateArrayBytes(code, &largest);
+  base::LockGuard<base::Mutex> lock(local_mutex_);
+  if (bytes <= local_bytes_)
+    return;
+  local_bytes_ = bytes;
+  ChargeTo(local_charge_, true, bytes * resident_threads_);
+  BASE_LOGI("gpuvk",
+            "shader with {} bytes of private arrays per invocation (largest "
+            "'{}'): the driver reserves ~{} MiB of VRAM for it",
+            bytes, largest, (bytes * resident_threads_) >> 20);
+}
+
+void VulkanDevice::ChargeTo(rhi::MemoryCharge& charge, bool vram, u64 bytes) {
+  if (charge.bytes > bytes) {
+    Uncount(charge, charge.bytes - bytes);
+  } else if (bytes > charge.bytes) {
+    Count(charge, 0, vram, bytes - charge.bytes);
+  }
 }
 
 bool VulkanDevice::CountsAsVram(u32 memory_type, bool refused) const {
