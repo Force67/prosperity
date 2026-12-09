@@ -26,6 +26,8 @@ struct Allocation {
   VkDeviceSize size = 0;
   u32 type = 0;
   bool dedicated = false;
+  // The limits refused VRAM, so the image was meant for system memory.
+  bool refused = false;
   [[no_unique_address]] memory_debug::Record debug_backing;
 };
 
@@ -305,6 +307,9 @@ class VulkanDevice final : public rhi::Device {
   void QueryMemoryBudget(u64* used, u64* budget) const override;
   bool VramFits(u64 bytes) const;
   bool IsVram(u32 memory_type) const;
+  // Whether memory of `memory_type` counts as VRAM, given the limits refused
+  // VRAM for it.
+  bool CountsAsVram(u32 memory_type, bool refused) const;
   u64 Submit(rhi::CommandList* const* lists, u32 count) override;
   bool IsComplete(u64 submission) override;
   bool Wait(u64 submission, u64 timeout_ns) override;

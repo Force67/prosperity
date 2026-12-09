@@ -38,6 +38,7 @@ TEST(Placement, ParsesOverride) {
 
 TEST(Placement, UnifiedKeepsOneCachedCopy) {
   constexpr auto kModel = HostMemoryModel::kUnified;
+  EXPECT_EQ(PlaceFor(kModel, Traffic::kGpuOnly), rhi::MemoryKind::kDevice);
   EXPECT_EQ(PlaceFor(kModel, Traffic::kGpuWorkingSet),
             rhi::MemoryKind::kReadback);
   EXPECT_EQ(PlaceFor(kModel, Traffic::kGpuAtomics), rhi::MemoryKind::kReadback);
@@ -46,6 +47,7 @@ TEST(Placement, UnifiedKeepsOneCachedCopy) {
 TEST(Placement, DiscreteKeepsGpuDataInVram) {
   for (auto model :
        {HostMemoryModel::kDiscrete, HostMemoryModel::kDiscreteRebar}) {
+    EXPECT_EQ(PlaceFor(model, Traffic::kGpuOnly), rhi::MemoryKind::kDevice);
     EXPECT_EQ(PlaceFor(model, Traffic::kGpuWorkingSet),
               rhi::MemoryKind::kDevice);
     EXPECT_EQ(PlaceFor(model, Traffic::kGpuAtomics),
@@ -125,6 +127,20 @@ TEST(Placement, SoftPressurePacesLongIdleReleases) {
   EXPECT_EQ(PlanTrim(limits, 0, 0, 0, 0, 0).bytes, 0u);
 }
 
+TEST(Placement, PromotesOnlyWellBelowTheBudget) {
+  rhi::MemoryLimits limits;
+  EXPECT_EQ(PromotionRoom(limits, 0, 0, 0), ~0ull);
+  limits.vram_cap = 1600;
+  // Up to 13/16 of the cap: 1300.
+  EXPECT_EQ(PromotionRoom(limits, 0, 0, 1000), 300u);
+  EXPECT_EQ(PromotionRoom(limits, 0, 0, 1300), 0u);
+  EXPECT_EQ(PromotionRoom(limits, 0, 0, 1500), 0u);
+  // The driver's budget less the headroom limits it too.
+  limits.vram_headroom = 400;
+  EXPECT_EQ(PromotionRoom(limits, 1100, 2000, 0), 200u);
+  EXPECT_EQ(PromotionRoom(limits, 1100, 2000, 1250), 50u);
+}
+
 TEST(Placement, EveryPoolHasAName) {
   for (u32 i = 0; i < static_cast<u32>(Pool::kCount); i++)
     EXPECT_STRNE(PoolName(static_cast<Pool>(i)), "?");
@@ -175,7 +191,7 @@ TEST(Placement, TrimsTowardTheBudgetOncePerRelease) {
   EXPECT_EQ(g_trim_calls, 1u);
   EXPECT_LE(g_trim_asked, need);
   EXPECT_GT(g_trim_asked, 0u);
-  // Past the cap: hard pressure releases whatever the last frame left idle.
+  // Past the cap: hard pressure releases what the last frames left idle.
   EXPECT_TRUE(g_trim_last.hard);
   EXPECT_EQ(g_trim_last.min_idle_frames, kHardIdleFrames);
   // The released bytes are pending until the frames using them retire, so
@@ -198,6 +214,47 @@ TEST(Placement, TrimsTowardTheBudgetOncePerRelease) {
   g_trim_releases = true;
   device.SetMemoryLimits(saved);
   device.Destroy(held);
+}
+
+TEST(Placement, SpilledResourcesMoveBackOnceVramFrees) {
+  options::Init();
+  Renderer& renderer = DefaultRenderer();
+  if (!Init(renderer))
+    GTEST_SKIP() << "A graphics device is required";
+  rhi::Device& device = Device();
+  if (!device.caps().memory_accounting || !SplitsMemory())
+    GTEST_SKIP() << "needs split memory, real or emulated";
+  const rhi::MemoryLimits saved = device.memory_limits();
+  rhi::MemoryLimits capped = saved;
+  capped.vram_cap = device.VramHeld() + 1;
+  device.SetMemoryLimits(capped);
+  rhi::BufferDesc desc;
+  desc.size = 1ull << 20;
+  desc.usage = rhi::kBufferStorage;
+  rhi::Buffer* spilled = CreateBuffer(Pool::kOther, desc);
+  ASSERT_NE(spilled, nullptr);
+  EXPECT_FALSE(spilled->in_vram());
+  // The spill is hard pressure, and nothing moves back while VRAM is short.
+  TrimToBudget();
+  EXPECT_FALSE(TakePromotion(1));
+  device.SetMemoryLimits(saved);
+  // With room again, promotion resumes once the spill has settled.
+  u32 frames = 0;
+  for (; frames < 2 * kTrimBackoffFrames; frames++) {
+    TrimToBudget();
+    if (TakePromotion(desc.size))
+      break;
+  }
+  EXPECT_GE(frames, kTrimBackoffFrames - 1);
+  EXPECT_LT(frames, 2 * kTrimBackoffFrames);
+  // At most kPromoteBytesPerFrame a frame.
+  EXPECT_TRUE(TakePromotion(kPromoteBytesPerFrame - desc.size));
+  EXPECT_FALSE(TakePromotion(1));
+  rhi::Buffer* rebuilt = CreateBuffer(Pool::kOther, desc);
+  ASSERT_NE(rebuilt, nullptr);
+  EXPECT_TRUE(rebuilt->in_vram());
+  device.Destroy(rebuilt);
+  device.Destroy(spilled);
 }
 
 }  // namespace

@@ -265,7 +265,8 @@ u64 TrimBufferCache(const TrimRequest& request) {
         newest[e.block] = base::Max(newest[e.block], e.last_used);
     int coldest = -1;
     for (u32 i = 0; i < g_buffers.blocks.size(); i++)
-      if (g_buffers.blocks[i].buffer && g_buffers.blocks[i].buffer->in_vram() &&
+      if (g_buffers.blocks[i].buffer &&
+          g_buffers.blocks[i].buffer->in_vram() != request.spilled &&
           !g_buffers.blocks[i].releasing &&
           newest[i] + idle_frames <= g_frame.num &&
           (coldest < 0 || newest[i] < newest[coldest]))

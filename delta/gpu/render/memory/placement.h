@@ -29,6 +29,8 @@ enum class HostMemoryModel : u8 {
 // Who reads and writes a buffer. Placement depends on this, not on the cache
 // that owns the buffer.
 enum class Traffic : u8 {
+  // Only copies and shaders touch it, never the CPU (mirror shadows, tables).
+  kGpuOnly,
   // The GPU reads and writes it. The CPU reads it only when the guest needs
   // the bytes back (compute output, scratch, tiled mirrors).
   kGpuWorkingSet,
@@ -96,16 +98,20 @@ u64 TrimBytes(const rhi::MemoryLimits& limits,
 // destroying many at once costs driver time. So under soft pressure (nearing
 // the budget) caches release only what has been idle a while, a bounded
 // amount per frame; under hard pressure (past the budget, or an allocation
-// spilled to system RAM) whatever the last frame did not use.
+// spilled to system RAM) whatever the last eight frames did not use, so
+// resources a title skips for a frame or two are not rebuilt.
 struct TrimRequest {
   u64 bytes = 0;
   // Release only what no frame used in the last `min_idle_frames` frames.
   u32 min_idle_frames = 0;
   bool hard = false;
+  // Release only resources the budget placed in system RAM, so that their
+  // next use builds them in VRAM; otherwise only resources in VRAM.
+  bool spilled = false;
 };
 
 constexpr u32 kSoftIdleFrames = 60;
-constexpr u32 kHardIdleFrames = 1;
+constexpr u32 kHardIdleFrames = 8;
 
 // The request for this frame. `spilled` is what VRAM allocations placed in
 // system RAM since the last trim; `pending` what earlier trims released that
@@ -132,8 +138,24 @@ struct VramTrimmer {
 // A trim that releases nothing waits kTrimBackoffFrames before the next, unless
 // an allocation spills: what is over the budget then is memory no cache can
 // give back, such as the rings, and scanning every frame would cost CPU time.
+//
+// With VRAM below 13/16 of the budget, spilled resources move back: a cache
+// that meets one in system RAM asks TakePromotion, and on a yes rebuilds it,
+// which now places it in VRAM. Each frame moves at most kPromoteBytesPerFrame,
+// so the rebuilds do not hitch; none move for kTrimBackoffFrames after a spill.
 void TrimToBudget();
 constexpr u32 kTrimBackoffFrames = 60;
+constexpr u64 kPromoteBytesPerFrame = 16ull << 20;
+
+// Room to move spilled resources back into VRAM, below 13/16 of the budget.
+// ~0 when neither the driver nor a cap limits VRAM.
+u64 PromotionRoom(const rhi::MemoryLimits& limits,
+                  u64 driver_used,
+                  u64 driver_budget,
+                  u64 held);
+// Whether a spilled resource of `bytes` may be rebuilt in VRAM this frame;
+// a yes counts it against this frame's room and allowance.
+bool TakePromotion(u64 bytes);
 
 // One log line of VRAM and system memory per pool.
 void ReportPoolMemory(u64 frame);

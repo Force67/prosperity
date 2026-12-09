@@ -149,6 +149,9 @@ struct MemoryLimits {
   u64 vram_cap = 0;
   // The most CPU-writable VRAM (resizable BAR); 0 for no cap.
   u64 rebar_cap = 0;
+  // Unified memory run as if discrete: what the limits refuse VRAM counts as
+  // system memory, though it shares the one heap. Tests the spill paths.
+  bool emulate_split = false;
 };
 
 struct BufferDesc {

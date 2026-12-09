@@ -384,7 +384,8 @@ bool ImageAllocator::Allocate(VulkanDevice& device,
   const VkMemoryRequirements& mr = req.memoryRequirements;
   GPU_BUGCHECK(mr.memoryTypeBits != 0, "image reports no memory types");
   u32 type = UINT32_MAX;
-  if (device.VramFits(mr.size))
+  const bool refused = !device.VramFits(mr.size);
+  if (!refused)
     type = device.FindMemoryType(mr.memoryTypeBits,
                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   else
@@ -393,8 +394,10 @@ bool ImageAllocator::Allocate(VulkanDevice& device,
   if (type == UINT32_MAX)
     type = device.FindMemoryType(mr.memoryTypeBits, 0);
   const bool dedicated_only = dedicated.requiresDedicatedAllocation;
-  if (AllocateIn(device, image, mr, dedicated_only, type, out))
+  if (AllocateIn(device, image, mr, dedicated_only, type, out)) {
+    out.refused = refused;
     return true;
+  }
   if (!device.IsVram(type))
     return false;
   // Some drivers (NVIDIA on Linux) fail the allocation instead of paging VRAM
@@ -1176,6 +1179,8 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   VkImportMemoryHostPointerInfoEXT import{
       VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
   u32 type = UINT32_MAX;
+  // The limits refused VRAM for this buffer.
+  bool refused = false;
   constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
   if (desc.host_pointer) {
@@ -1198,7 +1203,8 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   } else {
     switch (desc.memory) {
       case rhi::MemoryKind::kDevice:
-        if (VramFits(mr.size)) {
+        refused = !VramFits(mr.size);
+        if (!refused) {
           type = FindMemoryType(mr.memoryTypeBits,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
           break;
@@ -1220,6 +1226,7 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
               !VramFits(mr.size)) {
             rebar_used_.fetch_sub(mr.size);
             type = UINT32_MAX;
+            refused = true;
           } else {
             buffer->rebar_bytes = mr.size;
           }
@@ -1334,7 +1341,7 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   if (desc.host_pointer) {
     memory_debug::ChangeImported(desc.size);
   } else {
-    buffer->SetInVram(IsVram(type));
+    buffer->SetInVram(CountsAsVram(type, refused));
     Count(buffer->charge, desc.pool, buffer->in_vram(), ai.allocationSize);
     const auto bucket = desc.memory == rhi::MemoryKind::kReadback
                             ? memory_debug::Bucket::kReadback
@@ -1448,7 +1455,8 @@ rhi::Texture* VulkanDevice::CreateTexture(const rhi::TextureDesc& desc) {
                          : VK_IMAGE_ASPECT_COLOR_BIT;
   if (desc.name)
     SetName(&*texture, desc.name);
-  texture->SetInVram(IsVram(texture->allocation.type));
+  texture->SetInVram(CountsAsVram(texture->allocation.type,
+                                  texture->allocation.refused));
   Count(texture->charge, desc.pool, texture->in_vram(),
         texture->allocation.size);
   const bool target =
@@ -2203,9 +2211,16 @@ void VulkanDevice::QueryMemoryBudget(u64* used, u64* budget) const {
 bool VulkanDevice::VramFits(u64 bytes) const {
   if (limits_.vram_cap && VramHeld() + bytes > limits_.vram_cap)
     return false;
+  // Emulating a split, the driver's figures are for the whole shared heap.
+  if (limits_.emulate_split)
+    return true;
   u64 used = 0, budget = 0;
   QueryMemoryBudget(&used, &budget);
   return !budget || used + bytes + limits_.vram_headroom <= budget;
+}
+
+bool VulkanDevice::CountsAsVram(u32 memory_type, bool refused) const {
+  return IsVram(memory_type) && !(refused && limits_.emulate_split);
 }
 
 bool VulkanDevice::IsVram(u32 memory_type) const {

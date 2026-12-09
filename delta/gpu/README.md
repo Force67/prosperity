@@ -93,11 +93,17 @@ driver refuses: NVIDIA on Linux fails them instead of paging VRAM out. Past
 15/16 of the budget, each frame start asks the caches that guest memory can
 rebuild to release what has been idle for 60 frames, a 64th of the budget per
 frame at most, so trims never hitch. After a spill or past the budget itself it
-releases what the last frame did not use, without the per-frame limit. The
+releases what the last 8 frames did not use, without the per-frame limit. The
 order is cheapest to rebuild first: idle compute buffers, buffer-cache blocks,
 compute scratch, sampled textures, then clean compute ranges, until use is back
 at 7/8. Data only the GPU holds (dirty compute output, mirror blocks, render
-targets) is never trimmed.
+targets) is never trimmed. Below 13/16, spilled resources move back: a texture
+in system RAM is rebuilt on its first use in a frame, a compute buffer is
+reallocated instead of recycled, and copies idle for 60 frames are dropped so
+their next use builds them in VRAM, 16 MiB a frame at most and nothing for 60
+frames after a spill. `DELTA_GPU_MEMORY_MODEL=discrete` on unified memory
+counts what the budget refuses as system memory, so all of this runs there
+too.
 
 Rendering is offscreen: there is no swapchain on the device. Each draw renders
 into the image for its `rt_base`. Presentation shares an exported GPU image

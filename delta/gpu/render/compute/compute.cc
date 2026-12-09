@@ -353,6 +353,10 @@ bool CsRangeEnsureBuffer(CsRange& e, u64 size) {
     const CsFreeBuffer& f = g_cs.free_list[i];
     if (f.cap != cap || f.device_local != static_cast<bool>(kCsVram))
       continue;
+    // A buffer the budget left in system RAM: with VRAM free again, a new one
+    // goes there instead.
+    if (!f.buf->in_vram() && TakePromotion(cap))
+      continue;
     e.buf = f.buf;
     e.device_local = f.device_local;
     e.cap = cap;
@@ -464,15 +468,17 @@ namespace {
 // go first.
 u64 TrimCsFreeList(const TrimRequest& request) {
   u64 released = 0;
-  size_t dropped = 0;
-  for (; dropped < g_cs.free_list.size() && released < request.bytes;
-       dropped++) {
-    const CsFreeBuffer& f = g_cs.free_list[dropped];
-    Device().Destroy(f.buf);
-    released += f.cap;
+  size_t kept = 0;
+  for (size_t i = 0; i < g_cs.free_list.size(); i++) {
+    const CsFreeBuffer& f = g_cs.free_list[i];
+    if (released < request.bytes && f.buf->in_vram() != request.spilled) {
+      Device().Destroy(f.buf);
+      released += f.cap;
+    } else {
+      g_cs.free_list[kept++] = f;
+    }
   }
-  g_cs.free_list.erase(g_cs.free_list.begin(),
-                       g_cs.free_list.begin() + dropped);
+  g_cs.free_list.erase(g_cs.free_list.begin() + kept, g_cs.free_list.end());
   g_cs.free_bytes -= released;
   return released;
 }
@@ -485,8 +491,8 @@ u64 TrimCleanCsRanges(const TrimRequest& request) {
       static_cast<int>(base::Max<u32>(request.min_idle_frames, 3));
   base::Vector<base::Pair<int, u64>> idle;
   for (const auto& [base, r] : g_cs.ranges)
-    if (r.buf && r.buf->in_vram() && !r.gpu_dirty && !r.truth &&
-        !r.rt_sourced && !r.pending_batch && !r.imported &&
+    if (r.buf && r.buf->in_vram() != request.spilled && !r.gpu_dirty &&
+        !r.truth && !r.rt_sourced && !r.pending_batch && !r.imported &&
         !CsFrameReferenced(r) && r.last_used_frame + idle_frames <= g_frame.num)
       idle.push_back({r.last_used_frame, base});
   base::Sort(idle.begin(), idle.end(),

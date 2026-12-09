@@ -63,6 +63,16 @@ u32 g_trim_tick = 0;
 base::Atomic<u64> g_spilled{0};
 // TrimToBudget calls left to skip after a trim released nothing.
 u32 g_trim_backoff = 0;
+// What may move back into VRAM this frame: the room below the budget, and
+// what is left of the per-frame allowance.
+base::Atomic<u64> g_promote_room{0};
+base::Atomic<i64> g_promote_left{0};
+// Bytes moved back since the last TrimToBudget, for the log.
+base::Atomic<u64> g_promoted{0};
+// Frames left without promotion after a spill: VRAM had no room then.
+u32 g_promote_quiet = 0;
+// How often the caches drop idle copies left in system RAM.
+constexpr u32 kPromoteScanFrames = 60;
 
 bool WantsVram(const rhi::BufferDesc& desc) {
   return desc.memory == rhi::MemoryKind::kDevice && !desc.host_pointer &&
@@ -153,8 +163,41 @@ TrimRequest PlanTrim(const rhi::MemoryLimits& limits,
   return request;
 }
 
+u64 PromotionRoom(const rhi::MemoryLimits& limits,
+                  u64 driver_used,
+                  u64 driver_budget,
+                  u64 held) {
+  // Up to 13/16 of the allowance, well below where trims start (15/16), so
+  // what moves back does not push the next frame into a trim.
+  const auto below = [](u64 used, u64 allowed) -> u64 {
+    const u64 limit = allowed - allowed / 16 * 3;
+    return used < limit ? limit - used : 0;
+  };
+  u64 room = ~0ull;
+  if (driver_budget) {
+    const u64 allowed = driver_budget > limits.vram_headroom
+                            ? driver_budget - limits.vram_headroom
+                            : 0;
+    room = below(driver_used, allowed);
+  }
+  if (limits.vram_cap)
+    room = base::Min(room, below(held, limits.vram_cap));
+  return room;
+}
+
+bool TakePromotion(u64 bytes) {
+  if (g_promote_room.load() < bytes || g_promote_left.load() <= 0)
+    return false;
+  g_promote_room.fetch_sub(bytes);
+  g_promote_left.fetch_sub(static_cast<i64>(bytes));
+  g_promoted.fetch_add(bytes);
+  return true;
+}
+
 void TrimToBudget() {
   rhi::Device& device = Device();
+  g_promote_room.store(0);
+  g_promote_left.store(0);
   if (!device.caps().memory_accounting)
     return;
   const u32 slot = g_trim_tick++ % kTrimWindow;
@@ -162,18 +205,59 @@ void TrimToBudget() {
   u64 pending = 0;
   for (u64 bytes : g_trimmed)
     pending += bytes;
+  const u64 promoted = g_promoted.exchange(0);
+  static u32 promote_logged = 0;
+  if (promoted && (promote_logged++ < 32 || promote_logged % 256 == 0))
+    BASE_LOGI("gpumem", "moved {:.0f} MiB back to VRAM last frame",
+              promoted / kMiB);
+  if (g_promote_quiet)
+    g_promote_quiet--;
   if (g_trim_backoff && !g_spilled.load()) {
     g_trim_backoff--;
     return;
   }
   g_trim_backoff = 0;
+  const rhi::MemoryLimits& limits = device.memory_limits();
   u64 used = 0, budget = 0;
-  device.QueryMemoryBudget(&used, &budget);
+  // Emulating a split, the driver's figures are for the whole shared heap.
+  if (!limits.emulate_split)
+    device.QueryMemoryBudget(&used, &budget);
+  const u64 held = device.VramHeld();
   const u64 spilled = g_spilled.exchange(0);
-  TrimRequest request = PlanTrim(device.memory_limits(), used, budget,
-                                 device.VramHeld(), spilled, pending);
-  if (!request.bytes)
+  if (spilled)
+    g_promote_quiet = kTrimBackoffFrames;
+  TrimRequest request =
+      PlanTrim(limits, used, budget, held, spilled, pending);
+  if (!request.bytes) {
+    if (!SplitsMemory() || g_promote_quiet || pending)
+      return;
+    const u64 room = PromotionRoom(limits, used, budget, held);
+    if (!room)
+      return;
+    g_promote_room.store(room);
+    g_promote_left.store(static_cast<i64>(kPromoteBytesPerFrame));
+    // Spilled copies nothing has used for a while go, so their next use
+    // builds them in VRAM.
+    if (g_trim_tick % kPromoteScanFrames == 0) {
+      TrimRequest scan;
+      scan.bytes = kPromoteBytesPerFrame * 4;
+      scan.min_idle_frames = kSoftIdleFrames;
+      scan.spilled = true;
+      const TrimmerList& trimmers = Trimmers();
+      u64 dropped = 0;
+      for (u32 i = 0; i < trimmers.count && dropped < scan.bytes; i++) {
+        TrimRequest left = scan;
+        left.bytes = scan.bytes - dropped;
+        dropped += trimmers.list[i].trim(left);
+      }
+      if (dropped && (promote_logged++ < 32 || promote_logged % 256 == 0))
+        BASE_LOGI("gpumem",
+                  "dropped {:.0f} MiB of idle copies in system RAM to "
+                  "rebuild in VRAM",
+                  dropped / kMiB);
+    }
     return;
+  }
   const u64 need = request.bytes;
   const TrimmerList& trimmers = Trimmers();
   char line[256];
@@ -264,15 +348,16 @@ rhi::MemoryLimits MemoryLimitsFor(const rhi::Caps& caps,
 
 void ApplyMemoryLimits() {
   rhi::Device& device = Device();
-  const rhi::MemoryLimits limits =
+  rhi::MemoryLimits limits =
       MemoryLimitsFor(device.caps(), kVramBudgetMb, kVramHeadroomMb);
+  limits.emulate_split = device.caps().unified_memory && SplitsMemory();
   device.SetMemoryLimits(limits);
-  MemoryModel();
   BASE_LOGI("gpumem",
             "VRAM limits: cap {} MiB (0: none), headroom {} MiB, "
-            "CPU-writable {} MiB",
+            "CPU-writable {} MiB{}",
             limits.vram_cap >> 20, limits.vram_headroom >> 20,
-            limits.rebar_cap >> 20);
+            limits.rebar_cap >> 20,
+            limits.emulate_split ? ", split emulated on unified memory" : "");
 }
 
 void ReportPoolMemory(u64 frame) {
@@ -359,6 +444,8 @@ bool SplitsMemory() {
 rhi::MemoryKind PlaceFor(HostMemoryModel model, Traffic traffic) {
   const bool unified = model == HostMemoryModel::kUnified;
   switch (traffic) {
+    case Traffic::kGpuOnly:
+      return rhi::MemoryKind::kDevice;
     case Traffic::kGpuWorkingSet:
       // Unified: one cached buffer the CPU reads in place. Discrete: VRAM,
       // and the CPU reads a copy, because CPU reads across PCIe are ~100x

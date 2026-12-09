@@ -1078,7 +1078,7 @@ void CaptureStageShadow(CsRange& e, u64 bytes) {
       g_cs.frame_retired.push_back(e.shadow);
     e.shadow = CreateCsBuffer((bytes + 0xFFFF) & ~u64(0xFFFF),
                               rhi::kBufferStorage | rhi::kBufferCopyDst,
-                              rhi::MemoryKind::kDevice, Pool::kMirror);
+                              Place(Traffic::kGpuOnly), Pool::kMirror);
     if (!e.shadow)
       return;
   }
@@ -1296,7 +1296,7 @@ bool CaptureMirrorShadows(const u64* bases,
       g_cs.frame_retired.push_back(pool);
     pool = CreateCsBuffer((total + 0xFFFFF) & ~u64(0xFFFFF),
                           rhi::kBufferStorage | rhi::kBufferCopyDst,
-                          rhi::MemoryKind::kDevice, Pool::kMirror);
+                          Place(Traffic::kGpuOnly), Pool::kMirror);
     if (!pool)
       return false;
   }
@@ -1541,9 +1541,9 @@ bool StageGuestBufferWrite(u32 slot,
     view.buffer = CreateCsBuffer(
         cap,
         kUsage | (Device().caps().buffer_address ? rhi::kBufferAddress : 0u),
-        rhi::MemoryKind::kDevice, Pool::kMirror);
+        Place(Traffic::kGpuOnly), Pool::kMirror);
     view.shadow = view.buffer
-                      ? CreateCsBuffer(cap, kUsage, rhi::MemoryKind::kDevice,
+                      ? CreateCsBuffer(cap, kUsage, Place(Traffic::kGpuOnly),
                                        Pool::kMirror)
                       : nullptr;
     if (!view.shadow) {
@@ -1657,9 +1657,9 @@ bool StageGuestFlatView(base::Span<const GuestFlatWindow> windows,
         rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc;
     const u64 cap = (need + 0xFFFFF) & ~u64(0xFFFFF);
     g_flat.arena = CreateCsBuffer(cap, kUsage | rhi::kBufferAddress,
-                                  rhi::MemoryKind::kDevice, Pool::kMirror);
+                                  Place(Traffic::kGpuOnly), Pool::kMirror);
     g_flat.shadow = g_flat.arena
-                        ? CreateCsBuffer(cap, kUsage, rhi::MemoryKind::kDevice,
+                        ? CreateCsBuffer(cap, kUsage, Place(Traffic::kGpuOnly),
                                          Pool::kMirror)
                         : nullptr;
     if (!g_flat.shadow || !g_flat.arena->address()) {
@@ -1674,7 +1674,7 @@ bool StageGuestFlatView(base::Span<const GuestFlatWindow> windows,
   if (!g_flat.table) {
     g_flat.table = CreateCsBuffer(
         65536, rhi::kBufferStorage | rhi::kBufferCopyDst,
-        rhi::MemoryKind::kDevice, Pool::kMirror);
+        Place(Traffic::kGpuOnly), Pool::kMirror);
     if (!g_flat.table)
       return false;
   }

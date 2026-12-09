@@ -524,7 +524,7 @@ u64 TrimScratch(const TrimRequest& request) {
       const CsScratch& s = g_cs.scratch[i];
       if (s.owner != g_cs.scratch_owner &&
           s.last_frame + idle_frames <= g_frame.num &&
-          s.buf && s.buf->in_vram() &&
+          s.buf && s.buf->in_vram() != request.spilled &&
           (coldest == SIZE_MAX ||
            s.last_frame < g_cs.scratch[coldest].last_frame))
         coldest = i;

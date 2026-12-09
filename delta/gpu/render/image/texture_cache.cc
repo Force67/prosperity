@@ -827,7 +827,7 @@ u64 TrimTextures(const TrimRequest& request) {
   base::Vector<base::Pair<int, TexImageKey>> old;
   for (const auto& [key, entry] : g_texture_cache.images)
     if (entry.last_used_frame + idle_frames <= g_frame.num && entry.image &&
-        entry.image->in_vram())
+        entry.image->in_vram() != request.spilled)
       old.push_back({entry.last_used_frame, key});
   base::Sort(old.begin(), old.end(),
              [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -956,6 +956,17 @@ static rhi::TextureView* ResolveTextureView(u64 base,
                    pow2_pad, sampler, sampler_valid, arrayed, force_lod_zero,
                    depth_compare, swizzle, depth, is_3d);
   auto image_it = g_texture_cache.images.find(key.image);
+  // An image the budget left in system RAM is rebuilt on its first use in a
+  // frame once VRAM has room, which places it in VRAM.
+  if (image_it != g_texture_cache.images.end() && image_it->second.image &&
+      !image_it->second.image->in_vram() &&
+      image_it->second.last_used_frame != g_frame.num &&
+      TakePromotion(image_it->second.allocation_size)) {
+    TexImageKeySet promoted;
+    promoted.insert(key.image);
+    RetireTextureImages(promoted);
+    image_it = g_texture_cache.images.end();
+  }
   base::UniquePointer<gcn::TextureLayout32> new_layout;
   if (image_it == g_texture_cache.images.end()) {
     new_layout = base::MakeUnique<gcn::TextureLayout32>();

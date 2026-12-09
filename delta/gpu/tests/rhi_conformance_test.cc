@@ -255,24 +255,34 @@ TEST_P(RhiConformance, PoolUsageBalancesResources) {
 TEST_P(RhiConformance, VramCapSendsBuffersToSystemMemory) {
   if (GetParam() != Backend::kVulkan)
     GTEST_SKIP() << "limits currently cover Vulkan";
-  if (device_->caps().unified_memory)
-    GTEST_SKIP() << "unified memory has no system-memory side";
   constexpr u8 kPool = 4;
   const MemoryLimits saved = device_->memory_limits();
   MemoryLimits capped = saved;
   capped.vram_cap = device_->VramHeld() + 1;
+  // Unified memory has no system side of its own; emulate one.
+  capped.emulate_split = device_->caps().unified_memory;
   device_->SetMemoryLimits(capped);
   BufferDesc bd;
   bd.size = 1 << 20;
   bd.usage = kBufferStorage;
   bd.pool = kPool;
+  TextureDesc td;
+  td.format = Format::kRGBA8Unorm;
+  td.width = td.height = 256;
+  td.usage = kTextureSampled | kTextureCopyDst;
+  td.pool = kPool;
   const MemoryUsage before = device_->PoolUsage(kPool);
   Buffer* buffer = device_->CreateBuffer(bd);
+  Texture* texture = device_->CreateTexture(td);
   device_->SetMemoryLimits(saved);
   ASSERT_NE(buffer, nullptr);
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FALSE(buffer->in_vram());
+  EXPECT_FALSE(texture->in_vram());
   const MemoryUsage after = device_->PoolUsage(kPool);
   EXPECT_EQ(after.vram, before.vram);
-  EXPECT_GE(after.system - before.system, bd.size);
+  EXPECT_GE(after.system - before.system, bd.size + 256 * 256 * 4);
+  device_->Destroy(texture);
   device_->Destroy(buffer);
 }
 
