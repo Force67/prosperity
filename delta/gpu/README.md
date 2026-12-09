@@ -92,10 +92,10 @@ when set. Allocations past it go to system RAM, and so do allocations the
 driver refuses: NVIDIA on Linux fails them instead of paging VRAM out.
 
 Past 15/16 of the budget, each frame start asks the caches that guest memory
-can rebuild to release what has been idle for 60 frames, a 64th of the budget
-per frame at most, so trims never hitch. After a spill or past the budget
-itself it releases what the last 8 frames did not use, without the per-frame
-limit. The order is cheapest to rebuild first: idle compute buffers,
+can rebuild to release what has been idle for 60 frames. Each frame releases
+at most a 64th of the budget, so no frame rebuilds much. After a spill, or past
+the budget itself, it releases what the last 8 frames did not use, with no
+per-frame limit. The order is cheapest to rebuild first: idle compute buffers,
 buffer-cache blocks, compute scratch, sampled textures, clean compute ranges,
 dirty compute ranges, then the mirror, until use is back at 7/8. A dirty range
 is written back to guest memory by the GPU, without the CPU waiting, and
@@ -106,12 +106,12 @@ unbound after the work already submitted, and their next use copies them in
 again (`DELTA_GPU_MIRROR_TRIM=0` turns this off). Render targets are never
 trimmed.
 
-Below 13/16, spilled resources move back: a texture or compute scratch in
-system RAM is rebuilt on its first use in a frame, a color or depth target is
-copied into a new VRAM image on its first use in a frame, a compute buffer is
-reallocated instead of recycled, a buffer-cache block takes no new entries, and copies idle for 60 frames are dropped so
-their next use builds them in VRAM; 16 MiB a frame at most, and nothing for 60
-frames after a spill. Between 13/16 and 15/16, with textures or scratch
+Below 13/16, spilled resources move back, at most 16 MiB a frame and none for
+60 frames after a spill. A texture or compute scratch in system RAM is rebuilt
+on its first use in a frame. A color or depth target is copied into a new VRAM
+image on its first use in a frame. A compute buffer is reallocated instead of
+recycled, and a buffer-cache block takes no new entries. Copies idle for 60
+frames are dropped, so their next use builds them in VRAM. Between 13/16 and 15/16, with textures or scratch
 spilled, a swap trim releases data idle for 60 frames to make room for them.
 `DELTA_GPU_MEMORY_MODEL=discrete` on unified memory counts what the budget
 refuses as system memory, so all of this runs there too.
@@ -126,11 +126,11 @@ instead of importing the mapping. `DELTA_GPU_GUEST_VRAM_MB` caps the total
 written back to the direct-memory file and the file is mapped at the address
 again. When the guest maps over or frees the range, the memory goes when the
 last import does. Memory the driver placed stays allocated then, because
-freeing it would unmap whatever is at the address now. Costs: the CPU reads
-the range uncached across PCIe, which includes the command processor and the
-shader translator. The write tracker may fail to watch device mappings with
-userfaultfd; this is not tested. Tested only through lavapipe with an opaque-fd
-stand-in for dma-bufs.
+freeing it would unmap whatever is at the address now. CPU reads of the range
+cross PCIe uncached, and the command processor and the shader translator read
+guest memory with the CPU. Whether the write tracker's userfaultfd can watch
+device mappings is unknown. The path has run only on lavapipe, with an
+opaque-fd stand-in for dma-bufs.
 
 Rendering is offscreen: there is no swapchain on the device. Each draw renders
 into the image for its `rt_base`. Presentation shares an exported GPU image

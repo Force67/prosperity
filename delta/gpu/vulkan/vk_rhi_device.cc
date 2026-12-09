@@ -1199,7 +1199,7 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   if (address)
     bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   // A host pointer inside placed memory binds that memory: the mapping there
-  // can't be imported.
+  // cannot be imported.
   PlacedMemory* const alias =
       desc.host_pointer && !desc.sparse
           ? AcquirePlaced(static_cast<u8*>(desc.host_pointer), desc.size)

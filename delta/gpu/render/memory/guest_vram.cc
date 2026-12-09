@@ -1,11 +1,6 @@
-// Guest direct memory in CPU-writable VRAM (DELTA_GPU_GUEST_VRAM): a range
-// that is the only mapping of its direct memory gets device memory mapped at
-// its address, so the guest's CPU writes land in VRAM and the GPU reads them
-// there, as on the console's unified memory. Buffers that import host
-// pointers inside the range bind that memory (see rhi::BufferDesc::place_at).
-//
-// Off by default: CPU reads of the range cross PCIe uncached, and the command
-// processor and shader translation read guest memory with the CPU.
+// DELTA_GPU_GUEST_VRAM: maps CPU-writable VRAM over guest direct memory that
+// has one mapping only, so the guest's CPU writes land in VRAM. Off by
+// default, because CPU reads of the range cross PCIe uncached (README.md).
 #include "gpu/render/memory/guest_vram.h"
 
 #include <sys/mman.h>

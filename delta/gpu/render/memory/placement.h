@@ -93,13 +93,10 @@ u64 TrimBytes(const rhi::MemoryLimits& limits,
               u64 driver_budget,
               u64 held);
 
-// What the budget asks the caches to release this frame. Eviction must not
-// hitch: an evicted resource that comes back is rebuilt within one frame, and
-// destroying many at once costs driver time. So under soft pressure (nearing
-// the budget) caches release only what has been idle a while, a bounded
-// amount per frame; under hard pressure (past the budget, or an allocation
-// spilled to system RAM) whatever the last eight frames did not use, so
-// resources a title skips for a frame or two are not rebuilt.
+// What the budget asks the caches to release this frame. Soft pressure (near
+// the budget) releases a bounded amount of long-idle data per frame, so a
+// resource that comes back is not rebuilt in a burst. Hard pressure (past the
+// budget, or after a spill) releases all that the last eight frames left idle.
 struct TrimRequest {
   u64 bytes = 0;
   // Release only what no frame used in the last `min_idle_frames` frames.
@@ -133,16 +130,10 @@ struct VramTrimmer {
   VramTrimmer(Pool pool, u32 cost, TrimFn trim);
 };
 
-// Once per frame, before retired resources are released: trims caches while
-// VRAM use is above the budget, or after an allocation spilled to system RAM.
-// A trim that releases nothing waits kTrimBackoffFrames before the next, unless
-// an allocation spills: what is over the budget then is memory no cache can
-// give back, such as the rings, and scanning every frame would cost CPU time.
-//
-// With VRAM below 13/16 of the budget, spilled resources move back: a cache
-// that meets one in system RAM asks TakePromotion, and on a yes rebuilds it,
-// which now places it in VRAM. Each frame moves at most kPromoteBytesPerFrame,
-// so the rebuilds do not hitch; none move for kTrimBackoffFrames after a spill.
+// Once per frame, before retired resources are released. Trims the caches
+// above the budget or after a spill. After a trim that released nothing, it
+// waits kTrimBackoffFrames, because the excess is memory no cache holds.
+// Below 13/16 it opens TakePromotion for spilled resources (README.md).
 void TrimToBudget();
 constexpr u32 kTrimBackoffFrames = 60;
 constexpr u64 kPromoteBytesPerFrame = 16ull << 20;
