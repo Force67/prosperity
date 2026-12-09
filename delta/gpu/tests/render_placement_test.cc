@@ -6,6 +6,7 @@
 
 #include "gpu/render/frame.h"
 #include "gpu/render/image/render_target.h"
+#include "gpu/render/memory/buffer_cache.h"
 #include "gpu/render/renderer.h"
 #include "options/options.h"
 
@@ -371,6 +372,41 @@ TEST(Placement, SpilledTargetsMoveBackWithTheirPixels) {
   EXPECT_FLOAT_EQ(depth, 0.25f);
   EXPECT_EQ(bytes[kSize * kSize * 8 + kSize * 10 + 20], 7);
   device.Destroy(readback);
+}
+
+TEST(Placement, BufferCacheMovesNewEntriesOffASpilledBlock) {
+  options::Init();
+  Renderer& renderer = DefaultRenderer();
+  if (!Init(renderer))
+    GTEST_SKIP() << "A graphics device is required";
+  rhi::Device& device = Device();
+  if (!device.caps().memory_accounting || !SplitsMemory() ||
+      !device.caps().rebar)
+    GTEST_SKIP() << "needs split memory with CPU-writable VRAM";
+  static u8 guest[2][4096];
+  const rhi::MemoryLimits saved = device.memory_limits();
+  rhi::MemoryLimits capped = saved;
+  capped.vram_cap = device.VramHeld() + 1;
+  device.SetMemoryLimits(capped);
+  CachedBuffer spilled;
+  ASSERT_TRUE(CacheGuestBuffer(reinterpret_cast<u64>(guest[0]),
+                               sizeof(guest[0]), spilled));
+  EXPECT_FALSE(spilled.buffer->in_vram());
+  device.SetMemoryLimits(saved);
+  // Once promotion has room, the next entry goes to a new block in VRAM.
+  for (u32 frame = 0; frame < 2 * kTrimBackoffFrames; frame++) {
+    TrimToBudget();
+    if (TakePromotion(1))
+      break;
+  }
+  CachedBuffer moved;
+  ASSERT_TRUE(CacheGuestBuffer(reinterpret_cast<u64>(guest[1]),
+                               sizeof(guest[1]), moved));
+  EXPECT_NE(moved.buffer, spilled.buffer);
+  EXPECT_TRUE(moved.buffer->in_vram());
+  InvalidateCachedBuffers(reinterpret_cast<u64>(guest[0]),
+                          reinterpret_cast<u64>(guest[1]) + sizeof(guest[1]));
+  BufferCacheEndFrame();
 }
 
 }  // namespace

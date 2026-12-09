@@ -105,7 +105,7 @@ trimmed.
 Below 13/16, spilled resources move back: a texture or compute scratch in
 system RAM is rebuilt on its first use in a frame, a color or depth target is
 copied into a new VRAM image on its first use in a frame, a compute buffer is
-reallocated instead of recycled, and copies idle for 60 frames are dropped so
+reallocated instead of recycled, a buffer-cache block takes no new entries, and copies idle for 60 frames are dropped so
 their next use builds them in VRAM; 16 MiB a frame at most, and nothing for 60
 frames after a spill. Between 13/16 and 15/16, with textures or scratch
 spilled, a swap trim releases data idle for 60 frames to make room for them.

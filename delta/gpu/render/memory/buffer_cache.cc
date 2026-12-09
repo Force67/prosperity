@@ -62,6 +62,8 @@ struct BufferCacheState {
   base::HashMap<u64, base::Vector<u32>> index;
   base::Vector<Retired> retired;
   u64 live_bytes = 0;
+  // Frame from which blocks in system RAM may move to VRAM again.
+  int promote_after = 0;
 };
 BufferCacheState g_buffers;
 
@@ -88,13 +90,29 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
     return false;
   u32 live_blocks = 0, empty_slot = ~0u;
   for (u32 i = 0; i < g_buffers.blocks.size(); i++) {
-    if (!g_buffers.blocks[i].buffer) {
+    if (!g_buffers.blocks[i].buffer)
       empty_slot = base::Min(empty_slot, i);
+    else
+      live_blocks++;
+  }
+  const u64 cap = u64(kBufferCacheMb) << 20;
+  const bool room = (live_blocks + 1) * kBlockBytes <= cap;
+  // Blocks live in CPU-writable VRAM; without it they are all in system RAM.
+  const bool promote = room && Device().caps().rebar &&
+                       g_frame.num >= g_buffers.promote_after;
+  bool replacing = false;
+  for (u32 i = 0; i < g_buffers.blocks.size(); i++) {
+    Block& block = g_buffers.blocks[i];
+    if (!block.buffer || block.releasing)
+      continue;
+    // A block the budget left in system RAM takes no new entries once VRAM
+    // has room: a new block there does, and this one goes once its entries
+    // expire.
+    if (promote && !block.buffer->in_vram() && TakePromotion(kBlockBytes)) {
+      block.releasing = true;
+      replacing = true;
       continue;
     }
-    live_blocks++;
-    if (g_buffers.blocks[i].releasing)
-      continue;
     for (auto it = g_buffers.blocks[i].free.begin();
          it != g_buffers.blocks[i].free.end(); ++it) {
       if (it->second < bytes)
@@ -108,7 +126,7 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
       return true;
     }
   }
-  if ((live_blocks + 1) * kBlockBytes > u64(kBufferCacheMb) << 20)
+  if (!room)
     return false;
   rhi::BufferDesc desc;
   desc.size = kBlockBytes;
@@ -124,6 +142,10 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
       Device().Destroy(block.buffer);
     return false;
   }
+  // A replacement still outside VRAM (its CPU-writable part is spent): stop
+  // moving blocks for a while rather than trade one system block for another.
+  if (replacing && !block.buffer->in_vram())
+    g_buffers.promote_after = g_frame.num + 600;
   block.free.emplace(bytes, kBlockBytes - bytes);
   if (empty_slot < g_buffers.blocks.size()) {
     g_buffers.blocks[empty_slot] = base::move(block);
