@@ -680,6 +680,11 @@ struct DsSpace {
       const Id address = t.Add(t.Shr(t.Sg(124), t.U32(16)), byte_addr);
       return t.UMin(t.Shr(address, t.U32(2)), t.U32(kGdsDwords - 1));
     }
+    // A private copy per invocation is sized a power of two and folds
+    // addresses into it.
+    if (storage == spv::StorageClass::Private &&
+        !(sc.lds_dwords & (sc.lds_dwords - 1)))
+      return t.And(t.Shr(byte_addr, t.U32(2)), t.U32(sc.lds_dwords - 1));
     return t.UMin(t.Shr(byte_addr, t.U32(2)), t.U32(sc.lds_dwords - 1));
   }
 
@@ -1432,8 +1437,10 @@ void EmitDs(Translator& t, const Inst& inst, StageContext& sc) {
     }
     case 176:
     case 177: {
+      // In a private copy the invocation is the only lane, at slot 0.
+      const Id lane = space.Atomic() ? t.Mul(t.WaveLane(), t.U32(4)) : t.U32(0);
       const Id a = t.Add(t.And(t.Sg(124), t.U32(0xffff)),
-                         t.Add(t.U32(offset16), t.Mul(t.WaveLane(), t.U32(4))));
+                         t.Add(t.U32(offset16), lane));
       if (op == 176)
         space.Store(a, t.Vg(data0));
       else

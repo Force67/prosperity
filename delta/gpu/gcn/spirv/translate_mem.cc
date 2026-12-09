@@ -4623,7 +4623,8 @@ u32 GraphicsLdsDwords(const Program& program, const u8* reachable) {
     switch (inst.opcode) {
       case 176:
       case 177:
-        return 4096;
+        reach = (w & 0xFFFF) + 4u;
+        break;
       case 14:
       case 55:
       case 78:
@@ -4644,7 +4645,7 @@ u32 GraphicsLdsDwords(const Program& program, const u8* reachable) {
         // src2 forms read a second address up to 32K dwords away.
         if (inst.opcode >= 0x80 && inst.opcode != 0xfd &&
             inst.opcode < 0xde)
-          return 4096;
+          return kGraphicsLdsDwords;
         reach = (w & 0xFFFF) + 16u;
         break;
     }
@@ -4652,8 +4653,11 @@ u32 GraphicsLdsDwords(const Program& program, const u8* reachable) {
   }
   if (!any)
     return 0;
-  const u32 dwords = (max_bytes + 64u * 4u + 8u) / 4u;
-  return base::Min(dwords, 4096u);
+  u32 dwords = 1;
+  while (dwords < (max_bytes + 64u * 4u + 8u) / 4u &&
+         dwords < kGraphicsLdsDwords)
+    dwords <<= 1;
+  return dwords;
 }
 
 }  // namespace gpu::gcn

@@ -1206,6 +1206,10 @@ void EmitCbufSmrd(Translator& t,
                   const Inst& inst,
                   const base::HashMap<u32, u32>& bindings);
 bool DsGraphicsSupported(u32 op);
+// Graphics stages get LDS as a private array per invocation, a power of two
+// in dwords. The driver reserves that size for every thread the GPU can hold
+// (about 2 GiB at 16 KiB), so it stays small and addresses fold into it.
+constexpr u32 kGraphicsLdsDwords = 1024;
 u32 GraphicsLdsDwords(const Program& program, const u8* reachable);
 base::HashSet<u32> PlanDsOwnLane(const Program& program, const u8* reachable);
 void EnableDsSwizzle(Translator& t, StageContext& sc, base::Vector<Id>& iface);
