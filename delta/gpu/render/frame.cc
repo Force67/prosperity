@@ -75,6 +75,12 @@ DELTA_OPTION(int, kSnapMinIdx, "DELTA_GPU_SNAP_MININDICES", 0);
 DELTA_OPTION(int, kSnapSeqN, "DELTA_GPU_SNAPSEQ", 0);
 DELTA_OPTION(int, kSnapEvery, "DELTA_GPU_SNAPEVERY", 0);
 DELTA_OPTION(int, kSnapEveryMax, "DELTA_GPU_SNAPEVERY_MAX", 40);
+DELTA_OPTION(float,
+             kSnapEveryAfter,
+             "DELTA_GPU_SNAPEVERY_AFTER",
+             0.f,
+             "Seconds after the renderer starts before SNAPEVERY snapshots "
+             "begin, so slow late frames are not crowded out by fast early ones");
 DELTA_OPTION(int, kLatestEvery, "DELTA_GPU_LATEST_EVERY", 300);
 DELTA_OPTION(bool, kSyncPresent, "DELTA_GPU_SYNCPRESENT", false);
 DELTA_OPTION(bool, kSnapExit, "DELTA_GPU_SNAP_EXIT", false);
@@ -1430,8 +1436,10 @@ void EndFrame(Renderer& renderer, u64 scanout_base) {
   }
 
   static int every_done = 0, every_last = -1000000;
+  static const u64 every_start = NowNs();
   if (kSnapEvery && every_done < kSnapEveryMax && fin.frame_draws > 0 &&
-      fin.frame_num - every_last >= kSnapEvery) {
+      fin.frame_num - every_last >= kSnapEvery &&
+      double(NowNs() - every_start) / 1e9 >= double(kSnapEveryAfter.get())) {
     char p[256];
     std::snprintf(p, sizeof(p), "%s/every_%03d.ppm", DumpDir(), every_done);
     to_bgra();
