@@ -92,6 +92,9 @@ bool CsBatchWaitSubmission(const CsBatch& b) {
   BASE_LOGW("gpuvk", "cs batch id={} n={} not done after 10 s",
             (unsigned long long)b.id, b.count);
   CsBatchLogDispatches(b);
+  // The driver may never report the hang as a lost device: name the last
+  // checkpoints the queue passed now.
+  Device().ReportDeviceLoss();
   return Device().Wait(b.submission);
 }
 
