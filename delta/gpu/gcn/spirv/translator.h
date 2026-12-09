@@ -700,6 +700,25 @@ struct Translator {
     return m.Emit(spv::Op::OpUGreaterThanEqual, t_bool, {a, b});
   }
   Id LAnd(Id a, Id b) { return m.Emit(spv::Op::OpLogicalAnd, t_bool, {a, b}); }
+
+  // Compare-exchange retry loops give up after this many rounds: a lost race
+  // or an atomic past a buffer's end then costs one store, never a GPU that
+  // stops responding.
+  static constexpr u32 kMaxRetries = 1u << 16;
+  // Before the loop: a round counter at zero.
+  Id BeginRetry() {
+    const Id rounds =
+        m.Variable(p_priv_u, spv::StorageClass::Private, m.ConstNull(t_u));
+    m.Store(rounds, U32(0));
+    return rounds;
+  }
+  // Once per round: whether the loop leaves, `done` or its rounds spent.
+  Id RetryStop(Id rounds, Id done) {
+    const Id spent = Add(m.Load(t_u, rounds), U32(1));
+    m.Store(rounds, spent);
+    return m.Emit(spv::Op::OpLogicalOr, t_bool,
+                  {done, Uge(spent, U32(kMaxRetries))});
+  }
   Id SelectB(Id cond, Id a, Id b) {
     return m.Emit(spv::Op::OpSelect, t_u, {cond, a, b});
   }

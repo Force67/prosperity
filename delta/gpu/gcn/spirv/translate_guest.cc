@@ -569,6 +569,7 @@ void EmitGuestGlobal(Translator& t, const Inst& inst, StageContext& sc) {
       const Id shift = t.Mul(t.And(low, t.U32(3)), t.U32(8));
       const Id mask = t.Shl(t.U32((1u << bits) - 1), shift);
       const Id insert = t.And(t.Shl(values[i], shift), mask);
+      const Id rounds = t.BeginRetry();
       const Id initial =
           t.m.Emit(spv::Op::OpAtomicLoad, t.t_u, {ptr, scope, zero});
       const Id header = t.m.NewBlock(), retry = t.m.NewBlock(),
@@ -582,9 +583,9 @@ void EmitGuestGlobal(Translator& t, const Inst& inst, StageContext& sc) {
       t.m.EmitVoid(
           spv::Op::OpAtomicCompareExchange,
           {t.t_u, returned, ptr, scope, zero, zero, replacement, expected});
-      const Id success = t.Eq(returned, expected);
+      const Id stop = t.RetryStop(rounds, t.Eq(returned, expected));
       t.m.LoopMerge(complete, retry);
-      t.m.BranchConditional(success, complete, retry);
+      t.m.BranchConditional(stop, complete, retry);
       t.m.OpenBlock(retry);
       t.m.Branch(header);
       t.m.OpenBlock(complete);
@@ -618,6 +619,7 @@ void CsGuestStoreMasked(Translator& t,
   t.m.OpenBlock(access);
   const Id ptr = PhysicalPointer(t, address);
   const Id scope = t.U32(static_cast<u32>(spv::Scope::Device)), zero = t.U32(0);
+  const Id rounds = t.BeginRetry();
   const Id initial = t.m.Emit(spv::Op::OpAtomicLoad, t.t_u, {ptr, scope, zero});
   const Id header = t.m.NewBlock(), retry = t.m.NewBlock(),
            complete = t.m.NewBlock();
@@ -630,9 +632,9 @@ void CsGuestStoreMasked(Translator& t,
   t.m.EmitVoid(
       spv::Op::OpAtomicCompareExchange,
       {t.t_u, returned, ptr, scope, zero, zero, replacement, expected});
-  const Id success = t.Eq(returned, expected);
+  const Id stop = t.RetryStop(rounds, t.Eq(returned, expected));
   t.m.LoopMerge(complete, retry);
-  t.m.BranchConditional(success, complete, retry);
+  t.m.BranchConditional(stop, complete, retry);
   t.m.OpenBlock(retry);
   t.m.Branch(header);
   t.m.OpenBlock(complete);

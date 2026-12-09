@@ -273,6 +273,7 @@ Id CompareExchangeLoop(Translator& t,
                        Id scope,
                        u32 semantics,
                        const Value& value) {
+  const Id rounds = t.BeginRetry();
   const Id entry = t.m.CurrentBlock();
   const Id initial = t.m.Emit(spv::Op::OpAtomicLoad, type,
                               {ptr, scope, t.U32(AcquireOnly(semantics))});
@@ -288,8 +289,9 @@ Id CompareExchangeLoop(Translator& t,
                {type, returned, ptr, scope, t.U32(semantics),
                 t.U32(AcquireOnly(semantics)), desired, expected});
   const Id success = t.m.Emit(spv::Op::OpIEqual, t.t_bool, {returned, expected});
+  const Id stop = t.RetryStop(rounds, success);
   t.m.LoopMerge(done, retry);
-  t.m.BranchConditional(success, done, retry);
+  t.m.BranchConditional(stop, done, retry);
   t.m.OpenBlock(retry);
   t.m.Branch(header);
   t.m.OpenBlock(done);

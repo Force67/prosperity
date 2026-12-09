@@ -101,6 +101,31 @@ static Id CsSsboIndex(Translator& t,
   return dword_idx;
 }
 
+// Emits `store` only for an index inside the binding's bound. Hardware drops
+// stores past a buffer's end; clamped instead, every such lane lands on the
+// last dword, and masked stores there retry against each other for seconds.
+template <typename Fn>
+static void CsStoreInBounds(Translator& t,
+                            StageContext& sc,
+                            u32 binding,
+                            Id dword_idx,
+                            Fn store) {
+  if (!sc.cs_bounds_var) {
+    store();
+    return;
+  }
+  const Id bound = CsSsboBound(t, sc, binding);
+  const Id inside = t.m.Emit(spv::Op::OpLogicalOr, t.t_bool,
+                             {t.IsZero(bound), t.Ult(dword_idx, bound)});
+  const Id body = t.m.NewBlock(), merge = t.m.NewBlock();
+  t.m.SelectionMerge(merge);
+  t.m.BranchConditional(inside, body, merge);
+  t.m.OpenBlock(body);
+  store();
+  t.m.Branch(merge);
+  t.m.OpenBlock(merge);
+}
+
 Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
   if (!CsBindingValid(sc, binding))
     return t.U32(0);
@@ -170,7 +195,9 @@ void CsSsboStore(Translator& t,
 
   if (!CsBindingValid(sc, binding))
     return;
-  t.m.Store(CsSsboPtr(t, sc, binding, dword_idx), value);
+  CsStoreInBounds(t, sc, binding, dword_idx, [&] {
+    t.m.Store(CsSsboPtr(t, sc, binding, dword_idx), value);
+  });
 }
 int CsBindingFor(StageContext& sc, u32 pc) {
   auto it = sc.cs_bind.find(pc);
@@ -637,10 +664,16 @@ void StoreFormattedComponent(Translator& t,
                              u32 i,
                              Id value) {
   const FormattedStore st = FormatStoreValue(t, f, byte_off, i, value);
-  WriteFormatted(
-      t, st, spv::StorageClass::StorageBuffer,
-      [&](Id idx) { return CsSsboPtr(t, sc, binding, idx); },
-      [&](Id idx, Id raw) { CsSsboStore(t, sc, binding, idx, raw); });
+  if (!CsBindingValid(sc, binding))
+    return;
+  CsStoreInBounds(t, sc, binding, st.idx, [&] {
+    WriteFormatted(
+        t, st, spv::StorageClass::StorageBuffer,
+        [&](Id idx) { return CsSsboPtr(t, sc, binding, idx); },
+        [&](Id idx, Id raw) {
+          t.m.Store(CsSsboPtr(t, sc, binding, idx), raw);
+        });
+  });
 }
 
 void StoreSubDword(Translator& t,
@@ -667,9 +700,11 @@ void StoreSubDword(Translator& t,
   }
   if (!CsBindingValid(sc, binding))
     return;
-  EmitAtomic32(t, CsSsboPtr(t, sc, binding, idx),
-               spv::StorageClass::StorageBuffer, spv::Scope::Device,
-               AtomicOp::kMskor, mask, field);
+  CsStoreInBounds(t, sc, binding, idx, [&] {
+    EmitAtomic32(t, CsSsboPtr(t, sc, binding, idx),
+                 spv::StorageClass::StorageBuffer, spv::Scope::Device,
+                 AtomicOp::kMskor, mask, field);
+  });
 }
 
 }  // namespace
@@ -1210,6 +1245,7 @@ Id AtomicCasLoop(Translator& t, Id ptr, Fn next) {
   const Id seen = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
                                t.m.ConstNull(t.t_u));
   t.m.Store(seen, t.m.Emit(spv::Op::OpAtomicLoad, t.t_u, {ptr, scope, relaxed}));
+  const Id rounds = t.BeginRetry();
   const Id head = t.m.NewBlock(), body = t.m.NewBlock(), cont = t.m.NewBlock(),
            merge = t.m.NewBlock();
   t.m.Branch(head);
@@ -1224,7 +1260,7 @@ Id AtomicCasLoop(Translator& t, Id ptr, Fn next) {
   t.m.Store(seen, got);
   t.m.Branch(cont);
   t.m.OpenBlock(cont);
-  t.m.BranchConditional(t.Eq(got, expected), merge, head);
+  t.m.BranchConditional(t.RetryStop(rounds, t.Eq(got, expected)), merge, head);
   t.m.OpenBlock(merge);
   return t.m.Load(t.t_u, seen);
 }
