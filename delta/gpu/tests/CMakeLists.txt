@@ -133,6 +133,10 @@ add_delta_test(render_guest_direct_test
 set_tests_properties(render_guest_direct_test PROPERTIES
   ENVIRONMENT "SDL_VIDEODRIVER=offscreen;DELTA_GPU_NOPRESENT=1;DELTA_GPU_SNAPEVERY=1000000;DELTA_GPU_SNAPEVERY_MAX=0;DELTA_GPU_ASYNC_PIPELINES=0;DELTA_GPU_DIRECT_GCN=1")
 
+add_delta_test(render_placement_test
+  SOURCES render_placement_test.cc
+  DEPS delta_gpu)
+
 add_delta_test(vk_memory_span_test
   SOURCES
     vk_memory_span_test.cc

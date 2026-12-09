@@ -3,6 +3,7 @@
  */
 
 #include "gpu/render/image/bindless.h"
+#include "gpu/render/memory/placement.h"
 
 #include <cstring>
 
@@ -162,7 +163,7 @@ bool Init() {
         rhi::kBufferStorage | rhi::kBufferCopySrc | rhi::kBufferCopyDst;
     table.size = TableBytes(which);
     table.name = which ? "bindless samplers" : "bindless textures";
-    g.tables[which].buffer = device.CreateBuffer(table);
+    g.tables[which].buffer = CreateBuffer(Pool::kOther, table);
     if (!g.tables[which].buffer)
       return false;
     tables[which].binding = gcn::kBindlessTableBinding + which;
@@ -175,7 +176,7 @@ bool Init() {
   readback.size = TableBytes(0) + TableBytes(1);
   readback.name = "bindless readback";
   for (auto& buffer : g.readback) {
-    buffer = device.CreateBuffer(readback);
+    buffer = CreateBuffer(Pool::kOther, readback);
     if (!buffer || !buffer->mapped())
       return false;
   }

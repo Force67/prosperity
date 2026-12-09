@@ -56,6 +56,7 @@ class VulkanBuffer final : public rhi::Buffer {
   u64 block_used = 0;
   u32 memory_type = 0;
   u64 rebar_bytes = 0;
+  rhi::MemoryCharge charge;
   [[no_unique_address]] memory_debug::Record debug_memory;
   void SetMapped(u8* p) { mapped_ = p; }
   void SetAddress(u64 a) { address_ = a; }
@@ -66,6 +67,7 @@ class VulkanTexture final : public rhi::Texture {
   VulkanTexture(const rhi::TextureDesc& desc) { desc_ = desc; }
   VkImage image = VK_NULL_HANDLE;
   Allocation allocation;
+  rhi::MemoryCharge charge;
   [[no_unique_address]] memory_debug::Record debug_memory;
   VkImageAspectFlags aspects = 0;
 };
@@ -293,6 +295,7 @@ class VulkanDevice final : public rhi::Device {
   bool SupportsBlit(rhi::Format src, rhi::Format dst) const override;
   void QueryMemoryBudget(u64* used, u64* budget) const override;
   bool VramFits(u64 bytes) const;
+  bool IsVram(u32 memory_type) const;
   u64 Submit(rhi::CommandList* const* lists, u32 count) override;
   bool IsComplete(u64 submission) override;
   bool Wait(u64 submission, u64 timeout_ns) override;

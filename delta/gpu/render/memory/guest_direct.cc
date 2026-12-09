@@ -1,4 +1,5 @@
 #include "gpu/render/memory/guest_direct.h"
+#include "gpu/render/memory/placement.h"
 #include "guest/session.h"
 
 #include <dirent.h>
@@ -305,7 +306,7 @@ rhi::Buffer* ChunkAt(u64 offset) {
   desc.usage = rhi::kBufferStorage | rhi::kBufferAddress | rhi::kBufferCopySrc |
                rhi::kBufferCopyDst;
   desc.host_pointer = g_direct.alias + chunk;
-  rhi::Buffer* buf = Device().CreateBuffer(desc);
+  rhi::Buffer* buf = CreateBuffer(Pool::kGuestDirect, desc);
   g_direct.chunks.insert_or_assign(chunk, buf);
   return buf;
 }
@@ -326,7 +327,7 @@ Block BlockAt(u64 index, bool create = false) {
     desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
     desc.memory = rhi::MemoryKind::kUploadDevice;
     desc.name = "guest high address table";
-    auto* buffer = Device().CreateBuffer(desc);
+    auto* buffer = CreateBuffer(Pool::kGuestDirect, desc);
     if (!buffer || !buffer->mapped() || !buffer->address()) {
       if (buffer)
         Device().Destroy(buffer);
@@ -489,7 +490,7 @@ HostImport* HostImportAt(u64 address, u64* base, bool retry = true) {
   } else {
     desc.memory = rhi::MemoryKind::kUploadDevice;
   }
-  auto* buffer = Device().CreateBuffer(desc);
+  auto* buffer = CreateBuffer(Pool::kGuestDirect, desc);
   if (!buffer || !buffer->address() || (!writable && !buffer->mapped())) {
     if (buffer)
       Device().Destroy(buffer);
@@ -572,7 +573,7 @@ u64 HostEntryFor(u64 block) {
       desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
       desc.memory = rhi::MemoryKind::kUploadDevice;
       desc.name = "guest page table";
-      auto* slab = Device().CreateBuffer(desc);
+      auto* slab = CreateBuffer(Pool::kGuestDirect, desc);
       if (!slab || !slab->mapped() || !slab->address()) {
         if (slab)
           Device().Destroy(slab);
@@ -653,11 +654,11 @@ bool InitGuestDirect() {
   desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
   desc.memory = rhi::MemoryKind::kUploadDevice;
   desc.name = "guest direct table";
-  g_direct.table = Device().CreateBuffer(desc);
+  g_direct.table = CreateBuffer(Pool::kGuestDirect, desc);
   desc.size = 8 + kDirectMissSlots * 8;
   desc.memory = rhi::MemoryKind::kReadback;
   desc.name = "guest direct misses";
-  g_direct.misses = Device().CreateBuffer(desc);
+  g_direct.misses = CreateBuffer(Pool::kGuestDirect, desc);
   if (!g_direct.table || !g_direct.misses || !g_direct.table->mapped() ||
       !g_direct.misses->mapped() || !g_direct.table->address() ||
       !g_direct.misses->address())
@@ -775,7 +776,7 @@ BindImport BindSpan(u64 start, u64 cls) {
                rhi::kBufferUniform;
   desc.host_pointer = g_direct.alias + start;
   desc.name = "guest direct bind";
-  const BindImport imp{Device().CreateBuffer(desc), size};
+  const BindImport imp{CreateBuffer(Pool::kGuestDirect, desc), size};
   g_direct.binds.insert_or_assign(key, imp);
   return imp;
 }

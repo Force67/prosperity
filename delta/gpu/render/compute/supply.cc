@@ -762,7 +762,7 @@ bool GatherDrawBuffer(u64 base,
                    rhi::kBufferUniform | rhi::kBufferStorage |
                    rhi::kBufferCopyDst | rhi::kBufferCopySrc;
       desc.name = "gathered draw buffers";
-      arena.buffer = Device().CreateBuffer(desc);
+      arena.buffer = CreateBuffer(Pool::kCompute, desc);
     }
     arena.used = arena.wanted = 0;
   }
@@ -1223,7 +1223,7 @@ bool CsClearPredicate(u64 address,
     rhi::BufferDesc desc;
     desc.size = 2 * kPredicates * 4;
     desc.usage = rhi::kBufferStorage | rhi::kBufferPredicate;
-    p.buf = p.pipe ? Device().CreateBuffer(desc) : nullptr;
+    p.buf = p.pipe ? CreateBuffer(Pool::kCompute, desc) : nullptr;
   }
   if (frame != g_frame.num) {
     frame = g_frame.num;

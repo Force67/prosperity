@@ -42,7 +42,7 @@ rhi::Buffer* Mirror() {
                  rhi::kBufferVertex | rhi::kBufferIndex;
     desc.name = "guest mirror";
     if (Device().caps().sparse_buffer)
-      g_cs.mirror = Device().CreateBuffer(desc);
+      g_cs.mirror = CreateBuffer(Pool::kMirror, desc);
     BASE_LOGI("mirror", "guest mirror {:#x}+{:#x}, {:#x}+{:#x}: {}",
               kMirrorPs4Base, kMirrorLowWindow, kMirrorPs5Base, kMirrorWindow,
               g_cs.mirror ? "up" : "unavailable");
@@ -119,7 +119,7 @@ rhi::Buffer* MirrorImport(u64 address, u64* import_base) {
       desc.usage =
           rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc;
       desc.host_pointer = reinterpret_cast<void*>(chunk);
-      buf = Device().CreateBuffer(desc);
+      buf = CreateBuffer(Pool::kMirror, desc);
     }
     found = g_cs.mirror_imports.insert_or_assign(chunk, buf).first;
   }
@@ -248,7 +248,7 @@ bool RecordGuestRead(rhi::CommandList* list,
         desc.size = n;
         desc.usage = rhi::kBufferCopySrc;
         desc.memory = rhi::MemoryKind::kUpload;
-        rhi::Buffer* own = Device().CreateBuffer(desc);
+        rhi::Buffer* own = CreateBuffer(Pool::kMirror, desc);
         if (!own || !own->mapped())
           return false;
         g_cs.frame_retired.push_back(own);
@@ -730,7 +730,7 @@ rhi::Buffer* MirrorBypass(Renderer& renderer,
                           u64 base,
                           u64 bytes,
                           u64* offset) {
-  if (!Device().caps().unified_memory)
+  if (SplitsMemory())
     return nullptr;
   if (CsRangeDirtyOverlapping(base, bytes) &&
       !FlushCsWritesForGpu(renderer, base, bytes, "mirror"))
@@ -1078,7 +1078,7 @@ void CaptureStageShadow(CsRange& e, u64 bytes) {
       g_cs.frame_retired.push_back(e.shadow);
     e.shadow = CreateCsBuffer((bytes + 0xFFFF) & ~u64(0xFFFF),
                               rhi::kBufferStorage | rhi::kBufferCopyDst,
-                              rhi::MemoryKind::kDevice);
+                              rhi::MemoryKind::kDevice, Pool::kMirror);
     if (!e.shadow)
       return;
   }
@@ -1296,7 +1296,7 @@ bool CaptureMirrorShadows(const u64* bases,
       g_cs.frame_retired.push_back(pool);
     pool = CreateCsBuffer((total + 0xFFFFF) & ~u64(0xFFFFF),
                           rhi::kBufferStorage | rhi::kBufferCopyDst,
-                          rhi::MemoryKind::kDevice);
+                          rhi::MemoryKind::kDevice, Pool::kMirror);
     if (!pool)
       return false;
   }
@@ -1541,9 +1541,10 @@ bool StageGuestBufferWrite(u32 slot,
     view.buffer = CreateCsBuffer(
         cap,
         kUsage | (Device().caps().buffer_address ? rhi::kBufferAddress : 0u),
-        rhi::MemoryKind::kDevice);
+        rhi::MemoryKind::kDevice, Pool::kMirror);
     view.shadow = view.buffer
-                      ? CreateCsBuffer(cap, kUsage, rhi::MemoryKind::kDevice)
+                      ? CreateCsBuffer(cap, kUsage, rhi::MemoryKind::kDevice,
+                                       Pool::kMirror)
                       : nullptr;
     if (!view.shadow) {
       if (view.buffer)
@@ -1656,9 +1657,10 @@ bool StageGuestFlatView(base::Span<const GuestFlatWindow> windows,
         rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc;
     const u64 cap = (need + 0xFFFFF) & ~u64(0xFFFFF);
     g_flat.arena = CreateCsBuffer(cap, kUsage | rhi::kBufferAddress,
-                                  rhi::MemoryKind::kDevice);
+                                  rhi::MemoryKind::kDevice, Pool::kMirror);
     g_flat.shadow = g_flat.arena
-                        ? CreateCsBuffer(cap, kUsage, rhi::MemoryKind::kDevice)
+                        ? CreateCsBuffer(cap, kUsage, rhi::MemoryKind::kDevice,
+                                         Pool::kMirror)
                         : nullptr;
     if (!g_flat.shadow || !g_flat.arena->address()) {
       for (rhi::Buffer* b : {g_flat.arena, g_flat.shadow})
@@ -1672,7 +1674,7 @@ bool StageGuestFlatView(base::Span<const GuestFlatWindow> windows,
   if (!g_flat.table) {
     g_flat.table = CreateCsBuffer(
         65536, rhi::kBufferStorage | rhi::kBufferCopyDst,
-        rhi::MemoryKind::kDevice);
+        rhi::MemoryKind::kDevice, Pool::kMirror);
     if (!g_flat.table)
       return false;
   }
@@ -1682,7 +1684,7 @@ bool StageGuestFlatView(base::Span<const GuestFlatWindow> windows,
     desc.size = 8 + kFlatMissSlots * 8;
     desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
     desc.memory = rhi::MemoryKind::kReadback;
-    g_flat.misses[slot] = Device().CreateBuffer(desc);
+    g_flat.misses[slot] = CreateBuffer(Pool::kMirror, desc);
     if (rhi::Buffer* b = g_flat.misses[slot];
         b && (!b->mapped() || !b->address())) {
       Device().Destroy(b);
@@ -1849,7 +1851,7 @@ static bool IndirectRingSlot(u64* offset) {
     if (Device().caps().conditional)
       desc.usage |= rhi::kBufferPredicate;
     desc.name = "indirect args";
-    g_cs.indirect_ring = Device().CreateBuffer(desc);
+    g_cs.indirect_ring = CreateBuffer(Pool::kStreaming, desc);
     if (!g_cs.indirect_ring)
       return false;
   }

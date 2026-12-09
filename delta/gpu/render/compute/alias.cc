@@ -171,7 +171,7 @@ rhi::Texture* GetBridgeFloatImage(u32 w, u32 h) {
   desc.height = h;
   desc.usage = rhi::kTextureCopySrc | rhi::kTextureCopyDst;
   BridgeFloatImage b;
-  b.texture = Device().CreateTexture(desc);
+  b.texture = CreateTexture(Pool::kCompute, desc);
   if (!b.texture)
     return nullptr;
   b.w = w;

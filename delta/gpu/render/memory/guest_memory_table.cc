@@ -1,6 +1,7 @@
 /* PS4Delta: guest virtual addresses -> checked device buffer addresses. */
 #include "gpu/render/memory/guest_memory_table.h"
 #include <cstring>
+#include "gpu/render/memory/placement.h"
 #include "guest/session.h"
 
 #include "base/containers/array.h"
@@ -36,7 +37,7 @@ bool Ensure(Buffer& out,
   desc.size = (bytes + 255) & ~u64(255);
   desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
   desc.memory = memory;
-  out.buffer = Device().CreateBuffer(desc);
+  out.buffer = CreateBuffer(Pool::kStreaming, desc);
   if (!out.buffer)
     return false;
   out.mapped = out.buffer->mapped();

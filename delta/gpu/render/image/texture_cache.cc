@@ -21,6 +21,7 @@
 #include "gpu/render/debug/labels.h"
 #include "gpu/render/image/render_target.h"
 #include "gpu/render/renderer.h"
+#include "gpu/render/memory/placement.h"
 #include "gpu/render/memory/upload_ring.h"
 #include "gpu/write_tracker.h"
 
@@ -391,7 +392,7 @@ bool UploadRepacked111110(rhi::Texture* img,
   desc.size = slice * layout.layers;
   desc.usage = rhi::kBufferCopySrc;
   desc.memory = rhi::MemoryKind::kUpload;
-  rhi::Buffer* staging = Device().CreateBuffer(desc);
+  rhi::Buffer* staging = CreateBuffer(Pool::kTextures, desc);
   if (!staging)
     return false;
   u8* const pixels = staging->mapped();
@@ -514,10 +515,10 @@ bool CreateTextureDescriptors() {
   white.usage =
       rhi::kTextureSampled | rhi::kTextureCopyDst | rhi::kTextureMutableFormat;
   white.name = "white default";
-  g_tex.white_img = device.CreateTexture(white);
+  g_tex.white_img = CreateTexture(Pool::kTextures, white);
   white.dim = rhi::TextureDim::k3D;
   white.name = "white default 3d";
-  g_tex.white_3d_img = device.CreateTexture(white);
+  g_tex.white_3d_img = CreateTexture(Pool::kTextures, white);
   if (!g_tex.white_img || !g_tex.white_3d_img)
     return false;
   u32 texel = 0xFFFFFFFFu;
@@ -534,7 +535,7 @@ bool CreateTextureDescriptors() {
   depth.usage =
       rhi::kTextureSampled | rhi::kTextureDepthTarget | rhi::kTextureCopyDst;
   depth.name = "depth default";
-  g_tex.depth_default_img = device.CreateTexture(depth);
+  g_tex.depth_default_img = CreateTexture(Pool::kTextures, depth);
   if (g_tex.depth_default_img) {
     rhi::TextureViewDesc dv;
     dv.aspect = rhi::kAspectDepth;
@@ -680,7 +681,7 @@ bool UploadTexPixelsImmediate(rhi::Texture* img,
   desc.size = sz;
   desc.usage = rhi::kBufferCopySrc;
   desc.memory = rhi::MemoryKind::kUpload;
-  rhi::Buffer* staging = Device().CreateBuffer(desc);
+  rhi::Buffer* staging = CreateBuffer(Pool::kTextures, desc);
   if (!staging)
     return false;
   std::memcpy(staging->mapped(), reinterpret_cast<const void*>(base), sz);
@@ -1166,12 +1167,9 @@ static rhi::TextureView* ResolveTextureView(u64 base,
     }
   }
   if (image_it == g_texture_cache.images.end()) {
-    static const u64 kTextureBudget =
-        base::Max<u64>(kTextureMb ? kTextureMb.get()
-                       : Device().caps().unified_memory ? 4096
-                                                        : 1024,
-                       64)
-        << 20;
+    static const u64 kTextureBudget = base::Max<u64>(
+        kTextureMb ? kTextureMb.get() << 20 : DefaultPoolBytes(Pool::kTextures),
+        64ull << 20);
     if (g_texture_cache.images.size() >= kMaxTextureImages &&
         !EvictTextures(0, kTextureBudget)) {
       static int warned = 0;
@@ -1210,7 +1208,7 @@ static rhi::TextureView* ResolveTextureView(u64 base,
     td.mips = mip_levels;
     td.usage =
         rhi::kTextureSampled | rhi::kTextureCopyDst | rhi::kTextureCopySrc;
-    image_entry.image = Device().CreateTexture(td);
+    image_entry.image = CreateTexture(Pool::kTextures, td);
     if (!image_entry.image)
       return nullptr;
     const bool cs_uploaded =
@@ -1608,7 +1606,7 @@ bool DebugReadTextureMip(u64 base,
   desc.size = bytes;
   desc.usage = rhi::kBufferCopyDst;
   desc.memory = rhi::MemoryKind::kReadback;
-  rhi::Buffer* buffer = Device().CreateBuffer(desc);
+  rhi::Buffer* buffer = CreateBuffer(Pool::kOther, desc);
   if (!buffer)
     return false;
   rhi::CommandList* list = BeginImmediate();

@@ -4,6 +4,7 @@
 
 #include "gpu/render/device.h"
 #include "gpu/gcn/gcn_translate.h"
+#include "gpu/render/memory/placement.h"
 
 #include <sys/stat.h>
 
@@ -90,6 +91,7 @@ bool CreateDevice() {
   g_backend.device = device;
   BASE_LOGI("gpu", "backend: {} on {}", rhi::BackendName(device->backend()),
             device->caps().device_name);
+  ApplyMemoryLimits();
   return CreateFrameSlots() && CreateUploadRings();
 }
 

@@ -68,24 +68,15 @@ static_assert(ComputeInfo::kMaxResources == gcn::kMaxCsResources);
 CsStats g_cs_stats;
 ComputeState g_cs;
 
-bool SplitVram() {
-  const bool split = !Device().caps().unified_memory;
-  static bool logged = false;
-  if (!logged) {
-    logged = true;
-    BASE_LOGI("gpuvk", "cs buffers: {}",
-              split ? "VRAM with a host-cached mirror"
-                    : "one host-cached buffer (unified memory)");
-  }
-  return split;
-}
-
-rhi::Buffer* CreateCsBuffer(u64 size, u32 usage, rhi::MemoryKind memory) {
+rhi::Buffer* CreateCsBuffer(u64 size,
+                            u32 usage,
+                            rhi::MemoryKind memory,
+                            Pool pool) {
   rhi::BufferDesc desc;
   desc.size = size;
   desc.usage = usage;
   desc.memory = memory;
-  return Device().CreateBuffer(desc);
+  return CreateBuffer(pool, desc);
 }
 
 rhi::BindGroupLayout* CsSetLayout(u32 num_res,
@@ -279,11 +270,11 @@ bool EnsureGdsBuffer() {
     return true;
   // Shader atomics on GDS stay on the card; host memory would make each one
   // a PCIe round trip on a discrete GPU.
-  const bool vram = kCsVram && SplitVram();
+  const bool vram = kCsVram && SplitsMemory();
   g_cs.gds.buf = CreateCsBuffer(
       GdsBuffer::kAllocBytes,
       rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc,
-      vram ? rhi::MemoryKind::kUploadDevice : rhi::MemoryKind::kReadback);
+      vram ? Place(Traffic::kGpuAtomics) : rhi::MemoryKind::kReadback);
   if (g_cs.gds.buf && vram)
     g_cs.gds.readback = CreateCsBuffer(
         GdsBuffer::kBytes, rhi::kBufferCopyDst, rhi::MemoryKind::kReadback);
@@ -376,9 +367,9 @@ bool CsRangeEnsureBuffer(CsRange& e, u64 size) {
   if (Device().caps().buffer_address)
     usage |= rhi::kBufferAddress;
   usage |= rhi::kBufferCopySrc;
-  bool split = kCsVram && SplitVram();
+  bool split = kCsVram && SplitsMemory();
   const rhi::MemoryKind memory =
-      split ? rhi::MemoryKind::kDevice : rhi::MemoryKind::kReadback;
+      split ? Place(Traffic::kGpuWorkingSet) : rhi::MemoryKind::kReadback;
   e.buf = CreateCsBuffer(cap, usage, memory);
   if (!e.buf && CsReleaseMemory(e))
     e.buf = CreateCsBuffer(cap, usage, memory);
@@ -441,10 +432,10 @@ bool CsEnsureStage(u32 i, u64 size) {
     g_cs.frame_retired.push_back(s.buf);
   s.buf = nullptr;
   const u64 cap = (size + 0xFFFFF) & ~u64(0xFFFFF);
-  const bool vram = kCsVram && SplitVram();
+  const bool vram = kCsVram && SplitsMemory();
   s.buf = CreateCsBuffer(
       cap, rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc,
-      vram ? rhi::MemoryKind::kDevice : rhi::MemoryKind::kReadback);
+      vram ? Place(Traffic::kGpuWorkingSet) : rhi::MemoryKind::kReadback);
   if (!s.buf)
     return false;
   if (!vram)

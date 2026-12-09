@@ -1,4 +1,5 @@
 #include "gpu/render/compute/dispatch_args.h"
+#include "gpu/render/memory/placement.h"
 
 #include "base/math/value_bounds.h"
 #include "gpu/gcn/utility_shaders.h"
@@ -35,7 +36,7 @@ bool PrepareDispatchArgs(rhi::CommandList* list,
     ring.size = kSlotBytes * 2;
     ring.usage = rhi::kBufferStorage | rhi::kBufferIndirect;
     ring.name = "dispatch arguments";
-    d.ring = Device().CreateBuffer(ring);
+    d.ring = CreateBuffer(Pool::kStreaming, ring);
     rhi::BindGroupLayoutDesc desc;
     desc.bindings = {{0, rhi::BindingType::kStorageBuffer, rhi::kStageCompute},
                      {1, rhi::BindingType::kStorageBuffer, rhi::kStageCompute}};

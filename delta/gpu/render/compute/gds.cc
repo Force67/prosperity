@@ -88,7 +88,7 @@ rhi::Buffer* ImportGuestPage(u64 page) {
     desc.usage =
         rhi::kBufferStorage | rhi::kBufferCopyDst | rhi::kBufferCopySrc;
     desc.host_pointer = reinterpret_cast<void*>(page);
-    buf = Device().CreateBuffer(desc);
+    buf = CreateBuffer(Pool::kCompute, desc);
   }
   g_cs.guest_page_imports[page] = buf;
   return buf;

@@ -4,6 +4,7 @@
 
 #include "gpu/render/debug/trace.h"
 #include "gpu/render/image/texture_cache.h"
+#include "gpu/render/memory/placement.h"
 #include "base/arch.h"
 #include "guest/session.h"
 
@@ -605,7 +606,7 @@ bool ReadImage(rhi::Texture* image,
   desc.size = u64(w) * h * texel_bytes;
   desc.usage = rhi::kBufferCopyDst;
   desc.memory = rhi::MemoryKind::kReadback;
-  rhi::Buffer* buffer = Device().CreateBuffer(desc);
+  rhi::Buffer* buffer = CreateBuffer(Pool::kOther, desc);
   if (!buffer)
     return false;
   rhi::CommandList* list = BeginImmediate();
@@ -1186,7 +1187,7 @@ void QueueSnapshot(rhi::Texture* image,
   desc.size = s.bytes;
   desc.usage = rhi::kBufferCopyDst;
   desc.memory = rhi::MemoryKind::kReadback;
-  s.buffer = Device().CreateBuffer(desc);
+  s.buffer = CreateBuffer(Pool::kOther, desc);
   if (!s.buffer)
     return;
   TransitionImage(g_frame.list, image, layout, rhi::TextureState::kCopySrc,
@@ -1567,7 +1568,7 @@ void InitMeshProbe() {
   desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
   desc.memory = rhi::MemoryKind::kReadback;
   desc.name = "mesh probe";
-  g_mesh_probe_buffer = Device().CreateBuffer(desc);
+  g_mesh_probe_buffer = CreateBuffer(Pool::kOther, desc);
   if (!g_mesh_probe_buffer || !g_mesh_probe_buffer->mapped() ||
       !g_mesh_probe_buffer->address())
     return;
@@ -1585,7 +1586,7 @@ void InitVsProbe() {
   desc.usage = rhi::kBufferStorage | rhi::kBufferAddress;
   desc.memory = rhi::MemoryKind::kReadback;
   desc.name = "vs register probe";
-  g_vs_probe_buffer = Device().CreateBuffer(desc);
+  g_vs_probe_buffer = CreateBuffer(Pool::kOther, desc);
   if (!g_vs_probe_buffer || !g_vs_probe_buffer->mapped() ||
       !g_vs_probe_buffer->address())
     return;

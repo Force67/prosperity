@@ -20,6 +20,7 @@
 #include "gpu/gpu_perf.h"
 #include "gpu/render/compute/compute.h"
 #include "gpu/render/compute/hazard.h"
+#include "gpu/render/memory/placement.h"
 #include "gpu/render/renderer.h"
 #include "gpu/rhi/device.h"
 #include "options/options.h"
@@ -106,9 +107,10 @@ constexpr u32 kAccessComputeRW =
 
 constexpr u32 kAccessCopyRW = rhi::kAccessCopyRead | rhi::kAccessCopyWrite;
 
-bool SplitVram();
-
-rhi::Buffer* CreateCsBuffer(u64 size, u32 usage, rhi::MemoryKind memory);
+rhi::Buffer* CreateCsBuffer(u64 size,
+                            u32 usage,
+                            rhi::MemoryKind memory,
+                            Pool pool = Pool::kCompute);
 
 rhi::BindGroupLayout* CsSetLayout(u32 num_res,
                                   int gds_binding,

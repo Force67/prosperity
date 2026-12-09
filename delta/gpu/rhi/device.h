@@ -6,6 +6,7 @@
 
 #include <type_traits>
 #include "base/arch.h"
+#include "base/atomic.h"
 #include "gpu/rhi/types.h"
 
 #include "base/containers/vector.h"
@@ -197,6 +198,13 @@ class CommandList : public Object {
   virtual void Checkpoint(u64) {}
 };
 
+// A resource's memory, counted against its pool until the device uncounts it.
+struct MemoryCharge {
+  u64 bytes = 0;
+  u8 pool = 0;
+  bool vram = false;
+};
+
 class Device {
  public:
   void Track(Object* object) {
@@ -269,6 +277,16 @@ class Device {
   virtual void QueryMemoryBudget(u64* used, u64* budget) const {
     *used = *budget = 0;
   }
+  void SetMemoryLimits(const MemoryLimits& limits) { limits_ = limits; }
+  const MemoryLimits& memory_limits() const { return limits_; }  // NOLINT
+  // Bytes the device's own resources hold, per pool and in total. Backends
+  // that do not count report zero.
+  MemoryUsage PoolUsage(u32 pool) const {
+    if (pool >= kMemoryPools)
+      return {};
+    return {vram_[pool].load(), system_[pool].load()};
+  }
+  u64 VramHeld() const { return vram_total_.load(); }
 
   virtual u64 Submit(CommandList* const* lists, u32 count) = 0;
   u64 Submit(CommandList* list) { return Submit(&list, 1); }
@@ -290,7 +308,31 @@ class Device {
   virtual void* CaptureHandle() const { return nullptr; }
   virtual void ReportDeviceLoss() {}
 
+ protected:
+  // Adds `bytes` to the charge; the first call fixes its pool and side.
+  void Count(MemoryCharge& charge, u8 pool, bool vram, u64 bytes) {
+    if (!charge.bytes) {
+      charge.pool = pool < kMemoryPools ? pool : 0;
+      charge.vram = vram;
+    }
+    charge.bytes += bytes;
+    (charge.vram ? vram_ : system_)[charge.pool].fetch_add(bytes);
+    if (charge.vram)
+      vram_total_.fetch_add(bytes);
+  }
+  void Uncount(MemoryCharge& charge) {
+    (charge.vram ? vram_ : system_)[charge.pool].fetch_sub(charge.bytes);
+    if (charge.vram)
+      vram_total_.fetch_sub(charge.bytes);
+    charge.bytes = 0;
+  }
+
+  MemoryLimits limits_;
+
  private:
+  base::Atomic<u64> vram_[kMemoryPools];
+  base::Atomic<u64> system_[kMemoryPools];
+  base::Atomic<u64> vram_total_{0};
   mutable base::Mutex objects_mutex_;
   base::Vector<Object*> objects_;
 };

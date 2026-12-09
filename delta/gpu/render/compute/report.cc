@@ -376,6 +376,7 @@ void ReportGpuMemory() {
             g_frame.num, g_cs.ranges.size(), g_cs.range_bytes / kMb,
             dirty / kMb, truth / kMb, cold / kMb, g_cs.free_bytes / kMb,
             g_rts.size(), rt / kMb, rt_parked / kMb, depth / kMb);
+  ReportPoolMemory(g_frame.num);
 }
 
 }  // namespace gpu::render

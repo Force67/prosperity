@@ -1,4 +1,5 @@
 #include "gpu/render/draw/mesh_args.h"
+#include "gpu/render/memory/placement.h"
 
 #include "base/math/value_bounds.h"
 #include "gpu/gcn/gcn_translate.h"
@@ -56,7 +57,7 @@ bool PrepareMeshArgs(rhi::Buffer* source,
     desc.usage =
         rhi::kBufferStorage | rhi::kBufferIndirect | rhi::kBufferCopyDst;
     desc.name = "mesh arguments";
-    g_mesh.ring = Device().CreateBuffer(desc);
+    g_mesh.ring = CreateBuffer(Pool::kStreaming, desc);
     if (!g_mesh.ring || !MeshArgsLayout())
       return false;
     list->FillBuffer(g_mesh.ring, 0, desc.size, 0);

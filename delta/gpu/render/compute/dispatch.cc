@@ -203,9 +203,9 @@ u64 GuestMirror(CsRange& e, u64& bytes) {
     if (e.mirror)
       g_cs.frame_retired.push_back(e.mirror);
     e.mirror_cap = (tiled.size + 0xFFFF) & ~u64(0xFFFF);
-    e.mirror = CreateCsBuffer(
-        e.mirror_cap, rhi::kBufferStorage | rhi::kBufferAddress,
-        SplitVram() ? rhi::MemoryKind::kDevice : rhi::MemoryKind::kReadback);
+    e.mirror =
+        CreateCsBuffer(e.mirror_cap, rhi::kBufferStorage | rhi::kBufferAddress,
+                       Place(Traffic::kGpuWorkingSet));
     e.mirror_seq = 0;
     if (!e.mirror || !e.mirror->address()) {
       Device().Destroy(e.mirror);

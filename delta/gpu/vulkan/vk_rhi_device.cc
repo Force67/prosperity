@@ -27,7 +27,6 @@
 #include "gpu/gpu_perf.h"
 #include "gpu/vulkan/vk_rhi_internal.h"
 #include "gpu/rhi/write_journal.h"
-#include "options/options.h"
 #include "profile/profile.h"
 #include "ui/shader_activity.h"
 
@@ -1043,6 +1042,12 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
   caps_.unified_memory = FindMemoryType(~0u, kUnified) != UINT32_MAX;
+  caps_.rebar = FindRebarMemoryType(~0u) != UINT32_MAX;
+  for (u32 i = 0; i < memory_properties.memoryHeapCount; i++)
+    if (memory_properties.memoryHeaps[i].flags &
+        VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+      caps_.vram_bytes = base::Max<u64>(caps_.vram_bytes,
+                                        memory_properties.memoryHeaps[i].size);
 
   shader_stages_ = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
@@ -1173,17 +1178,12 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
         type = FindMemoryType(mr.memoryTypeBits, kHost);
         break;
       case rhi::MemoryKind::kUploadDevice: {
-        // Host-visible VRAM is capped at a sixteenth of its heap in total, so
-        // the rings never push a title's own resources out of VRAM; past the
-        // cap they live in system RAM.
+        // Host-visible VRAM up to the renderer's cap; past it the buffer
+        // lives in system RAM.
         type = FindRebarMemoryType(mr.memoryTypeBits);
         if (type != UINT32_MAX) {
-          const u64 budget =
-              memory_properties
-                  .memoryHeaps[memory_properties.memoryTypes[type].heapIndex]
-                  .size /
-              16;
-          if (rebar_used_.fetch_add(mr.size) + mr.size > budget ||
+          const u64 cap = limits_.rebar_cap ? limits_.rebar_cap : ~0ull;
+          if (rebar_used_.fetch_add(mr.size) + mr.size > cap ||
               !VramFits(mr.size)) {
             rebar_used_.fetch_sub(mr.size);
             type = UINT32_MAX;
@@ -1290,6 +1290,7 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   if (desc.host_pointer) {
     memory_debug::ChangeImported(desc.size);
   } else {
+    Count(buffer->charge, desc.pool, IsVram(type), ai.allocationSize);
     const auto bucket = desc.memory == rhi::MemoryKind::kReadback
                             ? memory_debug::Bucket::kReadback
                         : desc.memory == rhi::MemoryKind::kDevice
@@ -1402,6 +1403,8 @@ rhi::Texture* VulkanDevice::CreateTexture(const rhi::TextureDesc& desc) {
                          : VK_IMAGE_ASPECT_COLOR_BIT;
   if (desc.name)
     SetName(&*texture, desc.name);
+  Count(texture->charge, desc.pool, IsVram(texture->allocation.type),
+        texture->allocation.size);
   const bool target =
       desc.usage & (rhi::kTextureColorTarget | rhi::kTextureDepthTarget);
   texture->debug_memory.Set(target ? memory_debug::Bucket::kRenderTargets
@@ -1923,11 +1926,13 @@ void VulkanDevice::Destroy(rhi::Object* object) {
       host_memory::ForgetPinned(b->desc().host_pointer, b->desc().size);
     }
     rebar_used_.fetch_sub(b->rebar_bytes);
+    Uncount(b->charge);
     vkDestroyBuffer(dev, b->buffer, nullptr);
     vkFreeMemory(dev, b->memory, nullptr);
     for (VkDeviceMemory block : b->blocks)
       vkFreeMemory(dev, block, nullptr);
   } else if (auto* t = dynamic_cast<VulkanTexture*>(object)) {
+    Uncount(t->charge);
     vkDestroyImage(dev, t->image, nullptr);
     images_.Free(*this, t->allocation);
   } else if (auto* v = dynamic_cast<VulkanView*>(object)) {
@@ -2033,6 +2038,7 @@ bool VulkanDevice::CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
         break;
       }
       b->blocks.push_back(block);
+      Count(b->charge, b->desc().pool, IsVram(b->memory_type), kBlock);
       b->debug_memory.AddBacking(kBlock);
       b->block_used = 0;
     }
@@ -2145,23 +2151,21 @@ void VulkanDevice::QueryMemoryBudget(u64* used, u64* budget) const {
     }
 }
 
-namespace {
-DELTA_OPTION(u32,
-             kVramHeadroomMb,
-             "DELTA_GPU_VRAM_HEADROOM_MB",
-             5120,
-             "VRAM left free for the driver and other processes; past it "
-             "buffers and images go to system memory");
-}  // namespace
-
-// The budget counts every process on the GPU. Running VRAM dry starves the
-// driver's own allocations and can wedge the GPU for the whole machine, so
-// optional VRAM keeps a margin below it.
+// Applies the renderer's limits. The driver's budget counts every process on
+// the GPU; the headroom keeps room for the driver, because running VRAM dry
+// can wedge the GPU for the whole machine.
 bool VulkanDevice::VramFits(u64 bytes) const {
-  const u64 headroom = u64{kVramHeadroomMb} << 20;
+  if (limits_.vram_cap && VramHeld() + bytes > limits_.vram_cap)
+    return false;
   u64 used = 0, budget = 0;
   QueryMemoryBudget(&used, &budget);
-  return !budget || used + bytes + headroom <= budget;
+  return !budget || used + bytes + limits_.vram_headroom <= budget;
+}
+
+bool VulkanDevice::IsVram(u32 memory_type) const {
+  return memory_type < memory_properties.memoryTypeCount &&
+         (memory_properties.memoryTypes[memory_type].propertyFlags &
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 }
 
 u64 VulkanDevice::Submit(rhi::CommandList* const* lists, u32 count) {

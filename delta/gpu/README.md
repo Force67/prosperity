@@ -70,6 +70,7 @@ Behind it, one unit per decision, roughly in dependency order:
 | `guest_format` | every guest encoding -> `rhi` mapping (surface, vertex, blend, topology) |
 | `hash` | key mixing and the guest-memory content fingerprint |
 | `guest_memory_table` | which guest pages are imported as GPU memory |
+| `placement` | the host memory model (unified, discrete with or without resizable BAR), which memory each kind of buffer gets, the VRAM budget the backend applies, and the pool every allocation is counted against (`DELTA_GPU_MEMSTAT` reports them) |
 | `index_upload`, `index_convert` | native index uploads and GPU index widening / quad expansion |
 | `mesh_args` | GPU draw metadata snapshots and mesh workgroup counts |
 | `upload_ring` | how per-draw vertices, indices and constants reach the GPU each frame |

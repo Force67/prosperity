@@ -4,6 +4,7 @@
 
 #include "gpu/render/memory/upload_ring.h"
 #include "base/arch.h"
+#include "gpu/render/memory/placement.h"
 
 #include "gpu/gpu_check.h"
 #include "gpu/render/device.h"
@@ -63,7 +64,7 @@ rhi::Buffer* HostBuffer(
   desc.usage = usage;
   desc.memory = memory;
   desc.name = name;
-  rhi::Buffer* buffer = Device().CreateBuffer(desc);
+  rhi::Buffer* buffer = CreateBuffer(Pool::kStreaming, desc);
   *map = buffer ? buffer->mapped() : nullptr;
   if (buffer && !*map) {
     Device().Destroy(buffer);
@@ -187,7 +188,7 @@ bool EnsureLdsScratch() {
   desc.memory =
       kLdsDump ? rhi::MemoryKind::kReadback : rhi::MemoryKind::kDevice;
   desc.name = "shared lds";
-  g_ring.lds_buf = Device().CreateBuffer(desc);
+  g_ring.lds_buf = CreateBuffer(Pool::kStreaming, desc);
   if (!g_ring.lds_buf)
     return false;
   if (kLdsDump)
@@ -257,7 +258,7 @@ bool EnsureCbufZero() {
   desc.size = kCbufWindow;
   desc.usage = rhi::kBufferUniform | rhi::kBufferStorage | rhi::kBufferCopyDst;
   desc.name = "zero constant buffer";
-  g_ring.ubo_zero = Device().CreateBuffer(desc);
+  g_ring.ubo_zero = CreateBuffer(Pool::kStreaming, desc);
   if (!g_ring.ubo_zero)
     return false;
   EndRegion();
@@ -275,7 +276,7 @@ bool EnsureRawBufferZero() {
   desc.size = kRawBufWindow;
   desc.usage = rhi::kBufferStorage | rhi::kBufferCopyDst;
   desc.name = "zero raw buffer";
-  g_ring.sbo_zero = Device().CreateBuffer(desc);
+  g_ring.sbo_zero = CreateBuffer(Pool::kStreaming, desc);
   if (!g_ring.sbo_zero)
     return false;
   EndRegion();

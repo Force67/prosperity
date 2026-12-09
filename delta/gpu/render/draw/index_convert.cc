@@ -70,7 +70,7 @@ bool ConvertGuestIndices(Renderer& renderer,
     desc.size = kIbRing;
     desc.usage = rhi::kBufferStorage | rhi::kBufferIndex |
                  rhi::kBufferIndirect | rhi::kBufferCopySrc;
-    g_ring.converted_ib = Device().CreateBuffer(desc);
+    g_ring.converted_ib = CreateBuffer(Pool::kStreaming, desc);
   }
   if (!g_ring.converted_ib)
     return false;
@@ -96,7 +96,7 @@ bool ConvertGuestIndices(Renderer& renderer,
       rhi::BufferDesc desc;
       desc.size = (padded + 0x3fffff) & ~u64(0x3fffff);
       desc.usage = rhi::kBufferStorage | rhi::kBufferCopyDst;
-      auto* replacement = Device().CreateBuffer(desc);
+      auto* replacement = CreateBuffer(Pool::kStreaming, desc);
       if (!replacement)
         return false;
       if (g_ring.index_convert_src)

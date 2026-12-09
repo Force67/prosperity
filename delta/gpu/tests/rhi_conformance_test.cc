@@ -220,6 +220,62 @@ TEST_P(RhiConformance, MemoryBucketsBalanceResourcesAndRetainImageBacking) {
 }
 #endif
 
+TEST_P(RhiConformance, PoolUsageBalancesResources) {
+  if (GetParam() != Backend::kVulkan)
+    GTEST_SKIP() << "pool counts currently cover Vulkan";
+  constexpr u8 kPool = 3;
+  const MemoryUsage before = device_->PoolUsage(kPool);
+  const u64 held = device_->VramHeld();
+  TextureDesc td;
+  td.format = Format::kRGBA8Unorm;
+  td.width = td.height = kW;
+  td.usage = kTextureSampled | kTextureCopyDst;
+  td.pool = kPool;
+  Texture* texture = device_->CreateTexture(td);
+  ASSERT_NE(texture, nullptr);
+  BufferDesc bd;
+  bd.size = 1 << 20;
+  bd.usage = kBufferStorage;
+  bd.pool = kPool;
+  Buffer* buffer = device_->CreateBuffer(bd);
+  ASSERT_NE(buffer, nullptr);
+  const MemoryUsage allocated = device_->PoolUsage(kPool);
+  const u64 grown =
+      allocated.vram + allocated.system - before.vram - before.system;
+  EXPECT_GE(grown, bd.size + u64(kW) * kH * 4);
+  EXPECT_EQ(device_->VramHeld() - held, allocated.vram - before.vram);
+  device_->Destroy(buffer);
+  device_->Destroy(texture);
+  const MemoryUsage freed = device_->PoolUsage(kPool);
+  EXPECT_EQ(freed.vram, before.vram);
+  EXPECT_EQ(freed.system, before.system);
+  EXPECT_EQ(device_->VramHeld(), held);
+}
+
+TEST_P(RhiConformance, VramCapSendsBuffersToSystemMemory) {
+  if (GetParam() != Backend::kVulkan)
+    GTEST_SKIP() << "limits currently cover Vulkan";
+  if (device_->caps().unified_memory)
+    GTEST_SKIP() << "unified memory has no system-memory side";
+  constexpr u8 kPool = 4;
+  const MemoryLimits saved = device_->memory_limits();
+  MemoryLimits capped = saved;
+  capped.vram_cap = device_->VramHeld() + 1;
+  device_->SetMemoryLimits(capped);
+  BufferDesc bd;
+  bd.size = 1 << 20;
+  bd.usage = kBufferStorage;
+  bd.pool = kPool;
+  const MemoryUsage before = device_->PoolUsage(kPool);
+  Buffer* buffer = device_->CreateBuffer(bd);
+  device_->SetMemoryLimits(saved);
+  ASSERT_NE(buffer, nullptr);
+  const MemoryUsage after = device_->PoolUsage(kPool);
+  EXPECT_EQ(after.vram, before.vram);
+  EXPECT_GE(after.system - before.system, bd.size);
+  device_->Destroy(buffer);
+}
+
 TEST_P(RhiConformance, ClearByLoadOp) {
   Texture* t = Target();
   TextureView* v = View(t);

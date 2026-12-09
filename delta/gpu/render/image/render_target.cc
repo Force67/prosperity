@@ -5,6 +5,7 @@
 #include "gpu/render/image/render_target.h"
 #include "base/arch.h"
 #include "gpu/gpu_perf.h"
+#include "gpu/render/memory/placement.h"
 #include "guest/session.h"
 
 #include "gpu/guest_memory.h"
@@ -235,7 +236,7 @@ bool CreateRtImage(RTarget& t,
   td.usage |= rhi::kTextureMutableFormat;
   if (depth > 1)
     td.usage |= rhi::kTextureArrayCompatible;
-  t.texture = Device().CreateTexture(td);
+  t.texture = CreateTexture(Pool::kRenderTargets, td);
   if (!t.texture)
     return false;
   rhi::TextureViewDesc vd;
@@ -457,7 +458,7 @@ rhi::BindGroup* SnapshotRT(RTarget& rt) {
     td.height = rt.h;
     td.usage = rhi::kTextureSampled | rhi::kTextureCopyDst;
     td.name = "rt feedback";
-    rt.feedback_texture = Device().CreateTexture(td);
+    rt.feedback_texture = CreateTexture(Pool::kRenderTargets, td);
     if (!rt.feedback_texture)
       return nullptr;
     rt.feedback_view = Device().CreateView(rt.feedback_texture, {});
@@ -509,7 +510,7 @@ bool CreateDepthImage(DepthTarget& t,
   td.layers = layers;
   td.usage = rhi::kTextureDepthTarget | rhi::kTextureSampled |
              rhi::kTextureCopySrc | rhi::kTextureCopyDst;
-  t.texture = Device().CreateTexture(td);
+  t.texture = CreateTexture(Pool::kRenderTargets, td);
   if (!t.texture)
     return false;
   rhi::TextureViewDesc vd;

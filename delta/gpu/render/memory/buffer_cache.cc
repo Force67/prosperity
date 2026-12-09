@@ -2,6 +2,7 @@
  * PS4Delta : PS4/PS5 emulation and research project
  */
 #include "gpu/render/memory/buffer_cache.h"
+#include "gpu/render/memory/placement.h"
 #include "guest/session.h"
 #include "memory_debug/memory_debug.h"
 
@@ -106,7 +107,7 @@ bool Allocate(u64 bytes, u32& block_index, u64& offset) {
   desc.memory = rhi::MemoryKind::kUploadDevice;
   desc.name = "guest buffer cache";
   Block block;
-  block.buffer = Device().CreateBuffer(desc);
+  block.buffer = CreateBuffer(Pool::kBufferCache, desc);
   block.map = block.buffer ? static_cast<u8*>(block.buffer->mapped()) : nullptr;
   if (!block.map) {
     if (block.buffer)

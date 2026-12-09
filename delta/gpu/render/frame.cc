@@ -6,6 +6,7 @@
 #include "base/arch.h"
 #include "gpu/render/image/bindless.h"
 #include "gpu/render/memory/buffer_cache.h"
+#include "gpu/render/memory/placement.h"
 #include "gpu/write_tracker.h"
 #include "guest/session.h"
 
@@ -318,7 +319,7 @@ void EnsureReadback(u32 w, u32 h, rhi::Format fmt) {
   desc.usage = rhi::kBufferCopyDst;
   desc.memory = rhi::MemoryKind::kReadback;
   desc.name = "frame readback";
-  g_frame.readback = Device().CreateBuffer(desc);
+  g_frame.readback = CreateBuffer(Pool::kOther, desc);
   g_frame.readback_size = g_frame.readback ? need : 0;
   g_frame.readback_map =
       g_frame.readback ? g_frame.readback->mapped() : nullptr;
@@ -339,7 +340,7 @@ rhi::Texture* PresentConvertTarget(u32 w, u32 h) {
   desc.height = h;
   desc.usage = rhi::kTextureCopySrc | rhi::kTextureCopyDst;
   desc.name = "present convert";
-  image = Device().CreateTexture(desc);
+  image = CreateTexture(Pool::kRenderTargets, desc);
   image_w = image ? w : 0;
   image_h = image ? h : 0;
   return image;
@@ -374,7 +375,7 @@ bool EnsureSharedImage(FrameSlot& slot, u32 w, u32 h, rhi::Format fmt) {
   desc.usage =
       rhi::kTextureCopySrc | rhi::kTextureCopyDst | rhi::kTextureExportable;
   desc.name = "present shared";
-  slot.shared = Device().CreateTexture(desc);
+  slot.shared = CreateTexture(Pool::kRenderTargets, desc);
   if (!slot.shared)
     return false;
   slot.shared_fd = Device().ExportFd(slot.shared, &slot.shared_bytes);

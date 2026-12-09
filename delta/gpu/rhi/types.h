@@ -132,12 +132,32 @@ enum BufferUsage : u32 {
   kBufferPredicate = 1u << 8,
 };
 
+// The renderer's accounting pools. The rhi only counts bytes per pool.
+constexpr u32 kMemoryPools = 16;
+
+struct MemoryUsage {
+  u64 vram = 0;
+  u64 system = 0;
+};
+
+// How much VRAM the backend may hand out. The renderer sets the values; the
+// backend only applies them when it chooses a memory type.
+struct MemoryLimits {
+  // VRAM kept free below the driver's budget, which counts every process.
+  u64 vram_headroom = 0;
+  // The most VRAM this device's own resources may hold; 0 for no cap.
+  u64 vram_cap = 0;
+  // The most CPU-writable VRAM (resizable BAR); 0 for no cap.
+  u64 rebar_cap = 0;
+};
+
 struct BufferDesc {
   u64 size = 0;
   u32 usage = 0;
   MemoryKind memory = MemoryKind::kDevice;
   void* host_pointer = nullptr;
   bool sparse = false;
+  u8 pool = 0;
   const char* name = nullptr;
 };
 
@@ -164,6 +184,7 @@ struct TextureDesc {
   u32 layers = 1;
   u32 mips = 1;
   u32 usage = 0;
+  u8 pool = 0;
   const char* name = nullptr;
 };
 
@@ -546,6 +567,10 @@ struct Caps {
   // BaseVertex/BaseInstance in vertex shaders (shaderDrawParameters).
   bool draw_parameters = false;
   bool unified_memory = false;
+  // The CPU can write all of VRAM through a resizable BAR.
+  bool rebar = false;
+  // The largest device-local heap.
+  u64 vram_bytes = 0;
   bool debug_labels = false;
   bool timestamps = false;
   double timestamp_period_ns = 1.0;

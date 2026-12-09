@@ -142,14 +142,14 @@ const TileTable* GetTileTable(const gcn::TextureLayout32& tiled,
   t.expanded = expanded;
   t.bytes = table.size() * 4;
   t.buf = CreateCsBuffer(t.bytes, rhi::kBufferStorage,
-                         rhi::MemoryKind::kUploadDevice);
+                         rhi::MemoryKind::kUploadDevice, Pool::kComputeScratch);
   if (t.buf && !t.buf->mapped()) {
     Device().Destroy(t.buf);
     t.buf = nullptr;
   }
   if (!t.buf) {
-    t.buf =
-        CreateCsBuffer(t.bytes, rhi::kBufferStorage, rhi::MemoryKind::kUpload);
+    t.buf = CreateCsBuffer(t.bytes, rhi::kBufferStorage,
+                           rhi::MemoryKind::kUpload, Pool::kComputeScratch);
     if (t.buf && t.buf->mapped())
       BASE_LOGI("csgpu", "tiling table {} bytes uses host memory", t.bytes);
   }
@@ -248,8 +248,8 @@ void StampView(rhi::Buffer* view,
 rhi::Buffer* AcquireScratch(u64 bytes) {
   // Unified memory affords a pool that keeps the frame's image views alive;
   // VRAM on a discrete GPU is scarcer.
-  const bool roomy = !SplitVram();
-  const u64 budget = roomy ? 2048ull << 20 : 512ull << 20;
+  const bool roomy = !SplitsMemory();
+  const u64 budget = DefaultPoolBytes(Pool::kComputeScratch);
   const size_t max_count = roomy ? 96 : 24;
   const auto pick = [&](bool views) {
     int best = -1;
@@ -298,7 +298,7 @@ rhi::Buffer* AcquireScratch(u64 bytes) {
   }
   s.buf = CreateCsBuffer(
       s.cap, rhi::kBufferStorage | rhi::kBufferCopySrc | rhi::kBufferCopyDst,
-      SplitVram() ? rhi::MemoryKind::kDevice : rhi::MemoryKind::kReadback);
+      Place(Traffic::kGpuWorkingSet), Pool::kComputeScratch);
   if (!s.buf)
     return nullptr;
   s.owner = g_cs.scratch_owner;
@@ -420,10 +420,10 @@ bool StageBcImageOnGpu(const ComputeInfo::Res& res,
     desc.usage = rhi::kTextureCopySrc | rhi::kTextureCopyDst;
     desc.format = block_format;
     desc.name = "cs bc blocks";
-    im.block = Device().CreateTexture(desc);
+    im.block = CreateTexture(Pool::kComputeScratch, desc);
     desc.format = plain_format;
     desc.name = "cs bc decoded";
-    im.plain = Device().CreateTexture(desc);
+    im.plain = CreateTexture(Pool::kComputeScratch, desc);
     if (!im.block || !im.plain)
       return false;
   }
@@ -534,7 +534,7 @@ bool ConvertGfx10Image(const gcn::TextureLayout32& tiled,
     desc.size = size;
     desc.usage = usage;
     desc.memory = memory;
-    return Device().CreateBuffer(desc);
+    return CreateBuffer(Pool::kComputeScratch, desc);
   };
   constexpr u32 kStorage =
       rhi::kBufferStorage | rhi::kBufferCopySrc | rhi::kBufferCopyDst;
