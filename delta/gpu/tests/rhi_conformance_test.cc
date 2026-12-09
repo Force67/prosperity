@@ -1,9 +1,12 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/mman.h>
+
 #include <cmath>
 #include <cstring>
 
+#include "base/algorithm.h"
 #include "base/arch.h"
 #include "base/containers/map.h"
 #include "base/containers/vector.h"
@@ -342,6 +345,60 @@ TEST_P(RhiConformance, SparseDecommitReusesPagesAndFreesEmptyBlocks) {
   EXPECT_EQ(held() - empty, kBlock);
   check(5, 0, 0);
   list_->End();
+}
+
+TEST_P(RhiConformance, PlacedBufferKeepsBytesAndSharesThemWithTheGpu) {
+  if (!device_->caps().placed_buffer)
+    GTEST_SKIP() << "placed buffers unsupported";
+  const u64 align = base::Max<u64>(device_->caps().placed_alignment, 64 << 10);
+  const u64 size = base::Max<u64>(align, 1 << 20);
+  u8* const raw = static_cast<u8*>(mmap(nullptr, size + align,
+                                        PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(raw, MAP_FAILED);
+  u8* const at = reinterpret_cast<u8*>(
+      (reinterpret_cast<u64>(raw) + align - 1) & ~(align - 1));
+  u32* const words = reinterpret_cast<u32*>(at);
+  for (u32 i = 0; i < size / 4; i++)
+    words[i] = i * 3 + 1;
+  BufferDesc bd;
+  bd.size = size;
+  bd.usage = kBufferStorage | kBufferCopySrc | kBufferCopyDst;
+  bd.memory = MemoryKind::kUploadDevice;
+  bd.place_at = at;
+  Buffer* buf = device_->CreateBuffer(bd);
+  if (!buf) {
+    munmap(raw, size + align);
+    GTEST_SKIP() << "the driver cannot map its memory at an address";
+  }
+  EXPECT_EQ(buf->mapped(), at);
+  EXPECT_EQ(words[5], 16u);
+  EXPECT_EQ(words[size / 4 - 1], (size / 4 - 1) * 3 + 1);
+  // The CPU's writes reach the GPU and the GPU's reach the CPU, through the
+  // same address.
+  words[1] = 0xABCD1234u;
+  Buffer* rb = Readback(16);
+  list_->Begin();
+  list_->CopyBuffer(rb, 0, buf, 0, 16);
+  list_->FillBuffer(buf, 64, 16, 0x55AA55AAu);
+  list_->Barrier(kAccessCopyWrite, kAccessHostRead);
+  Submit();
+  list_->End();
+  const u32* out = reinterpret_cast<const u32*>(rb->mapped());
+  EXPECT_EQ(out[0], 1u);
+  EXPECT_EQ(out[1], 0xABCD1234u);
+  EXPECT_EQ(out[3], 10u);
+  EXPECT_EQ(words[16], 0x55AA55AAu);
+  EXPECT_EQ(words[19], 0x55AA55AAu);
+  EXPECT_EQ(words[20], 61u);
+  device_->Destroy(buf);
+  // The range stays reserved for the caller to map over.
+  void* probe = mmap(at, align, PROT_READ,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  EXPECT_EQ(probe, MAP_FAILED);
+  if (probe != MAP_FAILED)
+    munmap(probe, align);
+  munmap(raw, size + align);
 }
 
 TEST_P(RhiConformance, ClearByLoadOp) {

@@ -76,6 +76,9 @@ class VulkanBuffer final : public rhi::Buffer {
   base::Vector<SparseBlock> blocks;
   u32 memory_type = 0;
   u64 rebar_bytes = 0;
+  // Where place_at mapped the memory, and whether the driver placed it.
+  void* placed_at = nullptr;
+  bool placed_by_driver = false;
   rhi::MemoryCharge charge;
   [[no_unique_address]] memory_debug::Record debug_memory;
   void SetMapped(u8* p) { mapped_ = p; }
@@ -403,6 +406,11 @@ class VulkanDevice final : public rhi::Device {
   base::Mutex side_mutex_;
   base::Atomic<u64> rebar_used_{0};
   bool memory_budget_ = false;
+  // VK_EXT_map_memory_placed, with VK_MEMORY_UNMAP_RESERVE_BIT_EXT.
+  bool map_placed_ = false;
+  bool unmap_reserve_ = false;
+  bool PlaceMemory(VulkanBuffer* b, void* address, u64 bytes);
+  void UnplaceMemory(VulkanBuffer* b);
   // The driver's budget as of fits_ns_, for VramFits; refreshed every 1 ms.
   mutable base::Mutex fits_mutex_;
   mutable u64 fits_ns_ = 0, fits_used_ = 0, fits_budget_ = 0, fits_held_ = 0;

@@ -159,6 +159,13 @@ struct BufferDesc {
   u32 usage = 0;
   MemoryKind memory = MemoryKind::kDevice;
   void* host_pointer = nullptr;
+  // With MemoryKind::kUploadDevice and Caps::placed_buffer: map the buffer's
+  // memory at this address (aligned to Caps::placed_alignment, as is `size`),
+  // replacing what is mapped there and keeping its bytes. The caller keeps
+  // other threads off the range meanwhile. Destroying the buffer leaves the
+  // range reserved and inaccessible, for the caller to map its own memory
+  // over again.
+  void* place_at = nullptr;
   bool sparse = false;
   u8 pool = 0;
   const char* name = nullptr;
@@ -561,6 +568,10 @@ struct Caps {
   u64 sparse_page = 0;
   bool copy_after = false;
   bool memory_export = false;
+  // BufferDesc::place_at works: through VK_EXT_map_memory_placed, or by
+  // mapping exported memory over the address.
+  bool placed_buffer = false;
+  u64 placed_alignment = 0;
   bool conditional = false;
   u8 device_uuid[16] = {};
   bool texture_blit = true;

@@ -9,6 +9,7 @@
 #include "guest/session.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <cstdlib>
 #include "base/logging.h"
@@ -797,6 +798,29 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   caps_.host_import = want_ext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
   caps_.memory_export = want_ext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
   memory_budget_ = want_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+  VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
+  map_placed_ = unmap_reserve_ = false;
+  // A dma-buf maps from its first byte; an opaque fd may not (lavapipe's
+  // has a header).
+  const bool dma_buf =
+      caps_.memory_export &&
+      want_ext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+  if (HasExtension(exts, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME) &&
+      HasExtension(exts, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME)) {
+    VkPhysicalDeviceFeatures2 query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    query.pNext = &placed;
+    vkGetPhysicalDeviceFeatures2(phys, &query);
+    if (placed.memoryMapPlaced && placed.memoryMapRangePlaced) {
+      want_ext(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
+      want_ext(VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME);
+      placed.pNext = f13.pNext;
+      f13.pNext = &placed;
+      map_placed_ = true;
+      unmap_reserve_ = placed.memoryUnmapReserve;
+    }
+  }
   VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
   if (want_ext(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME)) {
@@ -959,6 +983,23 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
     caps_.conditional = cmd_begin_conditional && cmd_end_conditional;
   }
   caps_.memory_export = get_memory_fd != nullptr;
+  // Without the extension, an exported dma-buf is mapped over the address
+  // instead (Mesa drivers; NVIDIA's exports cannot be mapped).
+  bool dma_buf_buffers = false;
+  if (dma_buf && caps_.memory_export) {
+    VkPhysicalDeviceExternalBufferInfo query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+    query.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    query.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkExternalBufferProperties props{
+        VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    vkGetPhysicalDeviceExternalBufferProperties(phys, &query, &props);
+    dma_buf_buffers = props.externalMemoryProperties.externalMemoryFeatures &
+                      VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+  }
+  caps_.placed_buffer = map_placed_ || dma_buf_buffers;
   if (!cmd_begin_rendering) {
     BASE_LOGI("gpuvk", "no dynamic rendering");
     return false;
@@ -1025,10 +1066,20 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   VkPhysicalDeviceIDProperties id{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
   id.pNext = &subgroup;
+  VkPhysicalDeviceMapMemoryPlacedPropertiesEXT placed_props{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
+  if (map_placed_) {
+    placed_props.pNext = id.pNext;
+    id.pNext = &placed_props;
+  }
   VkPhysicalDeviceProperties2 props2{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
   props2.pNext = &id;
   vkGetPhysicalDeviceProperties2(phys, &props2);
+  caps_.placed_alignment =
+      map_placed_ ? base::Max<u64>(placed_props.minPlacedMemoryMapAlignment,
+                                   sysconf(_SC_PAGESIZE))
+                  : static_cast<u64>(sysconf(_SC_PAGESIZE));
   std::memcpy(caps_.device_uuid, id.deviceUUID, VK_UUID_SIZE);
   const VkPhysicalDeviceLimits& lim = props2.properties.limits;
   device_name_ = props2.properties.deviceName;
@@ -1117,6 +1168,16 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
     bi.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
                VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
   }
+  // Without the driver placing it, the memory is exported and the export
+  // mapped over the address.
+  const bool place_by_fd = desc.place_at && !map_placed_;
+  if (desc.place_at) {
+    const u64 align = caps_.placed_alignment;
+    if (!caps_.placed_buffer || desc.memory != rhi::MemoryKind::kUploadDevice ||
+        desc.host_pointer || desc.sparse || !align || !desc.size ||
+        (reinterpret_cast<u64>(desc.place_at) | desc.size) & (align - 1))
+      return nullptr;
+  }
   if (desc.usage & rhi::kBufferVertex)
     bi.usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
   if (desc.usage & rhi::kBufferIndex)
@@ -1139,6 +1200,10 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
     bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   VkExternalMemoryBufferCreateInfo ext{
       VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+  if (place_by_fd) {
+    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    bi.pNext = &ext;
+  }
   if (desc.host_pointer) {
     if (!caps_.host_import)
       return nullptr;
@@ -1179,6 +1244,13 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
   }
   VkImportMemoryHostPointerInfoEXT import{
       VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+  VkExportMemoryAllocateInfo exported{
+      VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+  if (place_by_fd) {
+    exported.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    exported.pNext = ai.pNext;
+    ai.pNext = &exported;
+  }
   u32 type = UINT32_MAX;
   // The limits refused VRAM for this buffer.
   bool refused = false;
@@ -1323,7 +1395,18 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
                 "budget spent", desc.name ? desc.name : "upload buffer",
                 desc.size >> 20);
   }
-  if (desc.host_pointer) {
+  if (desc.place_at) {
+    if (!PlaceMemory(&*buffer, desc.place_at, desc.size)) {
+      static int n = 0;
+      if (n++ < 4)
+        BASE_LOGI("gpuvk", "placing {:#x} bytes at {:p} failed", desc.size,
+                  desc.place_at);
+      vkFreeMemory(dev, buffer->memory, nullptr);
+      vkDestroyBuffer(dev, buffer->buffer, nullptr);
+      rebar_used_.fetch_sub(buffer->rebar_bytes);
+      return nullptr;
+    }
+  } else if (desc.host_pointer) {
     buffer->SetMapped(static_cast<u8*>(desc.host_pointer));
     host_memory::NotePinned(desc.host_pointer, desc.size);
   } else if (desc.memory != rhi::MemoryKind::kDevice) {
@@ -1353,6 +1436,84 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
     buffer->debug_memory.Set(bucket, desc.size, ai.allocationSize);
   }
   return gpu::rhi::Release(buffer, this);
+}
+
+// Maps the buffer's memory at `address` in place of what is mapped there,
+// copying those bytes in first.
+bool VulkanDevice::PlaceMemory(VulkanBuffer* b, void* address, u64 bytes) {
+  VkDevice dev = native.device;
+  if (map_placed_) {
+    const auto map2 = reinterpret_cast<PFN_vkMapMemory2KHR>(
+        vkGetDeviceProcAddr(dev, "vkMapMemory2KHR"));
+    void* staging = nullptr;
+    if (!map2 ||
+        vkMapMemory(dev, b->memory, 0, bytes, 0, &staging) != VK_SUCCESS)
+      return false;
+    std::memcpy(staging, address, bytes);
+    vkUnmapMemory(dev, b->memory);
+    VkMemoryMapPlacedInfoEXT placed{
+        VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT};
+    placed.pPlacedAddress = address;
+    VkMemoryMapInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR};
+    info.pNext = &placed;
+    info.flags = VK_MEMORY_MAP_PLACED_BIT_EXT;
+    info.memory = b->memory;
+    info.size = bytes;
+    void* mapped = nullptr;
+    if (map2(dev, &info, &mapped) != VK_SUCCESS || mapped != address)
+      return false;
+    b->placed_by_driver = true;
+  } else {
+    VkMemoryGetFdInfoKHR fd_info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    fd_info.memory = b->memory;
+    fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    int fd = -1;
+    if (!get_memory_fd || get_memory_fd(dev, &fd_info, &fd) != VK_SUCCESS)
+      return false;
+    void* staging =
+        mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (staging == MAP_FAILED)
+      return false;
+    std::memcpy(staging, address, bytes);
+    // Moves the new mapping over the old one in one step.
+    if (mremap(staging, bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED,
+               address) == MAP_FAILED) {
+      munmap(staging, bytes);
+      return false;
+    }
+  }
+  b->placed_at = address;
+  b->SetMapped(static_cast<u8*>(address));
+  return true;
+}
+
+// Leaves the range reserved, so nothing else maps there before the owner
+// maps its memory back.
+void VulkanDevice::UnplaceMemory(VulkanBuffer* b) {
+  VkDevice dev = native.device;
+  void* const at = b->placed_at;
+  const u64 bytes = b->desc().size;
+  b->placed_at = nullptr;
+  if (b->placed_by_driver && unmap_reserve_) {
+    const auto unmap2 = reinterpret_cast<PFN_vkUnmapMemory2KHR>(
+        vkGetDeviceProcAddr(dev, "vkUnmapMemory2KHR"));
+    VkMemoryUnmapInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR};
+    info.flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
+    info.memory = b->memory;
+    if (unmap2 && unmap2(dev, &info) == VK_SUCCESS)
+      return;
+  }
+  constexpr int kReserve = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+  if (b->placed_by_driver) {
+    vkUnmapMemory(dev, b->memory);
+    if (mmap(at, bytes, PROT_NONE, kReserve | MAP_FIXED_NOREPLACE, -1, 0) ==
+        MAP_FAILED)
+      BASE_LOGI("gpuvk", "placed range {:p} taken before it was reserved", at);
+    return;
+  }
+  // Replaces the export's mapping in one step.
+  mmap(at, bytes, PROT_NONE, kReserve | MAP_FIXED, -1, 0);
 }
 
 bool VulkanDevice::AllocateExported(VkImage image, Allocation& out) {
@@ -1983,6 +2144,8 @@ void VulkanDevice::Destroy(rhi::Object* object) {
     }
     rebar_used_.fetch_sub(b->rebar_bytes);
     Uncount(b->charge);
+    if (b->placed_at)
+      UnplaceMemory(b);
     vkDestroyBuffer(dev, b->buffer, nullptr);
     vkFreeMemory(dev, b->memory, nullptr);
     for (const VulkanBuffer::SparseBlock& block : b->blocks)
