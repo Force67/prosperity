@@ -2,8 +2,24 @@
 #include "base/containers/vector.h"
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/spirv/translator.h"
+#include "gpu/guest_memory.h"
 
 namespace gpu::gcn {
+u32 ReadableDwords(u64 address, u32 max_dwords) {
+  constexpr u64 kPage = 4096;
+  const u64 want = static_cast<u64>(max_dwords) * 4;
+  u64 bytes = 0;
+  while (bytes < want) {
+    const u64 at = address + bytes;
+    const u64 to_page_end = kPage - (at & (kPage - 1));
+    const u64 chunk = want - bytes < to_page_end ? want - bytes : to_page_end;
+    if (!IsReadableRangeCached(at, chunk))
+      break;
+    bytes += chunk;
+  }
+  return static_cast<u32>(bytes / 4);
+}
+
 namespace {
 Id Wide(Translator& t, Id value) {
   return t.m.Emit(spv::Op::OpUConvert, t.m.TypeInt(64, false), {value});

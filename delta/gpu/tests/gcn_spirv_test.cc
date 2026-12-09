@@ -11,6 +11,7 @@
 #include "gpu/ps5/rdna/rdna_decode.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
 #include "gpu/ps5/rdna/rdna_translate.h"
+#include "host_memory/host_memory.h"
 
 namespace {
 
@@ -116,6 +117,44 @@ base::Vector<u32> RecompileVs(base::Vector<u32> code) {
                            .ps_user_data = user_data});
   EXPECT_TRUE(r.ok);
   return r.vs_spirv;
+}
+
+// A fetch shader is a few dwords, but the parser decodes up to 256. One that
+// ends a mapping must still parse, and must not read past the mapping.
+TEST(GcnSpirv, FetchShaderAtTheEndOfAMappingStillParses) {
+  constexpr u64 kBytes = 65536;
+  auto* memory = static_cast<u32*>(
+      host_memory::AllocMem(reinterpret_cast<void*>(0x1260000000ull), kBytes,
+                            host_memory::PageProtection::kW,
+                            host_memory::AllocationType::kReservecommit));
+  ASSERT_NE(memory, nullptr);
+  u32* fetch = memory + kBytes / 4 - 16;
+  const u32 fetch_code[] = {
+      0xC0840300,  // s_load_dwordx4 s[8:11], s[2:3], 0
+      0xE00C2000,  // buffer_load_format_xyzw v[4:7], v0, s[8:11], 0 idxen
+      0x80020400,
+      0xBE802000,  // s_setpc_b64 s[0:1]
+  };
+  for (u32 i = 0; i < 4; i++)
+    fetch[i] = fetch_code[i];
+  base::Vector<u32> vs = {
+      0xBE802100,  // s_swappc_b64 s[0:1], s[0:1]
+      0xF80008CF,
+      0x07060504,  // exp pos0 v4, v5, v6, v7 done
+      kEndPgm,
+  };
+  vs.resize(4096);
+  const u64 address = reinterpret_cast<u64>(fetch);
+  const u32 user_data[16] = {u32(address), u32(address >> 32)};
+  const gpu::gcn::Recompiled r =
+      gpu::gcn::Recompile({.vs_code = vs.data(),
+                           .ps_code = nullptr,
+                           .vs_user_data = user_data,
+                           .ps_user_data = user_data});
+  ASSERT_EQ(r.attrs.size(), 1u);
+  EXPECT_EQ(r.attrs[0].num_comps, 4u);
+  EXPECT_EQ(r.attrs[0].table_sgpr, 2u);
+  host_memory::FreeMem(memory, kBytes);
 }
 
 constexpr u32 kOpLoopMerge = 246, kOpSelectionMerge = 247, kOpSwitch = 251;

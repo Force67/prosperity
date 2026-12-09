@@ -752,10 +752,12 @@ struct FetchAttr {
 
 base::Vector<FetchAttr> ParseFetch(u64 fetch_addr) {
   base::Vector<FetchAttr> out;
-  if (!InGuest(fetch_addr))
+  // Decode reads `dwords` whatever the fetch shader's length.
+  const u32 dwords = InGuest(fetch_addr) ? ReadableDwords(fetch_addr, 256) : 0;
+  if (!dwords)
     return out;
   const auto* code = reinterpret_cast<const u32*>(fetch_addr);
-  const Program program = Decode(code, 256);
+  const Program program = Decode(code, dwords);
   struct Load {
     u32 table_sgpr, dword_off;
   };

@@ -30,6 +30,9 @@ constexpr u64 kGuestHi = 0x20000000000ull;
 inline bool InGuest(u64 a) {
   return a >= kGuestLo && a < kGuestHi;
 }
+// How many of the `max_dwords` at `address` can be read, page by page: a
+// short shader near the end of a mapping is still decodable.
+u32 ReadableDwords(u64 address, u32 max_dwords);
 
 void WarnUnsupported(const char* enc, u32 op, u32 w0 = 0, u32 w1 = 0);
 void NoteApproximated(const char* enc, u32 op);

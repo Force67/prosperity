@@ -3041,12 +3041,13 @@ base::Vector<FetchAttr> ParseFetchInsts(const Program& insts) {
 }
 
 base::Vector<FetchAttr> ParseFetch(u64 fetch_addr) {
-  constexpr u64 kMaxFetchBytes = 256 * sizeof(u32);
-  if (!gpu::gcn::InGuest(fetch_addr) ||
-      !gpu::IsReadableRangeCached(fetch_addr, kMaxFetchBytes))
+  const u32 dwords = gpu::gcn::InGuest(fetch_addr)
+                         ? gpu::gcn::ReadableDwords(fetch_addr, 256)
+                         : 0;
+  if (!dwords)
     return {};
   const auto* code = reinterpret_cast<const u32*>(fetch_addr);
-  base::Vector<FetchAttr> attrs = ParseFetchInsts(Decode(code, 256));
+  base::Vector<FetchAttr> attrs = ParseFetchInsts(Decode(code, dwords));
   for (FetchAttr& attr : attrs)
     attr.pc = ~0u;
   return attrs;
