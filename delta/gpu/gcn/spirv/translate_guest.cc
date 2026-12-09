@@ -59,6 +59,7 @@ void DeclareGuestMemory(Translator& t,
       wide, t.m.TypeFunction(wide, {wide, t.t_u, t.t_u}), {wide, t.t_u, t.t_u},
       &args, spv::FunctionControlMask::DontInline);
   t.m.Name(sc.cs_guest_translate, "translate_guest_address");
+  sc.cs_guest_cached = sc.cs_guest_translate;
   const Id function_ptr = t.m.TypePointer(spv::StorageClass::Function, t.t_u);
   const Id lo = t.m.Emit(spv::Op::OpVariable, function_ptr,
                          {static_cast<u32>(spv::StorageClass::Function)});
@@ -383,7 +384,7 @@ Id CsGuestAddress(Translator& t,
   if (sc.direct && !write)
     sc.r->direct_reads = true;
   const Id wide = t.m.TypeInt(64, false);
-  if (write || !sc.cs_guest_lo)
+  if (write || sc.cs_guest_translate != sc.cs_guest_cached)
     return t.m.Emit(spv::Op::OpFunctionCall, wide,
                     {sc.cs_guest_translate, address, bytes, t.U32(write)});
   // Writes always search: the search also marks the window written.
