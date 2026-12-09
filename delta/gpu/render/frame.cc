@@ -206,8 +206,12 @@ void CollectPassTimes(FrameSlot& slot) {
     }
   }
   slot.pass_marks.clear();
-  if (!(kPassProf || kDrawProf) || ++g_pass_frames < 120)
+  // Every 120 frames, or every 20 s when frames are slow.
+  static u64 last_report = NowNs();
+  if (!(kPassProf || kDrawProf) ||
+      (++g_pass_frames < 120 && NowNs() - last_report < 20'000'000'000ull))
     return;
+  last_report = NowNs();
   base::Vector<base::Pair<u64, PassTotal>> sorted;
   for (const auto& [target, pass] : g_pass_totals)
     sorted.push_back({target, pass});
