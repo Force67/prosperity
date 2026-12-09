@@ -30,7 +30,8 @@ points in `render/renderer.h`; nothing above `rhi/` names a graphics API type.
 
 SPIR-V is the shader IR throughout: the recompiler emits it, Vulkan consumes
 it, and the other backends lower it (SPIRV-Cross) when a pipeline is created.
-`DELTA_GPU_BACKEND` (`vulkan`, `opengl`, `d3d12`) picks the backend at start.
+`DELTA_GPU_BACKEND` (`vulkan`, `opengl`, `d3d12`) picks the backend at start;
+a backend that is not built falls back to Vulkan.
 
 The public surface is `render/` plus the two `cmd_processor.h` entry headers the
 HLE submit paths call (`gpu/ps4/cmd_processor.h`, `gpu/ps5/cmd_processor.h`).
@@ -185,8 +186,8 @@ backend can do; the renderer checks it rather than the backend.
 
 ## opengl/
 
-An `rhi::Device` on desktop GL 4.6 core, built when libepoxy and glvnd's
-libEGL are found (`DELTA_GPU_OPENGL`).
+An `rhi::Device` on desktop GL 4.6 core. Opt-in: configure with
+`-DDELTA_GPU_OPENGL=ON` (needs libepoxy and glvnd's libEGL).
 
 - Threads: a render thread owns the context that replays command lists and
   the objects GL does not share (framebuffers, vertex arrays, queries); a

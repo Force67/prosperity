@@ -25,8 +25,8 @@ Keep the Nix shell open when running the binary.
 
 CI builds natively on Ubuntu 24.04 with GCC 14 and Ubuntu's development packages.
 GCC 13 miscompiles the packed buffer format conversion at release optimization.
-SDL3 3.4.2 is built from a pinned commit and linked statically. Vulkan and OpenGL
-are enabled; D3D12 is disabled. The FFmpeg video decoder uses Ubuntu's FFmpeg
+SDL3 3.4.2 is built from a pinned commit and linked statically. Vulkan is enabled;
+OpenGL and D3D12 are disabled. The FFmpeg video decoder uses Ubuntu's FFmpeg
 packages.
 
 Every successful build produces a `prosperity-ubuntu-24.04-amd64` artifact with a
@@ -40,7 +40,8 @@ Nix remains available for local development.
 
 Install a C++20 compiler, CMake 3.20+, Ninja, pkg-config, and development
 packages for Vulkan, SDL3, shaderc, and FFmpeg.
-OpenGL/EGL + libepoxy and vkd3d + DXC enable optional graphics backends.
+vkd3d + DXC enable the D3D12 backend. The OpenGL backend is opt-in:
+`-DDELTA_GPU_OPENGL=ON` with OpenGL/EGL and libepoxy installed.
 
 Use the same CMake commands above. If a dependency is hard to obtain on your
 distro, use the Nix shell.

@@ -7,20 +7,23 @@
 # default include/link paths (CMake's FindVulkan doesn't locate them), so link
 # the plain `vulkan` library instead of going through find_package.
 
-# Optional OpenGL 4.6 rhi backend (opengl/): headless EGL contexts, entry
-# points through libepoxy, SPIR-V lowered to GLSL by the vendored SPIRV-Cross.
+# Opt-in OpenGL 4.6 rhi backend (opengl/): headless EGL contexts, entry points
+# through libepoxy, SPIR-V lowered to GLSL by the vendored SPIRV-Cross.
 # libEGL/libOpenGL are linked so that epoxy's dlopen finds glvnd's dispatch.
-set(_delta_gl_default OFF)
-if(NOT ANDROID)
-  find_package(OpenGL QUIET COMPONENTS OpenGL EGL)
+# Off by default: Vulkan is the product backend, and GL lacks mesh draws,
+# checkpoints, sparse binding and the pipeline cache.
+option(DELTA_GPU_OPENGL "Build the opt-in OpenGL 4.6 rhi backend" OFF)
+if(DELTA_GPU_OPENGL)
+  if(ANDROID)
+    message(FATAL_ERROR "DELTA_GPU_OPENGL is not supported on Android")
+  endif()
+  find_package(OpenGL REQUIRED COMPONENTS OpenGL EGL)
   find_path(EPOXY_INCLUDE_DIR epoxy/gl.h)
   find_library(EPOXY_LIBRARY epoxy)
-  if(OpenGL_OpenGL_FOUND AND OpenGL_EGL_FOUND AND EPOXY_INCLUDE_DIR AND
-     EPOXY_LIBRARY)
-    set(_delta_gl_default ON)
+  if(NOT EPOXY_INCLUDE_DIR OR NOT EPOXY_LIBRARY)
+    message(FATAL_ERROR "DELTA_GPU_OPENGL needs libepoxy")
   endif()
 endif()
-option(DELTA_GPU_OPENGL "Build the OpenGL 4.6 rhi backend" ${_delta_gl_default})
 
 # The D3D12 rhi backend (d3d12/): Windows D3D12, or on Linux vkd3d's
 # D3D12-over-Vulkan with the same headers. SPIR-V is lowered to HLSL with the
