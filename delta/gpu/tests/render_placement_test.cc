@@ -2,7 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
+
 #include "gpu/render/frame.h"
+#include "gpu/render/image/render_target.h"
 #include "gpu/render/renderer.h"
 #include "options/options.h"
 
@@ -271,6 +274,103 @@ TEST(Placement, SpilledResourcesMoveBackOnceVramFrees) {
   EXPECT_TRUE(rebuilt->in_vram());
   device.Destroy(rebuilt);
   device.Destroy(spilled);
+}
+
+TEST(Placement, SpilledTargetsMoveBackWithTheirPixels) {
+  options::Init();
+  Renderer& renderer = DefaultRenderer();
+  if (!Init(renderer))
+    GTEST_SKIP() << "A graphics device is required";
+  rhi::Device& device = Device();
+  if (!device.caps().memory_accounting || !SplitsMemory())
+    GTEST_SKIP() << "needs split memory, real or emulated";
+  constexpr u64 kColor = 0x81f7000000, kDepth = 0x81f8000000;
+  constexpr u32 kSize = 64;
+  const rhi::MemoryLimits saved = device.memory_limits();
+  rhi::MemoryLimits capped = saved;
+  capped.vram_cap = device.VramHeld() + 1;
+  device.SetMemoryLimits(capped);
+  BeginFrame(renderer);
+  RTarget* rt = GetRT(kColor, kSize, kSize, rhi::Format::kRGBA8Unorm);
+  DepthTarget* dt = GetDepthRT(kDepth, kSize, kSize, 0, 1);
+  ASSERT_NE(rt, nullptr);
+  ASSERT_NE(dt, nullptr);
+  EXPECT_FALSE(rt->texture->in_vram());
+  EXPECT_FALSE(dt->texture->in_vram());
+  rhi::CommandList* list = g_frame.list;
+  TransitionImage(list, rt->texture, rt->layout, rhi::TextureState::kCopyDst);
+  rhi::ClearColor color{};
+  color.f[0] = 1.0f;
+  color.f[1] = 0.5f;
+  color.f[3] = 1.0f;
+  list->ClearTexture(rt->texture, rhi::TextureState::kCopyDst, {}, color);
+  TransitionImage(list, rt->texture, rt->layout,
+                  rhi::TextureState::kShaderRead);
+  TransitionImage(list, dt->texture, dt->layout, rhi::TextureState::kCopyDst,
+                  rhi::kAspectDepth);
+  TransitionImage(list, dt->texture, dt->stencil_layout,
+                  rhi::TextureState::kCopyDst, rhi::kAspectStencil);
+  rhi::TextureRange both;
+  both.aspect = rhi::kAspectDepth | rhi::kAspectStencil;
+  list->ClearDepthStencil(dt->texture, rhi::TextureState::kCopyDst, both,
+                          0.25f, 7);
+  EndFrame(renderer, 0);
+  device.SetMemoryLimits(saved);
+
+  // Promotion waits out the spill, then moves both on their next use.
+  for (u32 frame = 0; frame < 2 * kTrimBackoffFrames &&
+                      !(rt->texture->in_vram() && dt->texture->in_vram());
+       frame++) {
+    BeginFrame(renderer);
+    rt = GetRT(kColor, kSize, kSize, rhi::Format::kRGBA8Unorm);
+    dt = GetDepthRT(kDepth, kSize, kSize, 0, 1);
+    EndFrame(renderer, 0);
+  }
+  ASSERT_NE(rt, nullptr);
+  ASSERT_NE(dt, nullptr);
+  EXPECT_TRUE(rt->texture->in_vram());
+  EXPECT_TRUE(dt->texture->in_vram());
+
+  // The pixels came along.
+  rhi::BufferDesc desc;
+  desc.size = kSize * kSize * (4 + 4 + 1);
+  desc.usage = rhi::kBufferCopyDst;
+  desc.memory = rhi::MemoryKind::kReadback;
+  rhi::Buffer* readback = CreateBuffer(Pool::kOther, desc);
+  ASSERT_NE(readback, nullptr);
+  BeginFrame(renderer);
+  rt = GetRT(kColor, kSize, kSize, rhi::Format::kRGBA8Unorm);
+  dt = GetDepthRT(kDepth, kSize, kSize, 0, 1);
+  list = g_frame.list;
+  TransitionImage(list, rt->texture, rt->layout, rhi::TextureState::kCopySrc);
+  TransitionImage(list, dt->texture, dt->layout, rhi::TextureState::kCopySrc,
+                  rhi::kAspectDepth);
+  TransitionImage(list, dt->texture, dt->stencil_layout,
+                  rhi::TextureState::kCopySrc, rhi::kAspectStencil);
+  rhi::BufferTextureCopy copies[3];
+  // Color, then depth (4 bytes a texel), then stencil.
+  constexpr u64 kOffsets[3] = {0, kSize * kSize * 4, kSize * kSize * 8};
+  for (u32 i = 0; i < 3; i++) {
+    copies[i].region.width = copies[i].region.height = kSize;
+    copies[i].buffer_offset = kOffsets[i];
+  }
+  list->CopyTextureToBuffer(readback, rt->texture, &copies[0], 1);
+  copies[1].region.aspect = rhi::kAspectDepth;
+  copies[2].region.aspect = rhi::kAspectStencil;
+  list->CopyTextureToBuffer(readback, dt->texture, &copies[1], 2);
+  EndFrame(renderer, 0);
+  device.WaitIdle();
+  const u8* bytes = readback->mapped();
+  const u8* pixel = bytes + (kSize * 10 + 20) * 4;
+  EXPECT_EQ(pixel[0], 255);
+  EXPECT_NEAR(pixel[1], 128, 1);
+  EXPECT_EQ(pixel[2], 0);
+  EXPECT_EQ(pixel[3], 255);
+  float depth = 0;
+  std::memcpy(&depth, bytes + kSize * kSize * 4 + (kSize * 10 + 20) * 4, 4);
+  EXPECT_FLOAT_EQ(depth, 0.25f);
+  EXPECT_EQ(bytes[kSize * kSize * 8 + kSize * 10 + 20], 7);
+  device.Destroy(readback);
 }
 
 }  // namespace

@@ -418,12 +418,58 @@ u32 RtSurfaceExtent(u32 surface, u32 drawn, u32 tile) {
   return (surface > padded && surface <= 8192) ? surface : drawn;
 }
 
+// A target the budget left in system RAM moves to VRAM on its first use in a
+// frame once there is room: a new image takes its pixels, and the old one
+// retires the way a replaced variant does.
+void PromoteRt(RTarget& live, u64 base) {
+  if (!live.texture || live.texture->in_vram() ||
+      live.last_frame == g_frame.num || !g_frame.recording ||
+      !TakePromotion(RtByteSize(live) * live.depth))
+    return;
+  RTarget fresh;
+  if (!CreateRtImage(fresh, base, live.w, live.h, live.fmt, live.depth))
+    return;
+  if (!fresh.texture->in_vram()) {
+    RetireRt(fresh);
+    return;
+  }
+  rhi::CommandList* list = FrameOrBatchList();
+  if (live.layout != rhi::TextureState::kUndefined) {
+    if (!list) {
+      RetireRt(fresh);
+      return;
+    }
+    const rhi::TextureState state = live.layout;
+    TransitionImage(list, live.texture, live.layout,
+                    rhi::TextureState::kCopySrc);
+    TransitionImage(list, fresh.texture, fresh.layout,
+                    rhi::TextureState::kCopyDst);
+    rhi::TextureRegion region;
+    region.width = live.w;
+    region.height = live.h;
+    region.depth = live.depth;
+    list->CopyTexture(fresh.texture, region, live.texture, region);
+    TransitionImage(list, live.texture, live.layout, state);
+    TransitionImage(list, fresh.texture, fresh.layout, state);
+  }
+  base::Swap(live.texture, fresh.texture);
+  base::Swap(live.view, fresh.view);
+  base::Swap(live.set, fresh.set);
+  base::Swap(live.volume_view, fresh.volume_view);
+  base::Swap(live.sampled_views, fresh.sampled_views);
+  base::Swap(live.alias_views, fresh.alias_views);
+  base::Swap(live.layout, fresh.layout);
+  base::Swap(live.submitted_layout, fresh.submitted_layout);
+  RetireRt(fresh);
+}
+
 RTarget* GetRT(u64 base, u32 w, u32 h, rhi::Format fmt, u32 depth) {
   auto it = g_rts.find(base);
   if (it != g_rts.end()) {
     RTarget& live = it->second;
     if (live.fmt != fmt || live.depth != depth || !PaddedFit(live, w, h))
       return ActivateRtVariant(live, base, w, h, fmt, depth);
+    PromoteRt(live, base);
     return &live;
   }
   if (g_rts.size() >= kMaxRenderTargets) {
@@ -643,14 +689,68 @@ rhi::TextureView* DepthLayerView(DepthTarget& t, u32 layer) {
   return view ? view : t.attachment_view;
 }
 
+// PromoteRt for depth: depth and stencil copy as separate aspects, each from
+// the layout it is in.
+void PromoteDepth(DepthTarget& live, u64 base) {
+  const u64 bytes = u64(live.w) * live.h * live.layers *
+                    rhi::GetFormatInfo(kDepthFormat).bytes;
+  if (!live.texture || live.texture->in_vram() ||
+      live.last_frame == g_frame.num || !g_frame.recording ||
+      !TakePromotion(bytes))
+    return;
+  DepthTarget fresh;
+  if (!CreateDepthImage(fresh, base, live.w, live.h, live.stencil_base,
+                        live.layers))
+    return;
+  rhi::CommandList* list = FrameOrBatchList();
+  if (!fresh.texture->in_vram() || !list) {
+    RetireDepthTarget(fresh);
+    return;
+  }
+  const auto copy = [&](u8 aspect, rhi::TextureState& from,
+                        rhi::TextureState& to) {
+    if (from == rhi::TextureState::kUndefined)
+      return;
+    const rhi::TextureState state = from;
+    TransitionImage(list, live.texture, from, rhi::TextureState::kCopySrc,
+                    aspect, live.layers);
+    TransitionImage(list, fresh.texture, to, rhi::TextureState::kCopyDst,
+                    aspect, live.layers);
+    rhi::TextureRegion region;
+    region.aspect = aspect;
+    region.layers = live.layers;
+    region.width = live.w;
+    region.height = live.h;
+    list->CopyTexture(fresh.texture, region, live.texture, region);
+    TransitionImage(list, live.texture, from, state, aspect, live.layers);
+    TransitionImage(list, fresh.texture, to, state, aspect, live.layers);
+  };
+  copy(rhi::kAspectDepth, live.layout, fresh.layout);
+  copy(rhi::kAspectStencil, live.stencil_layout, fresh.stencil_layout);
+  base::Swap(live.texture, fresh.texture);
+  base::Swap(live.view, fresh.view);
+  base::Swap(live.stencil_view, fresh.stencil_view);
+  base::Swap(live.attachment_view, fresh.attachment_view);
+  base::Swap(live.layer_views, fresh.layer_views);
+  base::Swap(live.set, fresh.set);
+  base::Swap(live.sampled_views, fresh.sampled_views);
+  base::Swap(live.layout, fresh.layout);
+  base::Swap(live.stencil_layout, fresh.stencil_layout);
+  base::Swap(live.submitted_layout, fresh.submitted_layout);
+  base::Swap(live.submitted_stencil_layout, fresh.submitted_stencil_layout);
+  RetireDepthTarget(fresh);
+}
+
 DepthTarget* GetDepthRT(u64 base, u32 w, u32 h, u64 stencil_base, u32 layers) {
   auto it = g_depths.find(base);
   if (it != g_depths.end()) {
     DepthTarget& live = it->second;
     if (stencil_base)
       live.stencil_base = stencil_base;
-    if (!w || !h || (live.w == w && live.h == h && live.layers >= layers))
+    if (!w || !h || (live.w == w && live.h == h && live.layers >= layers)) {
+      PromoteDepth(live, base);
       return &live;
+    }
     if (live.w == w && live.h == h) {
       u32 want = 4;
       while (want < layers)
