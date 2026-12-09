@@ -715,6 +715,7 @@ struct ComputeState {
   base::Vector<rhi::Buffer*> frame_retired;
   base::Vector<CsFreeBuffer> free_list;
   u64 free_bytes = 0;
+  u64 mirror_refused = 0, mirror_refused_bytes = 0;
   bool failed = false;
   base::Vector<BridgeFloatImage> bridge_float_images;
   base::HashSet<u64> rt_unbridgeable;

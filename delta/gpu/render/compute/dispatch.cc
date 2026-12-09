@@ -862,6 +862,10 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
         MirrorBypass(renderer, ci.res[i].base, span, &bypass_off[i]);
     mirror_res[i] =
         !bypass_buf[i] && MirrorCopyIn(renderer, ci.res[i].base, bytes);
+    if (!bypass_buf[i] && !mirror_res[i]) {
+      g_cs.mirror_refused++;
+      g_cs.mirror_refused_bytes += span;
+    }
   }
   for (u32 i = 0; i < ci.num_res; i++) {
     const u64 bytes =

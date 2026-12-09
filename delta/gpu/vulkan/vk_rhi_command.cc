@@ -4,6 +4,8 @@
 
 #include <cstring>
 
+#include "base/atomic.h"
+#include "base/logging.h"
 #include "gpu/vulkan/vk_rhi_internal.h"
 #include "gpu/rhi/write_journal.h"
 
@@ -380,6 +382,10 @@ void VulkanCommandList::PushBindGroup(u32 index,
       if (vkCreateDescriptorPool(dev, &pi, nullptr, &pool) != VK_SUCCESS)
         return;
       transient_pools_.push_back(pool);
+      static base::Atomic<u32> created{0};
+      const u32 n = created.fetch_add(1) + 1;
+      if (!(n & (n - 1)))
+        BASE_LOGI("gpuvk", "{} transient descriptor pools created", n);
     }
     ai.descriptorPool = transient_pools_[transient_pool_];
     if (vkAllocateDescriptorSets(dev, &ai, &set) == VK_SUCCESS)

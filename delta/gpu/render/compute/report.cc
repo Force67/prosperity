@@ -13,6 +13,7 @@
 #include "base/logging.h"
 #include "base/math/value_bounds.h"
 #include "base/strings/format.h"
+#include "base/time/time.h"
 #include "gpu/guest_memory.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/debug/perf.h"
@@ -328,11 +329,32 @@ bool DescribeCsRangeCovering(u64 addr, char* out, size_t out_size) {
 DELTA_OPTION(bool, kMemStat, "DELTA_GPU_MEMSTAT", false);
 
 void ReportGpuMemory() {
-  if (!kMemStat || g_frame.num % 300)
+  if (!kMemStat)
     return;
-  u64 dirty = 0, truth = 0, cold = 0;
+  // Every 300 frames, or every 5 s when frames are slow. Also called inside
+  // frames, so one long frame still reports.
+  static u64 last_ns = 0, last_frame = ~0ull;
+  const u64 now = base::TickClock::NowNs();
+  const bool frame_due = g_frame.num % 300 == 0 && g_frame.num != last_frame;
+  if (!frame_due && now - last_ns < 5'000'000'000ull)
+    return;
+  last_ns = now;
+  last_frame = g_frame.num;
+  u64 dirty = 0, truth = 0, cold = 0, images = 0, largest = 0;
+  u64 raw_mirrored = 0, raw_outside = 0;
+  struct Span {
+    u64 lo, hi;
+  };
+  base::Vector<Span> spans;
+  spans.reserve(g_cs.ranges.size());
   for (const auto& [base, e] : g_cs.ranges) {
-    (void)base;
+    spans.push_back({base, base + e.guest_bytes});
+    images += e.image_staging ? e.cap : 0;
+    if (!e.image_staging && !e.truth)
+      (MirrorCovers(base, base::Max<u64>(e.guest_bytes, 1)) ? raw_mirrored
+                                                             : raw_outside) +=
+          e.cap;
+    largest = base::Max(largest, e.cap);
     if (e.gpu_dirty)
       dirty += e.cap;
     if (e.truth)
@@ -340,6 +362,19 @@ void ReportGpuMemory() {
     if (e.last_used_frame + 60 < g_frame.num)
       cold += e.cap;
   }
+  // Guest bytes the ranges cover once: far below the range total means
+  // overlapping ranges hold the same guest memory several times.
+  base::Sort(spans.begin(), spans.end(),
+             [](const Span& a, const Span& b) { return a.lo < b.lo; });
+  u64 covered = 0, run_lo = 0, run_hi = 0;
+  for (const Span& span : spans) {
+    if (span.lo > run_hi) {
+      covered += run_hi - run_lo;
+      run_lo = span.lo;
+    }
+    run_hi = base::Max(run_hi, span.hi);
+  }
+  covered += run_hi - run_lo;
   u64 rt = 0, rt_parked = 0, depth = 0;
   for (const auto& [base, t] : g_rts) {
     (void)base;
@@ -371,11 +406,45 @@ void ReportGpuMemory() {
             g_frame.num, heap_used / kMb, heap_budget / kMb,
             TextureImageBytes() / kMb, scratch / kMb);
   BASE_LOGI("memstat",
-            "f{} cs ranges={} {:.0f}MB (dirty {:.0f} truth {:.0f} cold {:.0f}) "
-            "free {:.0f}MB | rt {} {:.0f}MB parked {:.0f}MB | depth {:.0f}MB",
+            "f{} cs ranges={} {:.0f}MB (dirty {:.0f} truth {:.0f} cold {:.0f} "
+            "images {:.0f} largest {:.0f}, guest covered {:.0f}) "
+            "raw in mirror window {:.0f} outside {:.0f} "
+            "free {:.0f}MB mirror-refused {} ({:.0f}MB) | rt {} "
+            "{:.0f}MB parked {:.0f}MB | "
+            "depth {:.0f}MB",
             g_frame.num, g_cs.ranges.size(), g_cs.range_bytes / kMb,
-            dirty / kMb, truth / kMb, cold / kMb, g_cs.free_bytes / kMb,
+            dirty / kMb, truth / kMb, cold / kMb, images / kMb, largest / kMb,
+            covered / kMb, raw_mirrored / kMb, raw_outside / kMb,
+            g_cs.free_bytes / kMb, g_cs.mirror_refused,
+            g_cs.mirror_refused_bytes / kMb,
             g_rts.size(), rt / kMb, rt_parked / kMb, depth / kMb);
+  // The largest ranges, to tell what holds the bytes when ranges pile up.
+  const CsRange* top[6] = {};
+  u64 top_base[6] = {};
+  for (const auto& [base, e] : g_cs.ranges) {
+    for (u32 k = 0; k < 6; k++) {
+      if (top[k] && top[k]->cap >= e.cap)
+        continue;
+      for (u32 m = 5; m > k; m--) {
+        top[m] = top[m - 1];
+        top_base[m] = top_base[m - 1];
+      }
+      top[k] = &e;
+      top_base[k] = base;
+      break;
+    }
+  }
+  for (u32 k = 0; k < 6 && top[k]; k++) {
+    const CsRange& e = *top[k];
+    BASE_LOGI("memstat",
+              "f{} range {:#x} cap {:.1f}MB size {:#x} guest {:#x} mirror {} "
+              "truth {} img {} imported {} dirty {} rt {} used f{} mirror_cap "
+              "{:.1f}MB shadow {:.1f}MB",
+              g_frame.num, top_base[k], e.cap / kMb, e.size, e.guest_bytes,
+              MirrorCovers(top_base[k], e.guest_bytes ? e.guest_bytes : 1),
+              e.truth, e.image_staging, e.imported, e.gpu_dirty, e.rt_sourced,
+              e.last_used_frame, e.mirror_cap / kMb, e.shadow_bytes / kMb);
+  }
   ReportPoolMemory(g_frame.num);
 }
 

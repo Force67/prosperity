@@ -335,6 +335,7 @@ bool CsReleaseMemory(const CsRange& keep) {
 bool CsRangeEnsureBuffer(CsRange& e, u64 size) {
   if (e.buf && e.cap >= size)
     return true;
+  ReportGpuMemory();
   if (CsFrameReferenced(e) || e.pending_batch) {
     g_cs.frame_retired.push_back(e.buf);
     e.frame_ref = -1;

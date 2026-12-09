@@ -64,6 +64,12 @@ DELTA_OPTION(u32,
              "DELTA_GPU_CS_SCRATCH_BYTES",
              0,
              "Scratch per lane in bytes; 0 takes it from COMPUTE_TMPRING_SIZE");
+DELTA_OPTION(const char*,
+             kScratchDump,
+             "DELTA_GPU_RDNA_SCRATCH_DUMP",
+             nullptr,
+             "Directory: write the code of the first 16 scratch kernels there "
+             "as raw little-endian instruction words");
 }  // namespace
 
 namespace gpu::rdna {
@@ -804,9 +810,20 @@ bool TranslateCs(const Program& program,
     sc.scratch_dwords =
         base::Max((scratch_lane_bytes + 3) / 4, kScratchDwords);
     static int logged = 0;
-    if (logged++ < 16)
+    if (logged++ < 16) {
       BASE_LOGI("rdnacs", "scratch {} bytes per lane stated, {} given",
                 scratch_lane_bytes, sc.scratch_dwords * 4);
+      if (kScratchDump) {
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s/scratch_%02d.bin",
+                      kScratchDump.get(), logged);
+        if (std::FILE* f = std::fopen(path, "wb")) {
+          for (const Inst& in : program)
+            std::fwrite(in.raw, 4, in.size, f);
+          std::fclose(f);
+        }
+      }
+    }
     if (sc.scratch_dwords > kMaxScratchDwords) {
       gpu::gcn::WarnUnsupported("cs.scratch-size", sc.scratch_dwords);
       return false;
