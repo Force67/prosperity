@@ -730,6 +730,14 @@ void DirectRestore(u64 block) {
   __atomic_store_n(target.entry, *target.saved, __ATOMIC_RELEASE);
 }
 
+bool DirectRedirected(u64 block) {
+  const u64 index = GuestDirectIndex(block);
+  if (!gcn::g_direct_table || index == ~0ull)
+    return false;
+  const Block target = BlockAt(index);
+  return target.entry && target.redirected->load(base::memory_order_acquire);
+}
+
 rhi::Buffer* DirectImportAt(u64 address, u64* offset, u64* bytes) {
   if (!g_direct.alias && !InitGuestDirect())
     return nullptr;

@@ -277,6 +277,11 @@ class Device {
   // submitted; their contents are gone. Work recorded later must not read
   // them before committing them again. Returns the bytes unbound.
   virtual u64 DecommitSparse(Buffer*, u64, u64) { return 0; }
+  // The backing block a committed page sits in, and how many pages the block
+  // holds: unbinding all of them frees it. False when the page is unbound.
+  virtual bool SparseBacking(Buffer*, u64, u32* block, u32* pages) {
+    return false;
+  }
   virtual bool CopyAfter(Buffer*, u64, Buffer*, u64, u64, u64) { return false; }
   virtual int ExportFd(Texture*, u64*) { return -1; }
   virtual void SetName(Object*, const char*) {}

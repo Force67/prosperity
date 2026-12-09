@@ -307,6 +307,10 @@ class VulkanDevice final : public rhi::Device {
   bool SupportsFormat(rhi::Format format, u32 usage) const override;
   bool CommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) override;
   u64 DecommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) override;
+  bool SparseBacking(rhi::Buffer* buffer,
+                     u64 offset,
+                     u32* block,
+                     u32* pages) override;
   int ExportFd(rhi::Texture* texture, u64* bytes) override;
   bool AllocateExported(VkImage image, Allocation& out);
   bool CopyAfter(rhi::Buffer* src,

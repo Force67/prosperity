@@ -20,6 +20,8 @@ void NoteGuestDirectRemap(u64 base, u64 bytes);
 bool InDirectAlias(u64 va);
 void DirectRedirect(u64 block, u64 device_address);
 void DirectRestore(u64 block);
+// Whether the table sends `block` somewhere other than guest memory.
+bool DirectRedirected(u64 block);
 rhi::Buffer* DirectImportAt(u64 address, u64* offset, u64* bytes);
 rhi::Buffer* DirectBindAt(u64 address, u64 bytes, u64* offset);
 }  // namespace gpu::render

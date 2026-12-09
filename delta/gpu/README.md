@@ -97,9 +97,13 @@ per frame at most, so trims never hitch. After a spill or past the budget
 itself it releases what the last 8 frames did not use, without the per-frame
 limit. The order is cheapest to rebuild first: idle compute buffers,
 buffer-cache blocks, compute scratch, sampled textures, clean compute ranges,
-then dirty compute ranges, until use is back at 7/8. A dirty range is written
-back to guest memory by the GPU, without the CPU waiting, and released as a
-clean range once that copy retires. Mirror blocks and render targets are never
+dirty compute ranges, then the mirror, until use is back at 7/8. A dirty range
+is written back to guest memory by the GPU, without the CPU waiting, and
+released as a clean range once that copy retires. The mirror releases a 64 MiB
+backing block of its sparse buffer once every page in it holds an idle copy of
+guest memory that nothing reaches through the mirror's address: the pages are
+unbound after the work already submitted, and their next use copies them in
+again (`DELTA_GPU_MIRROR_TRIM=0` turns this off). Render targets are never
 trimmed.
 
 Below 13/16, spilled resources move back: a texture or compute scratch in

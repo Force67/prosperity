@@ -324,6 +324,30 @@ bool InMirror(u64 address) {
 }
 
 namespace {
+// Notes the pages of mirror offsets [lo, hi) a commit bound, under their
+// backing blocks, for TrimMirror.
+void NoteMirrorPages(u64 lo, u64 hi, u64 page) {
+  rhi::Device& device = Device();
+  const u64 sparse = device.caps().sparse_page;
+  for (u64 at = lo & ~(page - 1); at < hi; at += page) {
+    if (g_cs.mirror_pages.count(at))
+      continue;
+    u32 last = ~0u;
+    for (u64 piece = at; piece < at + page; piece += sparse) {
+      u32 block = 0, pages = 0;
+      if (!device.SparseBacking(g_cs.mirror, piece, &block, &pages) ||
+          block == last)
+        continue;
+      g_cs.mirror_backings[block].pages.push_back(at);
+      last = block;
+    }
+    if (last != ~0u)
+      g_cs.mirror_pages.insert(at);
+  }
+}
+}  // namespace
+
+namespace {
 void NoteProt(OwnBlock& o, u8 op) {
   o.last_prot.store(op, base::memory_order_relaxed);
   o.last_prot_frame.store(g_frame.num, base::memory_order_relaxed);
@@ -772,8 +796,9 @@ bool MirrorCopyInGuest(u64 base, u64 bytes) {
       t.first += run_end - run;
       t.second++;
     }
-    const bool copied = Device().CommitSparse(g_cs.mirror, lo, hi - lo) &&
-                        MirrorCopy(run, run_end - run, false);
+    const bool committed = Device().CommitSparse(g_cs.mirror, lo, hi - lo);
+    NoteMirrorPages(lo, hi, page);
+    const bool copied = committed && MirrorCopy(run, run_end - run, false);
     if (copied) {
       for (u64 block : armed)
         g_cs.mirror_clean.insert(block);
@@ -787,6 +812,7 @@ bool MirrorCopyInGuest(u64 base, u64 bytes) {
   };
   for (u64 block = base & ~(kMirrorBlock - 1); block < end;
        block += kMirrorBlock) {
+    OwnAt(block).used_frame = g_frame.num;
     bool fresh = MirrorOwned(block);
     if (!fresh) {
       const bool cpu_dirty = OwnAt(block).cpu_dirty.exchange(0);
@@ -1430,7 +1456,12 @@ bool MirrorFill(u64 base, u64 bytes, u32 value) {
     const u64 page = base::Max(Device().caps().sparse_page, kMirrorBlock);
     const u64 lo = MirrorOffset(base) & ~(page - 1);
     const u64 hi = (MirrorOffset(base) + bytes + page - 1) & ~(page - 1);
-    if (!Device().CommitSparse(g_cs.mirror, lo, hi - lo))
+    for (u64 block = base & ~(kMirrorBlock - 1); block < base + bytes;
+         block += kMirrorBlock)
+      OwnAt(block).used_frame = g_frame.num;
+    const bool committed = Device().CommitSparse(g_cs.mirror, lo, hi - lo);
+    NoteMirrorPages(lo, hi, page);
+    if (!committed)
       return false;
   }
   CsBatchBeginImpl();
@@ -1782,7 +1813,12 @@ u64 MirrorCacheBlock(u64 block) {
   const u64 address = g_cs.mirror->address() + MirrorOffset(block);
   if (g_cs.mirror_cached.count(block))
     return address;
-  if (!Device().CommitSparse(g_cs.mirror, MirrorOffset(block), kMirrorBlock))
+  OwnAt(block).used_frame = g_frame.num;
+  const bool committed =
+      Device().CommitSparse(g_cs.mirror, MirrorOffset(block), kMirrorBlock);
+  NoteMirrorPages(MirrorOffset(block), MirrorOffset(block) + kMirrorBlock,
+                  base::Max(Device().caps().sparse_page, kMirrorBlock));
+  if (!committed)
     return 0;
   if (!GuestImportable(block, kMirrorBlock))
     return 0;
@@ -2158,5 +2194,126 @@ void MirrorNoteGuestWrites(u64 first, u64 end, bool announced) {
 void MirrorWritesCollected() {
   g_cs.mirror_self.clear();
 }
+
+DELTA_OPTION(bool,
+             kMirrorTrim,
+             "DELTA_GPU_MIRROR_TRIM",
+             true,
+             "Free mirror memory holding idle copies of guest memory when "
+             "VRAM runs short");
+
+namespace {
+constexpr u64 MirrorAddress(u64 offset) {
+  return offset < kMirrorLowWindow
+             ? kMirrorPs4Base + offset
+             : kMirrorPs5Base + (offset - kMirrorLowWindow);
+}
+
+// Whether the mirror's copy of `block` can go: guest memory holds its newest
+// bytes, no frame since `idle_before` used it, and nothing reaches it
+// through the mirror's address. Its next use copies it in again.
+bool MirrorDroppable(u64 block, int idle_before) {
+  const OwnBlock& o = OwnAt(block);
+  if (o.used_frame > idle_before || o.state.load(base::memory_order_acquire))
+    return false;
+  for (const PendingGuestWrite& w : g_cs.pending_guest_writes)
+    if (w.base < block + kMirrorBlock && block < w.end)
+      return false;
+  return !g_cs.mirror_cached.count(block) &&
+         !g_cs.mirror_was_owned.count(block) && !DirectRedirected(block);
+}
+
+// Whether every block of the mirror page at `offset` can go; notes the
+// newest frame that used one.
+bool MirrorPageDroppable(u64 offset, u64 page, int idle_before, int* newest) {
+  for (u64 at = offset; at < offset + page; at += kMirrorBlock) {
+    const u64 block = MirrorAddress(at);
+    if (!MirrorDroppable(block, idle_before))
+      return false;
+    *newest = base::Max(*newest, OwnAt(block).used_frame);
+  }
+  return true;
+}
+
+// Unbinds the mirror pages of backing blocks that hold nothing else, oldest
+// first: unbinding part of a block frees nothing. A block's page that was in
+// use at the last trim is checked first, so a busy block costs one check.
+// It runs between frames: with the compute batch submitted, every list that
+// read those pages is submitted, and the unbind runs after them on the GPU
+// without the CPU waiting.
+u64 TrimMirror(const TrimRequest& request) {
+  if (!kMirrorTrim || request.spilled || !g_cs.mirror || !g_cs.own ||
+      g_frame.recording || g_cs.failed ||
+      (g_cs.batch_open && !CsBatchOpenOutOfFrame()))
+    return 0;
+  rhi::Device& device = Device();
+  const u64 page = base::Max(device.caps().sparse_page, kMirrorBlock);
+  const int idle_before =
+      g_frame.num -
+      static_cast<int>(base::Max<u32>(request.min_idle_frames, 8));
+  base::Vector<base::Pair<int, u32>> idle;
+  for (auto& [block, b] : g_cs.mirror_backings) {
+    int newest = 0;
+    if (b.hot != ~0ull && g_cs.mirror_pages.count(b.hot) &&
+        !MirrorPageDroppable(b.hot, page, idle_before, &newest))
+      continue;
+    bool droppable = true;
+    for (size_t i = 0; i < b.pages.size();) {
+      // A page unbound with another block's pages.
+      if (!g_cs.mirror_pages.count(b.pages[i])) {
+        b.pages[i] = b.pages.back();
+        b.pages.pop_back();
+        continue;
+      }
+      if (!MirrorPageDroppable(b.pages[i], page, idle_before, &newest)) {
+        b.hot = b.pages[i];
+        droppable = false;
+        break;
+      }
+      i++;
+    }
+    if (droppable && !b.pages.empty())
+      idle.push_back({newest, block});
+  }
+  if (idle.empty())
+    return 0;
+  base::Sort(idle.begin(), idle.end(),
+             [](const auto& a, const auto& b) { return a.first < b.first; });
+  // BeginFrame submits it next anyway; the unbind must follow it.
+  if (g_cs.batch_open && !CsBatchSubmit())
+    return 0;
+  const auto held = [&] {
+    const rhi::MemoryUsage u =
+        device.PoolUsage(static_cast<u32>(Pool::kMirror));
+    return u.vram + u.system;
+  };
+  const u64 before = held();
+  u64 freed = 0;
+  for (const auto& [newest, block] : idle) {
+    if (freed >= request.bytes)
+      break;
+    base::Vector<u64> offsets =
+        base::move(g_cs.mirror_backings.find(block)->second.pages);
+    g_cs.mirror_backings.erase(block);
+    base::Sort(offsets.begin(), offsets.end());
+    for (size_t i = 0; i < offsets.size();) {
+      const u64 lo = offsets[i];
+      u64 hi = lo + page;
+      for (++i; i < offsets.size() && offsets[i] <= hi; ++i)
+        hi = base::Max(hi, offsets[i] + page);
+      for (u64 at = lo; at < hi; at += kMirrorBlock)
+        g_cs.mirror_clean.erase(MirrorAddress(at));
+      for (u64 at = lo; at < hi; at += page)
+        g_cs.mirror_pages.erase(at);
+      device.DecommitSparse(g_cs.mirror, lo, hi - lo);
+    }
+    const u64 now = held();
+    freed = before > now ? before - now : 0;
+  }
+  return freed;
+}
+
+const VramTrimmer g_trim_mirror(Pool::kMirror, 60, TrimMirror);
+}  // namespace
 
 }  // namespace gpu::render

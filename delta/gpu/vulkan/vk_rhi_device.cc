@@ -2174,6 +2174,21 @@ u64 VulkanDevice::DecommitSparse(rhi::Buffer* buffer, u64 offset, u64 bytes) {
   return binds.size() * page;
 }
 
+bool VulkanDevice::SparseBacking(rhi::Buffer* buffer,
+                                 u64 offset,
+                                 u32* block,
+                                 u32* pages) {
+  auto* b = static_cast<VulkanBuffer*>(buffer);
+  if (!b || !b->desc().sparse)
+    return false;
+  const auto found = b->committed.find(offset);
+  if (found == b->committed.end())
+    return false;
+  *block = found->second.block;
+  *pages = b->blocks[found->second.block].live;
+  return true;
+}
+
 // Binds in queue order after the earlier binds; `after_submitted` also waits
 // for the work submitted so far, so an unbind never pulls memory from under
 // it. The next submit waits for the bind.

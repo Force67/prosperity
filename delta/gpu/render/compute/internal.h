@@ -601,6 +601,9 @@ struct OwnBlock {
   // merged against a shadow first.
   const void* owned_by;
   u8 owned_merged;
+  // The last frame that copied into, filled or cached the block (render
+  // thread only).
+  i32 used_frame;
 };
 
 OwnBlock& OwnAt(u64 block);
@@ -748,6 +751,15 @@ struct ComputeState {
   base::HashSet<u64> mirror_hot;
   base::HashSet<u64> mirror_was_owned;
   base::HashSet<u64> mirror_clean;
+  // Mirror offsets of the sparse pages the mirror bound, and the pages with
+  // memory in each backing block, for TrimMirror.
+  base::HashSet<u64> mirror_pages;
+  struct MirrorBacking {
+    base::Vector<u64> pages;
+    // The page that kept the block in use at the last trim, checked first.
+    u64 hot = ~0ull;
+  };
+  base::HashMap<u32, MirrorBacking> mirror_backings;
   base::Vector<base::Pair<u64, u64>> mirror_self;
   OwnBlock* own = nullptr;
   // Blocks a recorded dispatch owns, until their owner_list is submitted.
