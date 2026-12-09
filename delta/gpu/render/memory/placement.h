@@ -147,6 +147,14 @@ void TrimToBudget();
 constexpr u32 kTrimBackoffFrames = 60;
 constexpr u64 kPromoteBytesPerFrame = 16ull << 20;
 
+// What to release so spilled resources can move back: the bytes above 13/16
+// of the budget, at most `spilled_held` and one soft step a frame. 0 below.
+u64 SwapBytes(const rhi::MemoryLimits& limits,
+              u64 driver_used,
+              u64 driver_budget,
+              u64 held,
+              u64 spilled_held);
+
 // Room to move spilled resources back into VRAM, below 13/16 of the budget.
 // ~0 when neither the driver nor a cap limits VRAM.
 u64 PromotionRoom(const rhi::MemoryLimits& limits,

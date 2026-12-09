@@ -208,6 +208,8 @@ struct MemoryCharge {
   u64 bytes = 0;
   u8 pool = 0;
   bool vram = false;
+  // Meant for VRAM but placed in system memory.
+  bool spilled = false;
 };
 
 class Device {
@@ -292,6 +294,10 @@ class Device {
     return {vram_[pool].load(), system_[pool].load()};
   }
   u64 VramHeld() const { return vram_total_.load(); }
+  // Bytes of a pool's resources meant for VRAM that sit in system memory.
+  u64 SpilledHeld(u32 pool) const {
+    return pool < kMemoryPools ? spilled_[pool].load() : 0;
+  }
 
   virtual u64 Submit(CommandList* const* lists, u32 count) = 0;
   u64 Submit(CommandList* list) { return Submit(&list, 1); }
@@ -315,20 +321,30 @@ class Device {
 
  protected:
   // Adds `bytes` to the charge; the first call fixes its pool and side.
-  void Count(MemoryCharge& charge, u8 pool, bool vram, u64 bytes) {
+  // `spilled`: the resource was meant for VRAM but sits in system memory.
+  void Count(MemoryCharge& charge,
+             u8 pool,
+             bool vram,
+             u64 bytes,
+             bool spilled = false) {
     if (!charge.bytes) {
       charge.pool = pool < kMemoryPools ? pool : 0;
       charge.vram = vram;
+      charge.spilled = spilled && !vram;
     }
     charge.bytes += bytes;
     (charge.vram ? vram_ : system_)[charge.pool].fetch_add(bytes);
     if (charge.vram)
       vram_total_.fetch_add(bytes);
+    if (charge.spilled)
+      spilled_[charge.pool].fetch_add(bytes);
   }
   void Uncount(MemoryCharge& charge) {
     (charge.vram ? vram_ : system_)[charge.pool].fetch_sub(charge.bytes);
     if (charge.vram)
       vram_total_.fetch_sub(charge.bytes);
+    if (charge.spilled)
+      spilled_[charge.pool].fetch_sub(charge.bytes);
     charge.bytes = 0;
   }
 
@@ -338,6 +354,7 @@ class Device {
   base::Atomic<u64> vram_[kMemoryPools];
   base::Atomic<u64> system_[kMemoryPools];
   base::Atomic<u64> vram_total_{0};
+  base::Atomic<u64> spilled_[kMemoryPools];
   mutable base::Mutex objects_mutex_;
   base::Vector<Object*> objects_;
 };

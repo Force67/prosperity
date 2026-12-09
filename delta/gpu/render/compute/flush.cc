@@ -509,3 +509,44 @@ bool GuestBytesSettled(u64 base, u64 bytes) {
 }
 
 }  // namespace gpu::render
+
+namespace gpu::render {
+namespace {
+
+// Compute output guest memory does not hold yet, which no dispatch used for
+// the requested frames (eight at least). The GPU writes it back without the
+// CPU waiting; once that copy retires the range is clean, and the clean-range
+// trim releases it a few frames later. Returns what those ranges will free.
+u64 TrimDirtyCsRanges(const TrimRequest& request) {
+  if (g_cs.failed)
+    return 0;
+  const int idle_frames =
+      static_cast<int>(base::Max<u32>(request.min_idle_frames, 8));
+  base::Vector<base::Pair<int, u64>> idle;
+  for (const auto& [base, e] : g_cs.ranges)
+    if (e.buf && e.gpu_dirty && e.buf->in_vram() != request.spilled &&
+        !e.truth && !e.rt_sourced && !e.imported && !e.pending_batch &&
+        !CsFrameReferenced(e) && e.last_used_frame + idle_frames <= g_frame.num)
+      idle.push_back({e.last_used_frame, base});
+  base::Sort(idle.begin(), idle.end(),
+             [](const auto& a, const auto& b) { return a.first < b.first; });
+  u64 cleaned = 0;
+  for (const auto& [frame, base] : idle) {
+    if (cleaned >= request.bytes)
+      break;
+    CsRange& e = g_cs.ranges.find(base)->second;
+    g_cs_stats.NoteWriteback("trim");
+    if (!CsRangeFlushOne(base, e)) {
+      if (g_cs.failed)
+        break;
+      continue;
+    }
+    cleaned += e.cap;
+  }
+  return cleaned;
+}
+
+const VramTrimmer g_trim_dirty_ranges(Pool::kCompute, 50, TrimDirtyCsRanges);
+
+}  // namespace
+}  // namespace gpu::render

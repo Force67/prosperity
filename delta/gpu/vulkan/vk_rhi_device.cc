@@ -1342,7 +1342,8 @@ rhi::Buffer* VulkanDevice::CreateBuffer(const rhi::BufferDesc& desc) {
     memory_debug::ChangeImported(desc.size);
   } else {
     buffer->SetInVram(CountsAsVram(type, refused));
-    Count(buffer->charge, desc.pool, buffer->in_vram(), ai.allocationSize);
+    Count(buffer->charge, desc.pool, buffer->in_vram(), ai.allocationSize,
+          desc.memory == rhi::MemoryKind::kDevice);
     const auto bucket = desc.memory == rhi::MemoryKind::kReadback
                             ? memory_debug::Bucket::kReadback
                         : desc.memory == rhi::MemoryKind::kDevice
@@ -1458,7 +1459,7 @@ rhi::Texture* VulkanDevice::CreateTexture(const rhi::TextureDesc& desc) {
   texture->SetInVram(CountsAsVram(texture->allocation.type,
                                   texture->allocation.refused));
   Count(texture->charge, desc.pool, texture->in_vram(),
-        texture->allocation.size);
+        texture->allocation.size, /*spilled=*/true);
   const bool target =
       desc.usage & (rhi::kTextureColorTarget | rhi::kTextureDepthTarget);
   texture->debug_memory.Set(target ? memory_debug::Bucket::kRenderTargets

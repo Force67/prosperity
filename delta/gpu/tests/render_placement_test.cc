@@ -141,6 +141,22 @@ TEST(Placement, PromotesOnlyWellBelowTheBudget) {
   EXPECT_EQ(PromotionRoom(limits, 1100, 2000, 1250), 50u);
 }
 
+TEST(Placement, SwapsIdleDataForSpilledDataAboveThePromotionLine) {
+  rhi::MemoryLimits limits;
+  limits.vram_cap = 16ull << 30;
+  const u64 line = limits.vram_cap / 16 * 13;
+  // Below the line promotion has room, so nothing needs to go.
+  EXPECT_EQ(SwapBytes(limits, 0, 0, line - 1, 1ull << 30), 0u);
+  // Above it, up to what is spilled and one soft step a frame.
+  EXPECT_EQ(SwapBytes(limits, 0, 0, line + (8ull << 20), 1ull << 30),
+            8ull << 20);
+  EXPECT_EQ(SwapBytes(limits, 0, 0, line + (8ull << 20), 1ull << 20),
+            1ull << 20);
+  EXPECT_EQ(SwapBytes(limits, 0, 0, line + (2ull << 30), 4ull << 30),
+            limits.vram_cap / 64);
+  EXPECT_EQ(SwapBytes(limits, 0, 0, line + (8ull << 20), 0), 0u);
+}
+
 TEST(Placement, EveryPoolHasAName) {
   for (u32 i = 0; i < static_cast<u32>(Pool::kCount); i++)
     EXPECT_STRNE(PoolName(static_cast<Pool>(i)), "?");

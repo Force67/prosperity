@@ -216,17 +216,34 @@ rhi::Buffer* AcquireView(u64 bytes,
                          const TileTable* table,
                          u64 seq,
                          bool* fresh) {
+  CsScratch* stale = nullptr;
   for (auto& s : g_cs.scratch) {
-    if (s.view_base == base && s.view_off == off && s.view_table == table &&
-        s.view_seq == seq && s.cap >= bytes) {
+    if (s.view_base != base || s.view_off != off || s.view_table != table ||
+        s.cap < bytes)
+      continue;
+    if (s.view_seq == seq) {
       s.owner = g_cs.scratch_owner;
       s.last_frame = g_frame.num;
       g_cs_stats.truth_view_hits++;
       *fresh = false;
       return s.buf;
     }
+    if (!stale && s.owner != g_cs.scratch_owner)
+      stale = &s;
   }
   *fresh = true;
+  // The same view of older bytes is dead: its buffer takes the new view.
+  // Otherwise a title rewriting an image every frame would leave one dead
+  // view a frame holding scratch until the pool's cap.
+  if (stale) {
+    stale->view_base = 0;
+    stale->view_table = nullptr;
+    if (stale->buf->in_vram() || !SplitsMemory()) {
+      stale->owner = g_cs.scratch_owner;
+      stale->last_frame = g_frame.num;
+      return stale->buf;
+    }
+  }
   return AcquireScratch(bytes);
 }
 
@@ -271,6 +288,17 @@ rhi::Buffer* AcquireScratch(u64 bytes) {
   if (best < 0 && (g_cs.scratch.size() >= max_count ||
                    g_cs.scratch_bytes + cap > budget))
     best = pick(true);
+  // Scratch the budget left in system RAM goes on its first use in a frame
+  // once VRAM has room, and a new buffer takes its place there.
+  if (best >= 0 && g_cs.scratch[best].buf &&
+      !g_cs.scratch[best].buf->in_vram() &&
+      g_cs.scratch[best].last_frame != g_frame.num &&
+      TakePromotion(g_cs.scratch[best].cap)) {
+    g_cs.frame_retired.push_back(g_cs.scratch[best].buf);
+    g_cs.scratch_bytes -= g_cs.scratch[best].cap;
+    g_cs.scratch.erase(g_cs.scratch.begin() + best);
+    best = -1;
+  }
   if (best >= 0) {
     auto& s = g_cs.scratch[best];
     s.owner = g_cs.scratch_owner;

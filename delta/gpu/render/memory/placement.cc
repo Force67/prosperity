@@ -126,25 +126,43 @@ u64 TrimBytes(const rhi::MemoryLimits& limits,
   return need;
 }
 
+namespace {
+
+// What the limits allow in VRAM: the driver's budget less the headroom, and
+// the cap; ~0 when neither applies.
+u64 Allowed(const rhi::MemoryLimits& limits, u64 driver_budget) {
+  u64 allowed = ~0ull;
+  if (driver_budget)
+    allowed = driver_budget > limits.vram_headroom
+                  ? driver_budget - limits.vram_headroom
+                  : 0;
+  if (limits.vram_cap)
+    allowed = base::Min(allowed, limits.vram_cap);
+  return allowed;
+}
+
+// What a soft trim may release in one frame: a sixty-fourth of the budget,
+// 32 to 256 MiB.
+u64 SoftStep(u64 allowed) {
+  return base::Min<u64>(
+      base::Max<u64>(allowed == ~0ull ? 0 : allowed / 64, 32ull << 20),
+      256ull << 20);
+}
+
+}  // namespace
+
 TrimRequest PlanTrim(const rhi::MemoryLimits& limits,
                      u64 driver_used,
                      u64 driver_budget,
                      u64 held,
                      u64 spilled,
                      u64 pending) {
-  u64 allowed = ~0ull;
   bool past = false;
-  if (driver_budget) {
-    const u64 driver_allowed = driver_budget > limits.vram_headroom
-                                   ? driver_budget - limits.vram_headroom
-                                   : 0;
-    allowed = driver_allowed;
-    past = driver_used > driver_allowed;
-  }
-  if (limits.vram_cap) {
-    allowed = base::Min(allowed, limits.vram_cap);
+  if (driver_budget)
+    past = driver_used > Allowed({.vram_headroom = limits.vram_headroom},
+                                 driver_budget);
+  if (limits.vram_cap)
     past = past || held > limits.vram_cap;
-  }
   const u64 want =
       base::Max(TrimBytes(limits, driver_used, driver_budget, held), spilled);
   if (want <= pending)
@@ -153,14 +171,32 @@ TrimRequest PlanTrim(const rhi::MemoryLimits& limits,
   request.hard = past || spilled;
   request.bytes = want - pending;
   request.min_idle_frames = request.hard ? kHardIdleFrames : kSoftIdleFrames;
-  if (!request.hard) {
-    // A sixty-fourth of the budget per frame, 32 to 256 MiB.
-    const u64 step = base::Min<u64>(
-        base::Max<u64>(allowed == ~0ull ? 0 : allowed / 64, 32ull << 20),
-        256ull << 20);
-    request.bytes = base::Min(request.bytes, step);
-  }
+  if (!request.hard)
+    request.bytes =
+        base::Min(request.bytes, SoftStep(Allowed(limits, driver_budget)));
   return request;
+}
+
+u64 SwapBytes(const rhi::MemoryLimits& limits,
+              u64 driver_used,
+              u64 driver_budget,
+              u64 held,
+              u64 spilled_held) {
+  const auto above = [](u64 used, u64 allowed) -> u64 {
+    const u64 limit = allowed - allowed / 16 * 3;
+    return used > limit ? used - limit : 0;
+  };
+  u64 over = 0;
+  if (driver_budget)
+    over = above(driver_used,
+                 Allowed({.vram_headroom = limits.vram_headroom},
+                         driver_budget));
+  if (limits.vram_cap)
+    over = base::Max(over, above(held, limits.vram_cap));
+  if (!over)
+    return 0;
+  return base::Min(base::Min(over, spilled_held),
+                   SoftStep(Allowed(limits, driver_budget)));
 }
 
 u64 PromotionRoom(const rhi::MemoryLimits& limits,
@@ -228,9 +264,21 @@ void TrimToBudget() {
     g_promote_quiet = kTrimBackoffFrames;
   TrimRequest request =
       PlanTrim(limits, used, budget, held, spilled, pending);
+  bool swap = false;
   if (!request.bytes) {
     if (!SplitsMemory() || g_promote_quiet || pending)
       return;
+    u64 spilled_held = 0;
+    // Pools whose spilled resources move back on their next use.
+    for (Pool pool : {Pool::kTextures, Pool::kComputeScratch})
+      spilled_held += device.SpilledHeld(static_cast<u32>(pool));
+    // Between 13/16 and 15/16 nothing moves back; with data spilled, what
+    // has been idle a long while makes room for it.
+    request.bytes = SwapBytes(limits, used, budget, held, spilled_held);
+    request.min_idle_frames = kSoftIdleFrames;
+    swap = request.bytes != 0;
+  }
+  if (!request.bytes) {
     const u64 room = PromotionRoom(limits, used, budget, held);
     if (!room)
       return;
@@ -280,7 +328,10 @@ void TrimToBudget() {
     BASE_LOGI("gpumem",
               "{} trim, {:.0f} MiB spilled: asked {:.0f} MiB idle {}+ "
               "frames, released {:.0f} MiB:{}",
-              request.hard ? "hard" : "soft", spilled / kMiB, need / kMiB,
+              request.hard ? "hard"
+              : swap       ? "swap"
+                           : "soft",
+              spilled / kMiB, need / kMiB,
               request.min_idle_frames, released / kMiB, line);
 }
 
