@@ -1825,10 +1825,10 @@ void AppendLaneProbe(Translator& t, u32 first) {
   const Id device = t.U32(static_cast<u32>(spv::Scope::Device));
   const Id slot = t.m.Emit(spv::Op::OpAtomicIAdd, t.t_u,
                            {at(t.U32(0)), device, t.U32(0), t.U32(1)});
+  const Id has_room = t.Ult(slot, t.U32(gpu::gcn::kLaneProbeSlots));
   const Id store = t.m.NewBlock(), stored = t.m.NewBlock();
   t.m.SelectionMerge(stored);
-  t.m.BranchConditional(t.Ult(slot, t.U32(gpu::gcn::kLaneProbeSlots)), store,
-                        stored);
+  t.m.BranchConditional(has_room, store, stored);
   t.m.OpenBlock(store);
   for (u32 i = 0; i < 8; i++)
     t.m.EmitVoid(
