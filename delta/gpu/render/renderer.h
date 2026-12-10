@@ -76,6 +76,8 @@ void SubmitForPublishedLabels();
 void ReportBatchState();
 bool WaitBatch(u64 batch);
 bool WaitSubmission(u64 submission);
+// Whether the GPU has finished everything submitted so far.
+bool GpuIdle();
 bool DmaGds(Renderer& renderer,
             u32 src_sel,
             u32 dst_sel,

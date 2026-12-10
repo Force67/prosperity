@@ -456,6 +456,9 @@ u64 GuestWritePublishBatch() {
 bool SpeculateGuestRead(u64, u64) {
   return false;
 }
+bool GpuIdle() {
+  return true;
+}
 bool FlushCsWritesForGpu(Renderer&, u64, u64, const char*) {
   return true;
 }

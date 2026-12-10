@@ -368,6 +368,10 @@ bool WaitBatch(u64 batch) {
   return Device().Wait(submission ? submission : Device().LastSubmission());
 }
 
+bool GpuIdle() {
+  return Device().IsComplete(Device().LastSubmission());
+}
+
 bool WaitSubmission(u64 submission) {
   return !submission || Device().Wait(submission);
 }

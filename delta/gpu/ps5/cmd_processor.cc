@@ -54,7 +54,8 @@ DELTA_OPTION(u32,
              "DELTA_AGC_GRAPHICS_WAIT_PASS_MS",
              2000,
              "Pass a graphics wait after this long with no label written "
-             "anywhere and none held for GPU work: the rings that would write "
+             "anywhere, none held for GPU work and the GPU idle: the rings "
+             "that would write "
              "it are parked behind fences the graphics walk writes later. 0: "
              "wait forever");
 DELTA_OPTION(u64, kLabelWatchSize, "DELTA_AGC_LABELWATCH_SIZE", 0x4000000);
@@ -554,7 +555,7 @@ bool WaitGraphics(u32 op, const u32* body, u32 count) {
         base::TimeTicks::Now() - since >=
             base::Microseconds(static_cast<i64>(pass_ns / 1000)) &&
         now_ns - g_last_label_ns.load(base::memory_order_relaxed) >= pass_ns &&
-        !LabelsHeld()) {
+        !LabelsHeld() && render::GpuIdle()) {
       static u32 passed = 0;
       if (passed++ < 16)
         BASE_LOGW("agc",
