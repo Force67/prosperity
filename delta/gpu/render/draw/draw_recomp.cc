@@ -430,8 +430,11 @@ void CollectGuestWrites() {
   const size_t announced = gpu::GuestWriteTracker().Collect(written);
   {
     base::LockGuard lock(g_remap_lock);
-    for (const auto& [first, end] : g_remapped)
+    // A remap replaces the bytes under a mirror copy without a CPU write.
+    for (const auto& [first, end] : g_remapped) {
       CsNoteGuestWrites(first, end, true);
+      MirrorNoteGuestWrites(first, end, false);
+    }
     g_remapped.clear();
   }
   for (size_t i = 0; i < written.size(); i++) {
