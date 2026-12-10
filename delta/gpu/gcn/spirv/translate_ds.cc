@@ -300,6 +300,14 @@ Id CompareExchangeLoop(Translator& t,
 
 }  // namespace
 
+// Whether a float compare-swap that returned `old` stored.
+Id FloatCasMatched32(Translator& t, Id old, Id cmp) {
+  return FEqual32(t, old, cmp);
+}
+Id FloatCasMatched64(Translator& t, AtomicPair old, AtomicPair cmp) {
+  return FEqual64(t, old, cmp);
+}
+
 u32 AtomicMemorySemantics(spv::StorageClass storage) {
   return storage == spv::StorageClass::Workgroup ? kSemWorkgroup : kSemUniform;
 }

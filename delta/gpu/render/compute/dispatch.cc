@@ -714,8 +714,8 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
   const rhi::Caps& caps = Device().caps();
   const u32 max_resources =
       base::Min(gcn::kMaxCsResources, caps.max_compute_resources);
-  if (ci.num_res + (ci.recomp->guest_memory_binding >= 0) +
-          (ci.gds_binding >= 0) >
+  if (ci.num_res + ci.recomp->shadows.size() +
+          (ci.recomp->guest_memory_binding >= 0) + (ci.gds_binding >= 0) >
       max_resources)
     return CsDeclined(ci, "2");
   rhi::Buffer* guest_table = nullptr;
@@ -1261,11 +1261,14 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
         MarkPending(e);
         e.rt_sourced = false;
         e.staged_stamp = ++g_cs.dirty_stamp;
+        // Marked, the shadow covers the whole range: a subset staging keeps
+        // the range's tail, which the write-back must not republish.
         if (ci.res[i].written)
           CaptureStageShadow(
-              e, kCsWriteMask
-                     ? base::Min<u64>(base::Max(copy_bytes, sz[i]),
-                                      e.buf->desc().size)
+              e, kCsWriteMask && !truth_i
+                     ? base::Min<u64>(e.buf->desc().size,
+                                      base::Max(base::Max(copy_bytes, sz[i]),
+                                                e.size))
                      : copy_bytes);
       }
       e.gpu_dirty = false;
@@ -1307,9 +1310,14 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
         g_cs_stats.stage_rw_bytes += sz[i];
       else
         g_cs_stats.stage_ro_bytes += sz[i];
-    } else if (ci.res[i].written && !e.gpu_dirty && !e.image_staging &&
+    } else if (ci.res[i].written && !e.gpu_dirty && e.buf &&
+               (!e.image_staging || (kCsWriteMask && !e.truth)) &&
                !(e.shadow && e.staged_stamp &&
-                 e.shadow_stamp == e.staged_stamp)) {
+                 e.shadow_stamp == e.staged_stamp &&
+                 (!kCsWriteMask ||
+                  e.shadow_bytes >= base::Min<u64>(e.buf->desc().size,
+                                                   base::Max(e.size, sz[i])) -
+                                        3))) {
       // Staged for reading only: without a snapshot to merge against, the
       // write-back would republish every byte, including ones the title has
       // replaced since. The buffer matches guest memory here.
@@ -1318,7 +1326,10 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
         if (!e.staged_stamp)
           e.staged_stamp = ++g_cs.dirty_stamp;
         CaptureStageShadow(
-            e, e.guest_bytes ? base::Min(e.size, e.guest_bytes) : e.size);
+            e, kCsWriteMask ? base::Min<u64>(e.buf->desc().size,
+                                             base::Max(e.size, sz[i]))
+            : e.guest_bytes ? base::Min(e.size, e.guest_bytes)
+                            : e.size);
       }
     }
     if (!subset) {
@@ -1430,6 +1441,31 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     wr[nwrite].range = guest_table_bytes;
     nwrite++;
   }
+
+  if (ci.num_tex && g_cs.batch_open && !g_cs.batches[g_cs.batch_cur].in_frame &&
+      !CsBatchSubmit())
+    return CsDeclined(ci, "tex-batch");
+  CsBatchBeginImpl();
+  if (ci.num_tex && !g_cs.batches[g_cs.batch_cur].in_frame)
+    return CsDeclined(ci, "tex-out-of-frame");
+  for (u32 i = 0; i < ci.num_tex; i++) {
+    const DrawInfo::DrawTex& t = ci.tex[i].tex;
+    rhi::TextureView* view = nullptr;
+    rhi::TextureState state = rhi::TextureState::kShaderRead;
+    rhi::Format format = GuestTextureFormat(t.dfmt, t.nfmt);
+    ResolveComputeTexture(t, &view, &state, &format);
+    CsBatchBeginImpl();
+    if (!view) {
+      view = DefaultTexView(t, t.nfmt == 4 || t.nfmt == 5);
+      state = rhi::TextureState::kShaderRead;
+    }
+    rhi::BindingWrite& w = wr[nwrite++];
+    w = {};
+    w.binding = ci.tex[i].binding;
+    w.view = view;
+    w.view_state = state;
+    w.sampler = SamplerForTex(t, format);
+  }
   // A written binding's stores mark its range's staged shadow, at the same
   // offset: the shadow is a copy of the range buffer from offset 0.
   for (int shadow_binding : ci.recomp->shadows) {
@@ -1456,31 +1492,6 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     }
     if (!w.buffer)
       return CsDeclined(ci, "shadow-sink");
-  }
-
-  if (ci.num_tex && g_cs.batch_open && !g_cs.batches[g_cs.batch_cur].in_frame &&
-      !CsBatchSubmit())
-    return CsDeclined(ci, "tex-batch");
-  CsBatchBeginImpl();
-  if (ci.num_tex && !g_cs.batches[g_cs.batch_cur].in_frame)
-    return CsDeclined(ci, "tex-out-of-frame");
-  for (u32 i = 0; i < ci.num_tex; i++) {
-    const DrawInfo::DrawTex& t = ci.tex[i].tex;
-    rhi::TextureView* view = nullptr;
-    rhi::TextureState state = rhi::TextureState::kShaderRead;
-    rhi::Format format = GuestTextureFormat(t.dfmt, t.nfmt);
-    ResolveComputeTexture(t, &view, &state, &format);
-    CsBatchBeginImpl();
-    if (!view) {
-      view = DefaultTexView(t, t.nfmt == 4 || t.nfmt == 5);
-      state = rhi::TextureState::kShaderRead;
-    }
-    rhi::BindingWrite& w = wr[nwrite++];
-    w = {};
-    w.binding = ci.tex[i].binding;
-    w.view = view;
-    w.view_state = state;
-    w.sampler = SamplerForTex(t, format);
   }
   u32 zero_count = 0;
   for (u32 i = 0; i < ci.num_res; i++) {

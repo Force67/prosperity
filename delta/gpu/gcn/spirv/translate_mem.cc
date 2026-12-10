@@ -137,15 +137,12 @@ Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
 // publishes it even when the value is unchanged. Keyed rather than inverted:
 // a later unmarked write (FLAT through the guest table) of the complement
 // must still differ. `value` 0 reloads the dword.
-void CsMarkWritten(Translator& t,
-                   StageContext& sc,
-                   u32 binding,
-                   Id dword_idx,
-                   Id value,
-                   Id wrote) {
-  if (binding >= sc.cs_shadow.size() || !sc.cs_shadow[binding])
-    return;
-  const Id idx = CsSsboIndex(t, sc, binding, dword_idx);
+static void CsMarkWrittenAt(Translator& t,
+                            StageContext& sc,
+                            u32 binding,
+                            Id idx,
+                            Id value,
+                            Id wrote) {
   if (!value)
     value = SsboLoad(t, sc.cs_ssbo[binding], idx);
   Id mark = t.Ult(idx, t.m.Emit(spv::Op::OpArrayLength, t.t_u,
@@ -161,6 +158,33 @@ void CsMarkWritten(Translator& t,
   t.m.Store(SsboPtr(t, sc.cs_shadow[binding], idx), t.Xor(value, key));
   t.m.Branch(merge);
   t.m.OpenBlock(merge);
+}
+
+void CsMarkWritten(Translator& t,
+                   StageContext& sc,
+                   u32 binding,
+                   Id dword_idx,
+                   Id value,
+                   Id wrote) {
+  if (binding >= sc.cs_shadow.size() || !sc.cs_shadow[binding])
+    return;
+  CsMarkWrittenAt(t, sc, binding, CsSsboIndex(t, sc, binding, dword_idx),
+                  value, wrote);
+}
+
+// The two dwords of a 64-bit atomic through CsSsbo64Ptr: the aligned pair of
+// the binding's (biased) index.
+static void CsMarkWrittenPair(Translator& t,
+                              StageContext& sc,
+                              u32 binding,
+                              Id dword_idx,
+                              Id wrote) {
+  if (binding >= sc.cs_shadow.size() || !sc.cs_shadow[binding])
+    return;
+  const Id even =
+      t.And(CsSsboIndex(t, sc, binding, dword_idx), t.U32(~1u));
+  CsMarkWrittenAt(t, sc, binding, even, 0, wrote);
+  CsMarkWrittenAt(t, sc, binding, t.Add(even, t.U32(1)), 0, wrote);
 }
 
 // A 64-bit view of a binding for the _x2 atomics: a second variable on the
@@ -3277,11 +3301,19 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
         if (wide)
           wrote = t.m.Emit(spv::Op::OpLogicalAnd, t.t_bool,
                            {wrote, t.Eq(old.hi, b.hi)});
+      } else if (kind == AtomicOp::kFCmpSwap) {
+        wrote = wide ? FloatCasMatched64(t, old, b)
+                     : FloatCasMatched32(t, old.lo, b.lo);
       }
-      const Id first = wide ? t.And(dword_idx, t.U32(~1u)) : dword_idx;
-      CsMarkWritten(t, sc, binding, first, 0, wrote);
-      if (wide)
-        CsMarkWritten(t, sc, binding, t.Add(first, t.U32(1)), 0, wrote);
+      if (!wide) {
+        CsMarkWritten(t, sc, binding, dword_idx, 0, wrote);
+      } else if (!HostInt64Atomics()) {
+        const Id even = t.And(dword_idx, t.U32(~1u));
+        CsMarkWritten(t, sc, binding, even, 0, wrote);
+        CsMarkWritten(t, sc, binding, t.Add(even, t.U32(1)), 0, wrote);
+      } else {
+        CsMarkWrittenPair(t, sc, binding, dword_idx, wrote);
+      }
     }
     if (glc) {
       t.SetVg(vdata, old.lo);
@@ -4382,7 +4414,9 @@ static void EmitCsMimgStaged(Translator& t,
     const Id old_value = ImageAtomicOp(t, op, ptr, t.Vg(vdata), cmp);
     if (old_value)
       CsMarkWritten(t, sc, binding, dword_idx, 0,
-                    op == 0x10 ? t.Eq(old_value, cmp) : 0);
+                    op == 0x10   ? t.Eq(old_value, cmp)
+                    : op == 0x1d ? FloatCasMatched32(t, old_value, cmp)
+                                 : 0);
     if (glc && old_value)
       t.SetVg(vdata, old_value);
   } else if (pck) {

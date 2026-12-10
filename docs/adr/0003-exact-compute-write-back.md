@@ -40,8 +40,9 @@ already compares against.
   without a usable shadow (imported, truth view, mirror, bypass, zero fill)
   gets a 256-byte sink; the shader skips indices past the shadow's length.
 - With marks the shadow is captured over the whole range buffer at staging,
-  not only the staged prefix, so partially staged ranges merge instead of
-  publishing whole.
+  not only the staged prefix, so partially staged ranges (and subset
+  stagings, which keep the range's tail) merge instead of publishing whole.
+  Truth ranges keep their old capture.
 - Keyed, not inverted: a later unmarked write to the same dword (FLAT through
   the guest table writes the range buffer directly) of the complement must
   still differ from the mark. A collision needs that write to equal value xor
@@ -51,7 +52,9 @@ already compares against.
 
 Out of scope for now (still value-diffed or unmerged): FLAT/runtime-address
 stores, storage-image (`runtime_image`) writes, truth ranges, ranges written
-by copies, fills or the RT bridge.
+by copies, fills or the RT bridge. Tiled (retile) write-backs of texels under
+4 bytes tile the marks bytewise: a key byte of 0 (1 in 256) loses a
+same-value texel, and a marked dword can republish its tiled neighbours.
 
 ## Alternatives
 - Merge against a snapshot (today): cannot see same-value writes; caused hangs.
@@ -78,9 +81,12 @@ by copies, fills or the RT bridge.
 
 ## Acceptance
 - Oracle first: `GcnExecMem.WriteBackPublishesExactlyTheStoredDwords` (a
-  dispatch stores its staged value back; CPU writes the tracking missed land
-  before the write-back) passes, and the compute exec suites pass unchanged.
+  dispatch stores its staged value back and runs a missed and a same-value
+  compare-swap; CPU writes the tracking missed land before the write-back)
+  passes with the option on, and the compute exec suites pass unchanged.
 - GTA VI, 5 runs of 1300 s with the option on: no `gpu-writeback-full`/`-span`
   entry in any crash's `[wrote]` lines, no Xid, crash rate below 1/5.
+- `[cswb] unmerged write-back` lines (whole-range publishes) stay below 5
+  per GTA VI run, against 6-64 before.
 - Dead Cells PS5 and Isaac PS5: no visual change (frame-capture hash at a fixed
   frame, see frame-capture-ab-determinism) and fps within 5%.

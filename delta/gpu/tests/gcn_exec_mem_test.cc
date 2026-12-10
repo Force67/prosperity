@@ -21,13 +21,13 @@
 #include "base/containers/vector.h"
 #include "gpu/gcn/gcn_decode.h"
 #include "gpu/gcn/gcn_translate.h"
+#include "gpu/gcn/translate_options.h"
 #include "gpu/render/command.h"
 #include "gpu/render/compute/compute.h"
 #include "gpu/render/device.h"
 #include "gpu/render/draw/draw_recomp.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/renderer.h"
-#include "gpu/gcn/translate_options.h"
 #include "options/options.h"
 
 // The PS4 command processor signals end-of-pipe through the kernel driver,
@@ -1720,15 +1720,23 @@ TEST_F(GcnExecMem, WriteBackPublishesExactlyTheStoredDwords) {
     in[0][l] = 0xdeadbeef;
   Asm a;
   a.Mubuf(0x1c, 1, 2, kOut * 4);  // the staged value, back to output 0
+  // Compare-swaps: output 2 never matches, output 3 swaps in the same value.
+  a.MovImm(10, 0x5);
+  a.MovImm(11, 0x12345678);
+  a.Mubuf(0x31, 1, 10, (kOut + 2 * kRegion) * 4, true);
+  a.MovImm(10, 0xdeadbeef);
+  a.MovImm(11, 0xdeadbeef);
+  a.Mubuf(0x31, 1, 10, (kOut + 3 * kRegion) * 4, true);
   const Buffer out = Run(a, in, 0, 8, false, [](u32* buf) {
-    for (u32 l = 0; l < kLanes; l++) {
-      buf[kOut + l] = 0x11111111;
-      buf[kOut + kRegion + l] = 0x22222222;
-    }
+    for (u32 l = 0; l < kLanes; l++)
+      for (u32 r = 0; r < 4; r++)
+        buf[kOut + r * kRegion + l] = 0x11111111 * (r + 1);
   });
   for (u32 l = 0; l < kLanes; l++) {
     EXPECT_EQ(out[kOut + l], 0xdeadbeefu) << "stored " << l;
     EXPECT_EQ(out[kOut + kRegion + l], 0x22222222u) << "not stored " << l;
+    EXPECT_EQ(out[kOut + 2 * kRegion + l], 0x33333333u) << "cas missed " << l;
+    EXPECT_EQ(out[kOut + 3 * kRegion + l], 0xdeadbeefu) << "cas matched " << l;
   }
 }
 

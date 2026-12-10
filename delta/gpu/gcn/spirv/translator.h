@@ -1389,6 +1389,8 @@ bool DsUsesGds(const Inst& inst);
 bool DsIsWaveLevel(u32 op);
 
 Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx);
+Id FloatCasMatched32(Translator& t, Id old, Id cmp);
+Id FloatCasMatched64(Translator& t, AtomicPair old, AtomicPair cmp);
 void CsMarkWritten(Translator& t,
                    StageContext& sc,
                    u32 binding,
