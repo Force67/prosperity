@@ -153,6 +153,8 @@ bool MirrorCopy(u64 base,
   }
   if (!list)
     list = g_cs.list;
+  if (to_guest)
+    host_memory::NoteEmulatorWrite(base, bytes, "mirror-to-guest");
   list->ProfileBegin(to_guest ? 3 : 16);
   list->Barrier(kAccessComputeRW | kAccessCopyRW, rhi::kAccessCopyWrite);
   for (const auto& [import, span] : pieces) {
@@ -424,10 +426,13 @@ bool MirrorResolve(u64 first, u64 end) {
       if (!o.state.compare_exchange_weak(s, s | kOwnBusy,
                                          base::memory_order_acq_rel))
         continue;
-      for (u32 i = 0; i < o.spans; i++)
+      for (u32 i = 0; i < o.spans; i++) {
+        host_memory::NoteEmulatorWrite(block + o.lo[i], o.hi[i] - o.lo[i],
+                                       "mirror-copyback");
         Device().CopyAfter(g_cs.mirror, MirrorOffset(block) + o.lo[i], o.import,
                            o.import_offset + o.lo[i], o.hi[i] - o.lo[i],
                            s & kOwnSubmission);
+      }
       ::mprotect(reinterpret_cast<void*>(block), kMirrorBlock,
                  PROT_READ | PROT_WRITE | PROT_EXEC);
       NoteProt(o, 2);
@@ -484,9 +489,11 @@ void MirrorForget(u64 base, u64 bytes) {
         static_cast<u32>(base::Min(block + kMirrorBlock, end) - block);
     if (s & kOwnProtected) {
       const auto copy_back = [&](u32 lo, u32 hi) {
-        if (lo < hi)
-          Device().CopyAfter(g_cs.mirror, MirrorOffset(block) + lo, o.import,
-                             o.import_offset + lo, hi - lo, s & kOwnSubmission);
+        if (lo >= hi)
+          return;
+        host_memory::NoteEmulatorWrite(block + lo, hi - lo, "mirror-forget");
+        Device().CopyAfter(g_cs.mirror, MirrorOffset(block) + lo, o.import,
+                           o.import_offset + lo, hi - lo, s & kOwnSubmission);
       };
       for (u32 i = 0; i < o.spans; i++) {
         copy_back(o.lo[i], base::Min(o.hi[i], cut_lo));
@@ -1069,9 +1076,9 @@ bool RecordWordMerge(u64 run, u64 to, const MirrorShadow& shadow) {
     rhi::Buffer* src,
     const base::Vector<base::Pair<u64, u64>>& skip,
     u64 src_off = 0,
-    const MergeOperand* shadow = nullptr) {
-  host_memory::NoteEmulatorWrite(
-      base, n, shadow ? "gpu-writeback-merged" : "gpu-writeback");
+    const MergeOperand* shadow = nullptr,
+    const char* tag = "gpu-writeback") {
+  host_memory::NoteEmulatorWrite(base, n, shadow ? "gpu-writeback-merged" : tag);
   if (via != GuestWriteVia::kByOwner) {
     RecordGuestWrite(c, via == GuestWriteVia::kMirror, base, n, src, skip,
                      src_off, shadow);
@@ -1156,6 +1163,15 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
   const bool shadowed = e.shadow && e.staged_stamp &&
                         e.shadow_stamp == e.staged_stamp &&
                         e.shadow_bytes >= staged_bytes;
+  if (!shadowed && !retile) {
+    static u32 logged = 0;
+    if (logged++ < 24)
+      BASE_LOGI("cswb",
+                "unmerged write-back {:#x}+{:#x}: shadow={} stamps {}/{} "
+                "bytes {:#x}/{:#x} truth={} res.written={}",
+                base, n, e.shadow != nullptr, e.shadow_stamp, e.staged_stamp,
+                e.shadow_bytes, staged_bytes, e.truth, e.res.written);
+  }
   MergeOperand shadow{e.shadow, 0};
   if (retile) {
     // Both sides are tiled over the same guest read, so a texel the dispatches
@@ -1185,7 +1201,8 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
   base::Sort(skip.begin(), skip.end());
   *kept = !skip.empty();
   RecordPreparedGuestWrite(c, via, base, n, src, skip, 0,
-                           shadowed && shadow.buffer ? &shadow : nullptr);
+                           shadowed && shadow.buffer ? &shadow : nullptr,
+                           "gpu-writeback-full");
   e.fill_kept.clear();
   MarkPending(e);
   return true;
@@ -1217,8 +1234,12 @@ bool GpuWriteBackSpan(u64 base, CsRange& e, u64 lo, u64 hi) {
       if (base::Max(slo, lo) < base::Min(shi, hi))
         skip.emplace_back(base::Max(slo, lo), base::Min(shi, hi));
   base::Sort(skip.begin(), skip.end());
-  RecordPreparedGuestWrite(g_cs.list, via, lo, hi - lo, e.buf, skip,
-                           lo - base);
+  const bool shadowed = e.shadow && e.staged_stamp &&
+                        e.shadow_stamp == e.staged_stamp &&
+                        e.shadow_bytes >= hi - base;
+  const MergeOperand shadow{e.shadow, lo - base};
+  RecordPreparedGuestWrite(g_cs.list, via, lo, hi - lo, e.buf, skip, lo - base,
+                           shadowed ? &shadow : nullptr, "gpu-writeback-span");
   MarkPending(e);
   e.published.emplace_back(lo, hi);
   return true;
@@ -1267,7 +1288,8 @@ bool WriteTextureToGuest(rhi::Texture* texture,
   TransitionImage(c, texture, state, old_state, aspect);
   RecordImageTiling(c, *table, raw, 0, tiled_bytes, pixels, linear_bytes,
                     false);
-  RecordPreparedGuestWrite(c, via, base, tiled.size, raw, {});
+  RecordPreparedGuestWrite(c, via, base, tiled.size, raw, {}, 0, nullptr,
+                           "gpu-writeback-retile");
   return true;
 }
 
@@ -1519,7 +1541,8 @@ bool GpuWriteGuest(u64 dst, u64 bytes, rhi::Buffer* src, u64 src_off) {
   GuestWriteVia via;
   if (!g_cs.batch_open || !PrepareGuestWrite(dst, bytes, &via))
     return false;
-  RecordPreparedGuestWrite(g_cs.list, via, dst, bytes, src, {}, src_off);
+  RecordPreparedGuestWrite(g_cs.list, via, dst, bytes, src, {}, src_off,
+                           nullptr, "gpu-writeback-copy");
   return true;
 }
 
