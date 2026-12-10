@@ -16,6 +16,7 @@
 #include "base/threading/lock_guard.h"
 #include "base/time/time.h"
 #include "gpu/gcn/gcn_resource.h"
+#include "gpu/gcn/translate_options.h"
 #include "gpu/guest_memory.h"
 #include "gpu/render/debug/gpu_timeline.h"
 #include "gpu/render/debug/trace.h"
@@ -164,10 +165,24 @@ void MergeSameBase(ComputeInfo& ci) {
     }
 }
 
+// Where a dispatch's marks go for a written binding without a staged shadow.
+static rhi::Buffer* ShadowSink() {
+  static rhi::Buffer* sink = nullptr;
+  static const guest::SessionReset reset_sink([] {
+    if (sink && HasDevice())
+      Device().Destroy(sink);
+    sink = nullptr;
+  });
+  if (!sink)
+    sink = CreateCsBuffer(256, rhi::kBufferStorage, Place(Traffic::kGpuOnly));
+  return sink;
+}
+
 void PrebuildComputePipeline(const base::Vector<u32>& spirv,
                              u32 num_res,
                              int guest_memory_binding,
-                             const base::Vector<int>& textures) {
+                             const base::Vector<int>& textures,
+                             const base::Vector<int>& shadows) {
   if (!g_backend.device || spirv.empty())
     return;
   const auto slot = base::MakeShared<PrebuiltSlot>();
@@ -179,7 +194,8 @@ void PrebuildComputePipeline(const base::Vector<u32>& spirv,
     g_cs.prebuilt.emplace(key, slot);
   }
   PrebuiltCs built;
-  built.set_layout = CsSetLayout(num_res, -1, guest_memory_binding, textures);
+  built.set_layout =
+      CsSetLayout(num_res, -1, guest_memory_binding, textures, shadows);
   if (built.set_layout)
     built.layout = CsPipelineLayout(built.set_layout);
   if (built.layout)
@@ -1246,7 +1262,11 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
         e.rt_sourced = false;
         e.staged_stamp = ++g_cs.dirty_stamp;
         if (ci.res[i].written)
-          CaptureStageShadow(e, copy_bytes);
+          CaptureStageShadow(
+              e, kCsWriteMask
+                     ? base::Min<u64>(base::Max(copy_bytes, sz[i]),
+                                      e.buf->desc().size)
+                     : copy_bytes);
       }
       e.gpu_dirty = false;
       e.write_seq++;
@@ -1364,7 +1384,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
   g_stats.ns_cs_in += NowNs() - t_in0;
 
   rhi::BindingWrite
-      wr[ComputeInfo::kMaxResources + 2 + ComputeInfo::kMaxTextures];
+      wr[2 * ComputeInfo::kMaxResources + 2 + ComputeInfo::kMaxTextures];
   for (u32 i = 0; i < ci.num_res; i++)
     bind_off[i] = ci.res[i].zero_fill ? 0
                   : bypass_buf[i]     ? bypass_off[i]
@@ -1409,6 +1429,33 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     wr[nwrite].buffer = guest_table;
     wr[nwrite].range = guest_table_bytes;
     nwrite++;
+  }
+  // A written binding's stores mark its range's staged shadow, at the same
+  // offset: the shadow is a copy of the range buffer from offset 0.
+  for (int shadow_binding : ci.recomp->shadows) {
+    rhi::BindingWrite& w = wr[nwrite++];
+    w = {};
+    w.binding = static_cast<u32>(shadow_binding);
+    w.buffer = ShadowSink();
+    w.range = 256;
+    for (u32 i = 0; i < ci.num_res; i++) {
+      if (gcn::kCsShadowBindingBase + ci.res[i].binding !=
+          static_cast<u32>(shadow_binding))
+        continue;
+      if (ci.res[i].zero_fill || truth_view[i] || mirror_res[i] ||
+          bypass_buf[i])
+        break;
+      const CsRange& e =
+          g_cs.ranges[parent_base[i] ? parent_base[i] : ci.res[i].base];
+      if (e.imported || !e.shadow || e.shadow->desc().size <= wr[i].offset)
+        break;
+      w.buffer = e.shadow;
+      w.offset = wr[i].offset;
+      w.range = base::Min(wr[i].range, e.shadow->desc().size - wr[i].offset);
+      break;
+    }
+    if (!w.buffer)
+      return CsDeclined(ci, "shadow-sink");
   }
 
   if (ci.num_tex && g_cs.batch_open && !g_cs.batches[g_cs.batch_cur].in_frame &&

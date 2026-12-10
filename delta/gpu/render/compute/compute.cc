@@ -82,7 +82,8 @@ rhi::Buffer* CreateCsBuffer(u64 size,
 rhi::BindGroupLayout* CsSetLayout(u32 num_res,
                                   int gds_binding,
                                   int guest_memory_binding,
-                                  const base::Vector<int>& textures) {
+                                  const base::Vector<int>& textures,
+                                  const base::Vector<int>& shadows) {
   rhi::BindGroupLayoutDesc desc;
   for (int binding : textures)
     if (binding >= 0)
@@ -92,6 +93,10 @@ rhi::BindGroupLayout* CsSetLayout(u32 num_res,
   for (u32 i = 0; i < num_res; i++)
     desc.bindings.push_back(
         {i, rhi::BindingType::kStorageBuffer, rhi::kStageCompute});
+  for (int binding : shadows)
+    desc.bindings.push_back({static_cast<u32>(binding),
+                             rhi::BindingType::kStorageBuffer,
+                             rhi::kStageCompute});
   if (gds_binding >= 0)
     desc.bindings.push_back({static_cast<u32>(gds_binding),
                              rhi::BindingType::kStorageBuffer,
@@ -141,7 +146,8 @@ bool TakeAsyncCsPipe(const ComputeInfo& ci, u64 key, CsPipe& cp) {
     auto pending = base::MakeShared<PendingCs>();
     pending->set_layout =
         CsSetLayout(ci.num_res, ci.gds_binding,
-                    ci.recomp->guest_memory_binding, ci.recomp->textures);
+                    ci.recomp->guest_memory_binding, ci.recomp->textures,
+                    ci.recomp->shadows);
     if (!pending->set_layout)
       return false;
     pending->layout = CsPipelineLayout(pending->set_layout);
@@ -221,7 +227,8 @@ CsPipe* GetCsPipe(const ComputeInfo& ci) {
   } else {
     cp.set_layout =
         CsSetLayout(ci.num_res, ci.gds_binding,
-                    ci.recomp->guest_memory_binding, ci.recomp->textures);
+                    ci.recomp->guest_memory_binding, ci.recomp->textures,
+                    ci.recomp->shadows);
     if (!cp.set_layout)
       return nullptr;
     cp.layout = CsPipelineLayout(cp.set_layout);

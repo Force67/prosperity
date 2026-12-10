@@ -32,6 +32,8 @@ inline constexpr u32 kGdsLockBase = kGwsBase + 64;
 inline constexpr u32 kGdsLockDwords = 64;
 inline constexpr u32 kGdsBufferDwords = kGdsLockBase + kGdsLockDwords;
 inline constexpr u32 kCsTexBindingBase = 512;
+// The staged shadow of resource binding b sits at kCsShadowBindingBase + b.
+inline constexpr u32 kCsShadowBindingBase = 1024;
 
 inline constexpr u32 kLdsWaves = 1024;
 inline constexpr u32 kLdsMaxDwords = 4096;
@@ -251,6 +253,8 @@ struct RecompiledCs {
   bool orders_shared_memory = false;
   base::Vector<int> textures;
   u64 textures_3d = 0;
+  // Shadow bindings (kCsShadowBindingBase + resource) the stores mark.
+  base::Vector<int> shadows;
 };
 
 // What a compute shader is translated from.

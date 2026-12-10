@@ -27,6 +27,7 @@
 #include "gpu/render/draw/draw_recomp.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/renderer.h"
+#include "gpu/gcn/translate_options.h"
 #include "options/options.h"
 
 // The PS4 command processor signals end-of-pipe through the kernel driver,
@@ -309,11 +310,13 @@ class GcnExecMem : public testing::Test {
   // Runs `body` between the common prologue (v0 lane, v1 = lane*4,
   // v20 = lane*8, v2..v9 = inputs 0..7, m0 = 0) and an epilogue storing
   // v10..v(10+outputs-1) to the output regions. Returns the whole buffer.
+  // `between` runs once the dispatch has executed, before its write-back.
   Buffer Run(const Asm& body,
              const Inputs& in,
              u32 outputs,
              u32 lds_granules = 8,
-             bool flat = false) {
+             bool flat = false,
+             void (*between)(u32* buf) = nullptr) {
     if (stage != Stage::kCs)
       return RunGfx(body, in, outputs);
     Asm a;
@@ -378,6 +381,11 @@ class GcnExecMem : public testing::Test {
     ci.user_data[5] = static_cast<u32>(base >> 32);
     auto& renderer = gpu::render::DefaultRenderer();
     EXPECT_TRUE(gpu::render::Dispatch(renderer, ci));
+    if (between) {
+      EXPECT_TRUE(
+          gpu::render::WaitSubmission(gpu::render::SubmitRecordedWork()));
+      between(buf);
+    }
     EXPECT_TRUE(gpu::render::FlushCsWrites(renderer) &&
                 gpu::render::SettleGuestWrites(0, ~0ull >> 1, "test"));
     std::memcpy(out.data(), buf, sizeof(out));
@@ -1699,6 +1707,29 @@ void StoresCase(GcnExecMem* test) {
 
 TEST_F(GcnExecMem, BufferStoresWriteOnlyTheirBytes) {
   StoresCase(this);
+}
+
+// The write-back publishes every dword a dispatch stored, one that kept its
+// staged value included, and no other: a CPU write the tracking missed
+// survives where the dispatch did not store.
+TEST_F(GcnExecMem, WriteBackPublishesExactlyTheStoredDwords) {
+  if (!gpu::kCsWriteMask)
+    GTEST_SKIP() << "Needs DELTA_GPU_CS_WRITE_MASK";
+  Inputs in{};
+  for (u32 l = 0; l < kLanes; l++)
+    in[0][l] = 0xdeadbeef;
+  Asm a;
+  a.Mubuf(0x1c, 1, 2, kOut * 4);  // the staged value, back to output 0
+  const Buffer out = Run(a, in, 0, 8, false, [](u32* buf) {
+    for (u32 l = 0; l < kLanes; l++) {
+      buf[kOut + l] = 0x11111111;
+      buf[kOut + kRegion + l] = 0x22222222;
+    }
+  });
+  for (u32 l = 0; l < kLanes; l++) {
+    EXPECT_EQ(out[kOut + l], 0xdeadbeefu) << "stored " << l;
+    EXPECT_EQ(out[kOut + kRegion + l], 0x22222222u) << "not stored " << l;
+  }
 }
 
 class GcnExecMemGfx : public GcnExecMem,

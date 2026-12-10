@@ -35,7 +35,8 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci);
 void PrebuildComputePipeline(const base::Vector<u32>& spirv,
                              u32 num_res,
                              int guest_memory_binding,
-                             const base::Vector<int>& textures);
+                             const base::Vector<int>& textures,
+                             const base::Vector<int>& shadows);
 
 bool FlushCsWrites(Renderer& renderer, const char* why = "all");
 // FlushCsWrites for the ranges a CPU-side reader has asked for before; the

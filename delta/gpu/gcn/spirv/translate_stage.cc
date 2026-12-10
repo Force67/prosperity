@@ -4,6 +4,7 @@
 #include "base/strings/to_string.h"
 #include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/spirv/translator.h"
+#include "gpu/gcn/translate_options.h"
 
 namespace gpu::gcn {
 
@@ -43,7 +44,7 @@ bool TranslateDepthOnlyPs(Translator& t) {
   return true;
 }
 
-void DeclareCsBuffers(Translator& t, StageContext& sc, const RecompiledCs& r) {
+void DeclareCsBuffers(Translator& t, StageContext& sc, RecompiledCs& r) {
   const Id t_run = t.m.TypeRuntimeArray(t.t_u);
   t.m.Decorate(t_run, spv::Decoration::ArrayStride, {4});
   const Id t_buf = t.m.TypeStruct({t_run});
@@ -58,9 +59,19 @@ void DeclareCsBuffers(Translator& t, StageContext& sc, const RecompiledCs& r) {
     return v;
   };
   sc.cs_ssbo.resize(r.resources.size());
-  for (const CsResource& res : r.resources)
+  sc.cs_shadow.assign(r.resources.size(), 0);
+  r.shadows.clear();
+  for (const CsResource& res : r.resources) {
     sc.cs_ssbo[res.binding] =
         declare(res.binding, "buf" + base::ToString(res.binding));
+    if (kCsWriteMask && res.written && !res.runtime_address &&
+        !res.runtime_image) {
+      sc.cs_shadow[res.binding] =
+          declare(kCsShadowBindingBase + res.binding,
+                  "shadow" + base::ToString(res.binding));
+      r.shadows.push_back(static_cast<int>(kCsShadowBindingBase + res.binding));
+    }
+  }
   if (r.gds_binding >= 0)
     sc.gds_var = declare(static_cast<u32>(r.gds_binding), "gds");
 }

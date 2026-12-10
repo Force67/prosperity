@@ -25,49 +25,33 @@ real GPU write and a later shader spins on the stale value. A diff against a
 snapshot cannot tell "not written" from "written with the same value".
 
 ## Decision
-Track writes, not values.
-- Every compute range that a dispatch writes gets a write mask: one bit per
-  dword of the range, in a device buffer next to `e.buf`
-  (`CsRange::written_mask`, `ceil(bytes / 4 / 8)` bytes, cleared with
-  `FillBuffer` when the range is (re)staged and after each publish).
-- The RDNA/GCN compute translators emit, for every store to a buffer binding
-  (MUBUF/MTBUF/FLAT/global stores, buffer atomics, LDS-to-buffer is not a
-  store), an `OpAtomicOr` of the dword's bit into the binding's mask, right
-  after the store and under the same EXEC predicate (`CsStoreInBounds`,
-  10882da7). Image stores to staged images do the same on their linear byte
-  offset. The mask binding is an extra storage buffer per written resource;
-  bindings without writes get none.
-- Write-back (`GpuWriteBack`, `GpuWriteBackSpan`) records a scatter copy:
-  a small compute kernel reads the mask and copies only marked dwords from
-  `e.buf` to the guest destination (import or mirror). The word-merge shader
-  and the shadow path go away for masked ranges. Ranges whose writes cannot be
-  masked (unsupported store forms, ranges written by copies/fills) keep the
-  whole-range publish and are counted (`[cswb] unmasked=`).
+Track writes, not values, by marking them in the staged shadow the word merge
+already compares against.
+- Every store a compute shader makes through a resource binding (buffer and
+  typed stores, d16/sub-dword stores, buffer and image atomics, image stores to
+  staged images) also writes the dword's shadow word: the stored value xor a
+  nonzero key derived from the dword index. A compare-swap marks only when it
+  matched. The merge ("publish where result != shadow") then publishes every
+  marked dword, a same-value write included, and no unmarked dword it did not
+  change.
+- The shadow is bound at `kCsShadowBindingBase + binding` with the same
+  offset and range as the data binding (the shadow is a copy of the range
+  buffer from offset 0), so stores need no extra push constants. A binding
+  without a usable shadow (imported, truth view, mirror, bypass, zero fill)
+  gets a 256-byte sink; the shader skips indices past the shadow's length.
+- With marks the shadow is captured over the whole range buffer at staging,
+  not only the staged prefix, so partially staged ranges merge instead of
+  publishing whole.
+- Keyed, not inverted: a later unmarked write to the same dword (FLAT through
+  the guest table writes the range buffer directly) of the complement must
+  still differ from the mark. A collision needs that write to equal value xor
+  key exactly.
 - Behind `DELTA_GPU_CS_WRITE_MASK` (default off) until the acceptance below
   passes, then default on.
 
-Review (DeepSeek, spar11) tightened the decision:
-- Coverage per store path, each inside its own gate: `CsSsboStore` inside the
-  `CsStoreInBounds` body; runtime-address/physical stores (`CsGuestStore`,
-  `EmitGuestGlobal`, `CsGuestStoreMasked`, linear image stores) inside their
-  `allowed`/`valid` blocks, keyed by the guest window's range base; staged
-  image stores and image atomics in the linear staging index. Storage-image
-  (`runtime_image`) writes, truth views and mirror/bypass bindings are out of
-  scope first: their ranges stay unmasked and counted.
-- Retry loops (CAS, `EmitLockedRmw64`) set the bit only on the success path.
-- One mask base push constant per binding; every binding of a written-capable
-  shader keeps a mask slot (unwritten ones bound to a scratch buffer) so the
-  set layout depends on the shader, not the dispatch.
-- The OR is wave-coalesced (ballot per mask word, one atomic per word per
-  wave) with relaxed, device-local semantics.
-- Clearing: only the published span's bits after `GpuWriteBackSpan`; the
-  `e.published` early return tests the mask; staging clears at every stage
-  point (`RefreshGuestWindow`, RT/image staging, buffer reallocation) but
-  never on a shadow capture; folds and truth retiles move bits with the data.
-  The mask buffer joins batch hazard tracking like the data buffer.
-- The scatter ANDs out `cpu_writes`/`fill_kept` spans and writes un-owned
-  mirror blocks straight to the import (the `kByOwner` split), so no stale
-  mirror word is republished.
+Out of scope for now (still value-diffed or unmerged): FLAT/runtime-address
+stores, storage-image (`runtime_image`) writes, truth ranges, ranges written
+by copies, fills or the RT bridge.
 
 ## Alternatives
 - Merge against a snapshot (today): cannot see same-value writes; caused hangs.
@@ -78,23 +62,25 @@ Review (DeepSeek, spar11) tightened the decision:
   report; a CPU write between record and execution is missed.
 - Coarser masks (64 KiB pages): a partial page write republishes the rest of
   the page; the clobbered objects are smaller than a page.
+- A separate bit-per-dword mask buffer with an atomic OR per store and a
+  scatter publish kernel (the first draft of this ADR): no collisions, but
+  needs a mask base per binding (push constants are full), new hazards and a
+  new publish path. Marking the shadow reuses the existing merge.
 
 ## Consequences
-- Better: a GPU write always lands, an untouched word never moves. Late
+- Better: a GPU store always lands, an untouched word never moves. Late
   write-backs stop clobbering streamed data; zero-writes are kept.
-- Worse: a wave-coalesced atomic per store in written bindings (store-bound
-  kernels may still lose 2x); mask buffers (1/32 of written range bytes); a
-  scatter kernel per write-back instead of a copy; a mask slot per binding.
-  Must be measured.
-- Commits us to: every new store path in the translators also writes the mask,
-  or the range falls back to unmasked publish.
+- Worse: one more store (and a length check) per store in written bindings;
+  full-range shadow copies at staging (VRAM and copy bandwidth); a 2^-32-ish
+  chance per dword that an unmarked FLAT write collides with a mark.
+- Commits us to: every new store path through a resource binding calls
+  `CsMarkWritten`.
 
 ## Acceptance
-- CPU oracle first: `tools/gcn_interp.py` replays a captured dispatch and the
-  mask it predicts matches the GPU mask bit for bit on three captured GTA VI
-  dispatches (including one that writes zeros) before any default-on run.
+- Oracle first: `GcnExecMem.WriteBackPublishesExactlyTheStoredDwords` (a
+  dispatch stores its staged value back; CPU writes the tracking missed land
+  before the write-back) passes, and the compute exec suites pass unchanged.
 - GTA VI, 5 runs of 1300 s with the option on: no `gpu-writeback-full`/`-span`
   entry in any crash's `[wrote]` lines, no Xid, crash rate below 1/5.
 - Dead Cells PS5 and Isaac PS5: no visual change (frame-capture hash at a fixed
   frame, see frame-capture-ab-determinism) and fps within 5%.
-- `[cswb] unmasked=` reported per frame; below 5% of write-back bytes in GTA VI.

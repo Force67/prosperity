@@ -1069,6 +1069,7 @@ struct StageContext {
   base::HashMap<u32, u32> cs_bind;
   u32 cs_cur_pc = 0;
   base::Vector<Id> cs_ssbo;
+  base::Vector<Id> cs_shadow;
   base::HashMap<u32, Id> cs_ssbo64;
   Id cs_bounds_var = 0;
   Id cs_guest_table = 0, cs_guest_translate = 0;
@@ -1388,6 +1389,12 @@ bool DsUsesGds(const Inst& inst);
 bool DsIsWaveLevel(u32 op);
 
 Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx);
+void CsMarkWritten(Translator& t,
+                   StageContext& sc,
+                   u32 binding,
+                   Id dword_idx,
+                   Id value = 0,
+                   Id wrote = 0);
 Id CsSsboLoad(Translator& t, StageContext& sc, u32 binding, Id dword_idx);
 Id CsSsboBound(Translator& t, StageContext& sc, u32 binding);
 // Declares the guest address map at (`set`, `binding`) and the function
@@ -1411,7 +1418,7 @@ struct CsBuiltins {
   Id group_id = 0;
 };
 // One storage buffer per resource, then GDS when the shader uses it.
-void DeclareCsBuffers(Translator& t, StageContext& sc, const RecompiledCs& r);
+void DeclareCsBuffers(Translator& t, StageContext& sc, RecompiledCs& r);
 void DeclareCsLds(Translator& t, StageContext& sc);
 // User data plus the dispatch bounds; returns the push-constant variable.
 Id DeclareCsPushBlock(Translator& t, StageContext& sc);

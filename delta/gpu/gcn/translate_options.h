@@ -18,5 +18,8 @@ DELTA_OPTION_INLINE(bool, kGpuNokill, "DELTA_GPU_NOKILL", false);
 DELTA_OPTION_INLINE(const char*, kSpvDump, "DELTA_GPU_SPVDUMP", nullptr);
 DELTA_OPTION_INLINE(u32, kGpuPsVgpr, "DELTA_GPU_PSVGPR", 0);
 DELTA_OPTION_INLINE(bool, kAgcTrace, "DELTA_AGC_TRACE", false);
+// Compute stores also mark their dword in the range's staged shadow, so a
+// write-back publishes exactly the dwords the dispatches wrote.
+DELTA_OPTION_INLINE(bool, kCsWriteMask, "DELTA_GPU_CS_WRITE_MASK", false);
 
 }  // namespace gpu

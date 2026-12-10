@@ -132,6 +132,37 @@ Id CsSsboPtr(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
   return SsboPtr(t, sc.cs_ssbo[binding], CsSsboIndex(t, sc, binding, dword_idx));
 }
 
+// Marks a dword the dispatch wrote, when `wrote` (or always): its staged
+// shadow word becomes the dword xor a nonzero per-index key, so the write-back
+// publishes it even when the value is unchanged. Keyed rather than inverted:
+// a later unmarked write (FLAT through the guest table) of the complement
+// must still differ. `value` 0 reloads the dword.
+void CsMarkWritten(Translator& t,
+                   StageContext& sc,
+                   u32 binding,
+                   Id dword_idx,
+                   Id value,
+                   Id wrote) {
+  if (binding >= sc.cs_shadow.size() || !sc.cs_shadow[binding])
+    return;
+  const Id idx = CsSsboIndex(t, sc, binding, dword_idx);
+  if (!value)
+    value = SsboLoad(t, sc.cs_ssbo[binding], idx);
+  Id mark = t.Ult(idx, t.m.Emit(spv::Op::OpArrayLength, t.t_u,
+                                {sc.cs_shadow[binding], 0}));
+  if (wrote)
+    mark = t.m.Emit(spv::Op::OpLogicalAnd, t.t_bool, {wrote, mark});
+  const Id body = t.m.NewBlock(), merge = t.m.NewBlock();
+  t.m.SelectionMerge(merge);
+  t.m.BranchConditional(mark, body, merge);
+  t.m.OpenBlock(body);
+  const Id key = t.Or(t.Mul(t.Add(idx, t.U32(1)), t.U32(0x9E3779B9u)),
+                     t.U32(1));
+  t.m.Store(SsboPtr(t, sc.cs_shadow[binding], idx), t.Xor(value, key));
+  t.m.Branch(merge);
+  t.m.OpenBlock(merge);
+}
+
 // A 64-bit view of a binding for the _x2 atomics: a second variable on the
 // same descriptor. The qword is the aligned pair holding `dword_idx`.
 static Id CsSsbo64Ptr(Translator& t,
@@ -209,6 +240,7 @@ void CsSsboStore(Translator& t,
     return;
   CsStoreInBounds(t, sc, binding, dword_idx, [&] {
     t.m.Store(CsSsboPtr(t, sc, binding, dword_idx), value);
+    CsMarkWritten(t, sc, binding, dword_idx, value);
   });
 }
 int CsBindingFor(StageContext& sc, u32 pc) {
@@ -685,6 +717,7 @@ void StoreFormattedComponent(Translator& t,
         [&](Id idx, Id raw) {
           t.m.Store(CsSsboPtr(t, sc, binding, idx), raw);
         });
+    CsMarkWritten(t, sc, binding, st.idx, 0, st.keep);
   });
 }
 
@@ -716,6 +749,7 @@ void StoreSubDword(Translator& t,
     EmitAtomic32(t, CsSsboPtr(t, sc, binding, idx),
                  spv::StorageClass::StorageBuffer, spv::Scope::Device,
                  AtomicOp::kMskor, mask, field);
+    CsMarkWritten(t, sc, binding, idx);
   });
 }
 
@@ -3235,6 +3269,20 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
                          spv::StorageClass::StorageBuffer, spv::Scope::Device,
                          kind, a, b);
     }
+    if (!sc.cs_runtime_resources.count(binding)) {
+      // A compare-swap writes only when it matched.
+      Id wrote = 0;
+      if (kind == AtomicOp::kCmpSwap) {
+        wrote = t.Eq(old.lo, b.lo);
+        if (wide)
+          wrote = t.m.Emit(spv::Op::OpLogicalAnd, t.t_bool,
+                           {wrote, t.Eq(old.hi, b.hi)});
+      }
+      const Id first = wide ? t.And(dword_idx, t.U32(~1u)) : dword_idx;
+      CsMarkWritten(t, sc, binding, first, 0, wrote);
+      if (wide)
+        CsMarkWritten(t, sc, binding, t.Add(first, t.U32(1)), 0, wrote);
+    }
     if (glc) {
       t.SetVg(vdata, old.lo);
       if (wide)
@@ -4330,8 +4378,11 @@ static void EmitCsMimgStaged(Translator& t,
     const bool glc = (w >> 13) & 1;
     const Id ptr = CsSsboPtr(t, sc, binding, dword_idx);
     const bool swap2 = op == 0x10 || op == 0x1d;
-    const Id old_value = ImageAtomicOp(t, op, ptr, t.Vg(vdata),
-                                       swap2 ? t.Vg(vdata + 1) : t.U32(0));
+    const Id cmp = swap2 ? t.Vg(vdata + 1) : t.U32(0);
+    const Id old_value = ImageAtomicOp(t, op, ptr, t.Vg(vdata), cmp);
+    if (old_value)
+      CsMarkWritten(t, sc, binding, dword_idx, 0,
+                    op == 0x10 ? t.Eq(old_value, cmp) : 0);
     if (glc && old_value)
       t.SetVg(vdata, old_value);
   } else if (pck) {

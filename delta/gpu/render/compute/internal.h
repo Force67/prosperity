@@ -115,7 +115,8 @@ rhi::Buffer* CreateCsBuffer(u64 size,
 rhi::BindGroupLayout* CsSetLayout(u32 num_res,
                                   int gds_binding,
                                   int guest_memory_binding,
-                                  const base::Vector<int>& textures);
+                                  const base::Vector<int>& textures,
+                                  const base::Vector<int>& shadows);
 
 rhi::PipelineLayout* CsPipelineLayout(rhi::BindGroupLayout* set_layout);
 
