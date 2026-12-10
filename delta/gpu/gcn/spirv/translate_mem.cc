@@ -4659,8 +4659,8 @@ u32 GraphicsLdsDwords(const Program& program, const u8* reachable) {
     switch (inst.opcode) {
       case 176:
       case 177:
-        reach = (w & 0xFFFF) + 4u;
-        break;
+        // Based at M0, unknown here.
+        return kGraphicsLdsDwords;
       case 14:
       case 55:
       case 78:
