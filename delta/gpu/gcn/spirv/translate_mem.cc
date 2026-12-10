@@ -3826,9 +3826,14 @@ static void EmitCsMimgStaged(Translator& t,
                                  logical_or(t.Eq(nfmt, t.U32(4)),
                                             logical_or(t.Eq(nfmt, t.U32(5)),
                                                        t.Eq(nfmt, t.U32(7)))));
-  const Id is_rg16f = t.rdna_sources
-                          ? is_gfmt({29})
-                          : t.LAnd(t.Eq(dfmt, t.U32(5)), t.Eq(nfmt, t.U32(7)));
+  const Id is_rg16_unorm = t.rdna_sources
+                               ? is_gfmt({23})
+                               : t.LAnd(t.Eq(dfmt, t.U32(5)), is_unorm);
+  // 16_16 UNORM shares the half path: unpack16 / pack16 pick UNORM for it.
+  const Id is_rg16f = logical_or(
+      is_rg16_unorm, t.rdna_sources
+                         ? is_gfmt({29})
+                         : t.LAnd(t.Eq(dfmt, t.U32(5)), t.Eq(nfmt, t.U32(7))));
   const Id is_rg16_signed =
       t.rdna_sources ? is_gfmt({28})
                      : t.LAnd(t.Eq(dfmt, t.U32(5)), t.Eq(nfmt, t.U32(5)));
@@ -3854,7 +3859,8 @@ static void EmitCsMimgStaged(Translator& t,
       is_rgba16_unorm,
       t.rdna_sources ? is_gfmt({71})
                      : t.LAnd(t.Eq(dfmt, t.U32(12)), t.Eq(nfmt, t.U32(7))));
-  const Id is_unorm16 = logical_or(is_r16_unorm, is_rgba16_unorm);
+  const Id is_unorm16 = logical_or(logical_or(is_r16_unorm, is_rgba16_unorm),
+                                   is_rg16_unorm);
   const auto unpack16 = [&](Id word) {
     const Id half = t.m.ExtInst(t.t_v2, GLSLstd450UnpackHalf2x16, {word});
     const Id unorm = t.m.ExtInst(t.t_v2, GLSLstd450UnpackUnorm2x16, {word});
@@ -3877,7 +3883,7 @@ static void EmitCsMimgStaged(Translator& t,
   const Id f11_wide = packed11 ? t.m.ConstBool(false) : is_r11g11b10f;
   // 2_10_10_10 UNORM: R in the low ten bits, alpha in the top two.
   const Id is_rgb10a2 = t.rdna_sources
-                            ? t.m.ConstBool(false)
+                            ? is_gfmt({50})
                             : t.LAnd(t.Eq(dfmt, t.U32(9)), is_unorm);
   const auto unpack10 = [&](Id word, int channel) {
     const u32 bits = channel < 3 ? 10 : 2;
@@ -3939,9 +3945,14 @@ static void EmitCsMimgStaged(Translator& t,
                           : t.F32(1.f);
   };
   const Id is_int =
-      t.rdna_sources
-          ? is_gfmt({5, 18, 20, 21, 27, 28, 60, 61, 62, 63, 69, 70, 75, 76})
-          : logical_or(t.Eq(nfmt, t.U32(4)), t.Eq(nfmt, t.U32(5)));
+      t.rdna_sources ? is_gfmt({5, 11, 12, 18, 20, 21, 27, 28, 60, 61, 62, 63,
+                                69, 70, 75, 76})
+                     : logical_or(t.Eq(nfmt, t.U32(4)), t.Eq(nfmt, t.U32(5)));
+  // 16 UINT / SINT, staged one dword per texel.
+  const Id is_r16i =
+      t.rdna_sources ? is_gfmt({11, 12}) : t.LAnd(t.Eq(dfmt, t.U32(2)), is_int);
+  const Id is_r16_signed =
+      t.rdna_sources ? is_gfmt({12}) : t.Eq(nfmt, t.U32(5));
   const Id is_rgba16u = t.rdna_sources ? is_gfmt({69, 70})
                                        : t.LAnd(t.Eq(dfmt, t.U32(12)), is_int);
   const Id is_signed16 = t.rdna_sources ? is_gfmt({70}) : t.Eq(nfmt, t.U32(5));
@@ -3956,8 +3967,10 @@ static void EmitCsMimgStaged(Translator& t,
   const Id is_raw_block = logical_or(is_block2, is_rgba32_raw);
   Id supported_format = logical_or(is_rgba8, is_r32);
   supported_format = logical_or(supported_format, is_rg16f);
-  if (load || store)
+  if (load || store) {
     supported_format = logical_or(supported_format, is_rg16i);
+    supported_format = logical_or(supported_format, is_r16i);
+  }
   supported_format = logical_or(supported_format, is_r16);
   supported_format = logical_or(supported_format, is_rg8);
   supported_format = logical_or(supported_format, is_rgba16);
@@ -4236,6 +4249,16 @@ static void EmitCsMimgStaged(Translator& t,
                                integer_half);
       value = t.SelectB(is_rg16i, integer_half, value);
       value = t.SelectB(is_r16, i == 0 ? half : t.U32(0), value);
+      if (i == 0) {
+        const Id low = t.And(raw, t.U32(0xffff));
+        value = t.SelectB(
+            is_r16i,
+            t.SelectB(is_r16_signed, t.Sar(t.Shl(low, t.U32(16)), t.U32(16)),
+                      low),
+            value);
+      } else {
+        value = t.SelectB(is_r16i, t.U32(0), value);
+      }
       value = t.SelectB(is_rg8, i < 2 ? value : t.U32(0), value);
       const Id wide_half = t.m.Bitcast(
           t.t_u, t.m.CompositeExtract(t.t_f, i < 2 ? halfs : halfs_hi,
@@ -4533,8 +4556,7 @@ static void EmitCsMimgStaged(Translator& t,
       if (dmask & (1u << i))
         half[i] = t.m.Bitcast(t.t_f, t.Vg(vdata + half_reg++));
     const Id packed_rg16f =
-        t.m.ExtInst(t.t_u, GLSLstd450PackHalf2x16,
-                    {t.m.CompositeConstruct(t.t_v2, {half[0], half[1]})});
+        pack16(t.m.CompositeConstruct(t.t_v2, {half[0], half[1]}));
     Id packed_rg16i = old_raw;
     u32 integer_half_reg = 0;
     for (u32 i = 0; i < 2; ++i) {
@@ -4609,6 +4631,10 @@ static void EmitCsMimgStaged(Translator& t,
     packed = t.SelectB(is_rg16f, packed_rg16f, packed);
     packed = t.SelectB(is_rg16i, packed_rg16i, packed);
     packed = t.SelectB(is_r16, packed_r16, packed);
+    packed = t.SelectB(is_r16i,
+                       (dmask & 1) ? t.And(t.Vg(vdata), t.U32(0xffff))
+                                   : old_raw,
+                       packed);
     packed = t.SelectB(is_rg8, packed_rg8, packed);
     packed = t.SelectB(is_rgba16, packed_rgba16_lo, packed);
     Id packed11_word = packed_float[0];

@@ -93,7 +93,10 @@ ResourceRange ResolveImageResource(u64 cs_addr,
   const bool r32 = t.dfmt == 4 && (t.nfmt == 4 || t.nfmt == 5 || t.nfmt == 7);
   const bool rg16f = t.dfmt == 5 && t.nfmt == 7;
   const bool rg16i = t.dfmt == 5 && (t.nfmt == 4 || t.nfmt == 5);
-  const bool r16 = t.dfmt == 2 && (t.nfmt == 0 || t.nfmt == 7);
+  const bool r16 = t.dfmt == 2 && (t.nfmt == 0 || t.nfmt == 4 ||
+                                   t.nfmt == 5 || t.nfmt == 7);
+  const bool rg16 = t.dfmt == 5 && t.nfmt == 0;
+  const bool rgb10a2 = t.dfmt == 9 && t.nfmt == 0;
   const bool rg8 = t.dfmt == 3 && (t.nfmt == 0 || t.nfmt == 4);
   const bool rgba16 = t.dfmt == 12 && (t.nfmt == 0 || t.nfmt == 4 ||
                                        t.nfmt == 5 || t.nfmt == 7);
@@ -121,8 +124,8 @@ ResourceRange ResolveImageResource(u64 cs_addr,
 
   const bool supported_type = t.type >= 8 && t.type <= 13;
   const bool supported_format = r8 || rgba8 || r32 || rg16f || rg16i || r16 ||
-                                rg8 || rgba16 || r11g11b10f || rg32 ||
-                                block128 || compressed;
+                                rg16 || rgb10a2 || rg8 || rgba16 ||
+                                r11g11b10f || rg32 || block128 || compressed;
   gcn::TextureLayout32 layout;
   if (!supported_type || !supported_format ||
       !gcn::TilingSupported(t.tiling_idx) || !t.valid ||

@@ -83,6 +83,10 @@ void Gfx10ImgFormat(u32 gfmt, u32& dfmt, u32& nfmt) {
       dfmt = 2;
       nfmt = 4;
       break;
+    case 12:
+      dfmt = 2;
+      nfmt = 5;
+      break;
     case 13:
       dfmt = 2;
       nfmt = 7;
