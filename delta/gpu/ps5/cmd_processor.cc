@@ -25,6 +25,7 @@
 #include "base/threading/thread.h"
 #include "base/time/time.h"
 #include "gpu/gcn/gcn_resource.h"
+#include "host_memory/host_memory.h"
 #include "gpu/gpu_perf.h"
 #include "gpu/guest_memory.h"
 #include "gpu/ps4/pm4.h"
@@ -215,7 +216,9 @@ void RecordLabelWrite(u64 address, u64 value, u64 old) {
 }
 
 void WriteLabel(u64 address, u64 value, bool is_64bit) {
-  if (!IsLabelAddress(address))
+  if (!IsLabelAddress(address) ||
+      !host_memory::IsMemoryRangeMapped(reinterpret_cast<void*>(address),
+                                        is_64bit ? 8 : 4))
     return;
   u64 old;
   if (is_64bit) {
@@ -345,6 +348,9 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
       const auto* from = reinterpret_cast<const u8*>(src);
       PublishLabel(
           [dst, data = base::Vector<u8>(from, from + bytes)] {
+            if (!host_memory::IsMemoryRangeMapped(reinterpret_cast<void*>(dst),
+                                                  data.size()))
+              return;
             for (size_t k = 0; k + 4 <= data.size(); k += 4) {
               u32 word, old;
               std::memcpy(&word, data.data() + k, 4);
@@ -376,6 +382,9 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
         word = fill;
       PublishLabel(
           [dst, bytes, fill] {
+            if (!host_memory::IsMemoryRangeMapped(reinterpret_cast<void*>(dst),
+                                                  bytes))
+              return;
             u32* words = reinterpret_cast<u32*>(dst);
             for (u32 k = 0; k < bytes / 4; k++) {
               const u32 old = words[k];
@@ -760,6 +769,10 @@ void HandleWriteData(const u32* body, u32 count) {
       IsLabelAddress(address + static_cast<u64>(dwords) * 4))
     PublishLabel(
         [address, words = base::Vector<u32>(body + 3, body + count)] {
+          // Published later, by when the guest may have unmapped it.
+          if (!host_memory::IsMemoryRangeMapped(
+                  reinterpret_cast<void*>(address), words.size() * 4))
+            return;
           auto* dst = reinterpret_cast<u32*>(address);
           for (size_t k = 0; k < words.size(); k++) {
             const u32 old = dst[k];
