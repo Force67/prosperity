@@ -50,4 +50,6 @@ int DmemTypeForOffset(u64 off);
 u64 DmemBackingSize();
 // Bytes of direct memory the title has allocated (reserved physical ranges).
 u64 DmemAllocatedBytes();
+// Makes [offset, offset + len) of the backing read as zero.
+void ZeroDirectMemory(u64 offset, u64 len);
 }  // namespace kern

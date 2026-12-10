@@ -260,6 +260,10 @@ void DmemLargestHole(u64 lo,
 }
 }  // namespace
 
+void ZeroDirectMemory(u64 offset, u64 len) {
+  ZeroDmem(offset, len);
+}
+
 int AllocateDirectMemory(u64 lo,
                          u64 hi,
                          u64 len,

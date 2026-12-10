@@ -219,11 +219,14 @@ void Release(u64 lo, u64 hi, bool unref) {
   HostRelease(lo, hi - lo);
 }
 
+// Pool pages come back holding what their last mapping left; a fresh mapping
+// reads zero.
 int MapPooled(u64 va, u64 size, u32 prot) {
   base::Vector<Run> runs;
   if (!PoolTake(size, runs))
     return kErrOutOfPa;
   for (const Run& r : runs) {
+    ZeroDirectMemory(r.dmem, r.size);
     if (!HostMapDmem(va, r.size, r.dmem, prot))
       return kErrOutOfPa;
     g_extents.insert(va, {va + r.size, r.dmem, Kind::kPooled});
@@ -267,13 +270,8 @@ int CommitPrt(u64 lo, u64 hi, u32 prot) {
       prt.push_back({it->first, it->second.end});
   for (const auto& r : prt) {
     g_extents.erase(r.first);
-    const u64 size = r.second - r.first;
-    if (const int err = MapPooled(r.first, size, prot))
+    if (const int err = MapPooled(r.first, r.second - r.first, prot))
       return err;
-    // Pool pages come back holding what their last mapping left; a committed
-    // PRT page reads zero like the unbacked one it replaces.
-    host_memory::BeforeHostWrite(reinterpret_cast<void*>(r.first), size);
-    std::memset(reinterpret_cast<void*>(r.first), 0, size);
   }
   return 0;
 }
