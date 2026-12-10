@@ -720,13 +720,23 @@ void AppendStageTextures(u64 code,
 // changed since the last one logged.
 void WatchVsDraw(const u32* user_data,
                  u32 user_sgprs,
+                 u32 op,
                  const render::DrawInfo& d) {
   static u32 logged = 0;
   static u64 last = 0;
   if (logged >= 64)
     return;
   // Per-frame allocations move the pointers; only what they hold counts.
-  u64 sig = u64{d.vertex_count} << 32 | d.index_count;
+  u64 sig = (u64{d.vertex_count} << 32 | d.index_count) ^ u64{op} << 56 ^
+            u64{d.prim_type} << 48;
+  u32 args[4] = {};
+  if (d.indirect_args && gpu::IsReadableRange(d.indirect_args, 16)) {
+    render::FlushCsWritesRange(render::DefaultRenderer(), d.indirect_args, 16,
+                               "vswatch");
+    std::memcpy(args, reinterpret_cast<const void*>(d.indirect_args), 16);
+    for (u32 v : args)
+      sig = sig * 0x100000001b3ull ^ v;
+  }
   base::String line;
   for (u32 i = 0; i < user_sgprs; i++)
     base::FormatTo(line, " {:08x}", user_data[i]);
@@ -751,8 +761,12 @@ void WatchVsDraw(const u32* user_data,
     return;
   last = sig;
   logged++;
-  BASE_LOGI("vswatch", "vs {:#x} vertices={} indices={} ud:{}",
-            kVsWatch.get(), d.vertex_count, d.index_count, line.c_str());
+  BASE_LOGI("vswatch",
+            "vs {:#x} op={:#x} prim={} vertices={} indices={} instances={} "
+            "indirect={:#x} [{:x} {:x} {:x} {:x}] ud:{}",
+            kVsWatch.get(), op, d.prim_type, d.vertex_count, d.index_count,
+            d.instance_count, d.indirect_args, args[0], args[1], args[2],
+            args[3], line.c_str());
   for (const Pointed& e : pointed) {
     const auto* p = reinterpret_cast<const volatile u32*>(e.address);
     const bool flushed = render::FlushCsWritesRange(
@@ -878,8 +892,6 @@ void ResolveRecompiledShaders(const Regs& regs,
     }
   }
   const gcn::Recompiled& rc = *shader;
-  if (kVsWatch && binding.vs_addr == kVsWatch)
-    WatchVsDraw(binding.vs_user_data, vs_user_sgprs, d);
   if (rc.direct) {
     render::PrefillGuestDirect(binding.vs_user_data, vs_user_sgprs);
     if (binding.ps_addr)
@@ -986,6 +998,8 @@ bool BuildDrawInfo(const Regs& regs,
   if (auto_vertex_count && auto_vertex_count <= 0x100000)
     d.vertex_count = auto_vertex_count;
 
+  if (kVsWatch && binding.vs_addr == kVsWatch)
+    WatchVsDraw(binding.vs_user_data, 16, packet.op, d);
   TraceRtProbe(regs, d);
   if (!d.recomp) {
     NoteDrawDropped(d, binding.vs_addr, binding.ps_addr, shader_attrs);
