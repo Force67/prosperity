@@ -3,8 +3,16 @@
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/spirv/translator.h"
 #include "gpu/guest_memory.h"
+#include "options/options.h"
 
 namespace gpu::gcn {
+
+DELTA_OPTION(bool,
+             kGuestDirectFallback,
+             "DELTA_GPU_GUEST_DIRECT_FALLBACK",
+             true,
+             "Guest-pointer reads no window holds fall back to the direct page "
+             "table instead of reading zero");
 u32 ReadableDwords(u64 address, u32 max_dwords) {
   constexpr u64 kPage = 4096;
   const u64 want = static_cast<u64>(max_dwords) * 4;
@@ -54,6 +62,13 @@ void DeclareGuestMemory(Translator& t,
   for (Id* cache : {&sc.cs_guest_lo, &sc.cs_guest_hi, &sc.cs_guest_delta})
     *cache = t.m.Variable(p_wide, spv::StorageClass::Private,
                           t.m.ConstNull(wide));
+  // A read no window holds (a pointer only the GPU resolved) goes through
+  // the direct page table, straight to guest memory.
+  Id direct_translate = 0;
+  if (kGuestDirectFallback && g_direct_table) {
+    DeclareDirectMemory(t, sc);
+    direct_translate = sc.cs_guest_translate;
+  }
   base::Vector<Id> args;
   sc.cs_guest_translate = t.m.BeginFunction(
       wide, t.m.TypeFunction(wide, {wide, t.t_u, t.t_u}), {wide, t.t_u, t.t_u},
@@ -187,8 +202,27 @@ void DeclareGuestMemory(Translator& t,
   keep(sc.cs_guest_lo, base);
   keep(sc.cs_guest_hi, end);
   keep(sc.cs_guest_delta, delta);
-  t.m.EmitVoid(spv::Op::OpReturnValue, {t.m.Emit(spv::Op::OpSelect, wide,
-                                                 {valid, translated, zero64})});
+  Id result =
+      t.m.Emit(spv::Op::OpSelect, wide, {valid, translated, zero64});
+  if (direct_translate) {
+    const Id fallback = t.LAnd(t.m.Emit(spv::Op::OpLogicalNot, t.t_bool,
+                                        {valid}),
+                               t.m.Emit(spv::Op::OpLogicalNot, t.t_bool,
+                                        {writing}));
+    const Id from = t.m.CurrentBlock();
+    const Id call = t.m.NewBlock(), joined = t.m.NewBlock();
+    t.m.SelectionMerge(joined);
+    t.m.BranchConditional(fallback, call, joined);
+    t.m.OpenBlock(call);
+    const Id direct = t.m.Emit(spv::Op::OpFunctionCall, wide,
+                               {direct_translate, args[0], args[1], args[2]});
+    const Id call_end = t.m.CurrentBlock();
+    t.m.Branch(joined);
+    t.m.OpenBlock(joined);
+    result =
+        t.m.Emit(spv::Op::OpPhi, wide, {result, from, direct, call_end});
+  }
+  t.m.EmitVoid(spv::Op::OpReturnValue, {result});
   t.m.EndFunction();
 }
 
