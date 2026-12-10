@@ -284,9 +284,30 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
   const u32 control = body[0];
   const u32 src_sel = (control >> 29) & 0x3;
   const u32 dst_sel = (control >> 20) & 0x3;
-  const u64 src = (static_cast<u64>(body[2] & 0xFFFF) << 32) | body[1];
+  u64 src = (static_cast<u64>(body[2] & 0xFFFF) << 32) | body[1];
   const u64 dst = (static_cast<u64>(body[4] & 0xFFFF) << 32) | body[3];
-  const u32 bytes = body[5] & 0x3FFFFFF;
+  u32 bytes = body[5] & 0x3FFFFFF;
+  // SAS/DAS: an address in register space; SAIC/DAIC: that side does not
+  // advance, so a non-advancing destination only ever holds the last dword.
+  const bool sas = (body[5] >> 26) & 1, das = (body[5] >> 27) & 1;
+  const bool saic = (body[5] >> 28) & 1, daic = (body[5] >> 29) & 1;
+  if (sas || das || saic || daic) {
+    static u32 logged = 0;
+    if (logged++ < 8)
+      BASE_LOGI("agc",
+                "DMA_DATA control={:#x} command={:#x} src={:#x} dst={:#x}",
+                control, body[5], src, dst);
+  }
+  if (sas || das)
+    return;
+  bool fill_from_src = false;
+  if (daic && bytes >= 4) {
+    if (!saic)
+      src += bytes - 4;
+    bytes = 4;
+  } else if (saic) {
+    fill_from_src = true;
+  }
   const bool src_is_memory = src_sel == 0 || src_sel == 3;
   const bool dst_is_memory = dst_sel == 0 || dst_sel == 3;
   if (MemWatchHit(dst, bytes))
@@ -307,6 +328,14 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
     return;
   }
   constexpr u32 kLabelBytes = 64;
+  if (!kNoCopy && fill_from_src && src_is_memory && dst_is_memory && bytes &&
+      bytes <= 0x8000000u && addressable(src, 4) && addressable(dst, bytes)) {
+    render::FlushCsWritesRange(renderer, src, 4, "dma");
+    render::ApplyMemoryFill(renderer, dst, bytes,
+                            *reinterpret_cast<const u32*>(src));
+    TraceDmaData(control, src, dst, bytes, true);
+    return;
+  }
   if (!kNoCopy && src_is_memory && dst_is_memory && bytes &&
       bytes <= 0x1000000u && src != dst && addressable(src, bytes) &&
       addressable(dst, bytes)) {
@@ -717,6 +746,11 @@ void HandleWriteData(const u32* body, u32 count) {
   }
   const u64 address =
       (static_cast<u64>(body[2] & 0xFFFF) << 32) | (body[1] & ~0x3u);
+  // WR_ONE_ADDR: every dword goes to the same address, the last one stays.
+  if ((body[0] >> 16) & 1) {
+    body += count - 4;
+    count = 4;
+  }
   const u32 dwords = count - 3;
   if (MemWatchHit(address, static_cast<u64>(dwords) * 4))
     BASE_LOGI("memwatch", "WRITE_DATA {:#x} {} dwords: {:08x} {:08x}",
