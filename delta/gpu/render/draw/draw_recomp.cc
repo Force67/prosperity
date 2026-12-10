@@ -2075,6 +2075,10 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
                                                : target.view;
           multi_layouts[i] = rhi::TextureState::kGeneral;
           multi_formats[i] = target.fmt;
+          if (d.texs[i].atomic64 && !d.texs[i].is_3d)
+            multi_views[i] =
+                SampledViewAs(target, 0, rhi::Format::kR64Uint,
+                              &multi_formats[i], d.texs[i].arrayed);
         } else if (multi_feedback[i]) {
           auto& src = g_rts[multi_feedback[i]];
           multi_views[i] =
@@ -2141,6 +2145,10 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
                                                : target.view;
           multi_layouts[i] = rhi::TextureState::kGeneral;
           multi_formats[i] = target.fmt;
+          if (d.texs[i].atomic64 && !d.texs[i].is_3d)
+            multi_views[i] =
+                SampledViewAs(target, 0, rhi::Format::kR64Uint,
+                              &multi_formats[i], d.texs[i].arrayed);
         } else if (multi_feedback[i]) {
           multi_views[i] =
               SampledView(g_rts[multi_feedback[i]], d.texs[i].swizzle, true,

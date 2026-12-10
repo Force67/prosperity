@@ -131,6 +131,7 @@ DxgiInfo Build(Format f) {
       return i;
     }
     case Format::kS8Uint:
+    case Format::kR64Uint:
     case Format::kUndefined:
     case Format::kCount:
       break;

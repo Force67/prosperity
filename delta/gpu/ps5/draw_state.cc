@@ -669,6 +669,7 @@ void TexFromImage(const gcn::TImage& s, render::DrawInfo::DrawTex& dt) {
   dt.force_lod_zero = s.force_lod_zero;
   dt.depth_compare = s.depth_compare;
   dt.storage = s.storage;
+  dt.atomic64 = s.atomic64;
   dt.null_descriptor = s.null_descriptor;
   dt.swizzle = PackDstSel(s);
 }

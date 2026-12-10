@@ -1337,6 +1337,87 @@ Id AtomicCasLoop(Translator& t, Id ptr, Fn next) {
 
 // One 32-bit image atomic on `ptr`; `data` and `cmp` are the instruction's
 // first two data VGPRs. Returns the pre-op value.
+// A 64-bit image atomic (dmask names two data dwords, four for the swaps) on
+// an R64 view of the image: lo/hi in vdata, vdata+1, the compare value after.
+template <typename LiveOnly>
+static void EmitImageAtomic64(Translator& t,
+                              StageContext& sc,
+                              u32 op,
+                              u32 bind,
+                              u32 type_idx,
+                              bool is_3d,
+                              bool arrayed,
+                              Id coord,
+                              u32 vdata,
+                              bool glc,
+                              u32 w0,
+                              u32 w1,
+                              const LiveOnly& live_only) {
+  const bool known = op == 0x0f || op == 0x10 || op == 0x11 || op == 0x12 ||
+                     (op >= 0x14 && op <= 0x1a);
+  if (!HostImageInt64Atomics() || !known || sc.atomic_tex_vars[bind]) {
+    WarnUnsupported("mimg.atomic64", op, w0, w1);
+    return;
+  }
+  t.m.Capability(spv::Capability::Int64);
+  t.m.Capability(spv::Capability::Int64Atomics);
+  t.m.Capability(spv::Capability::Int64ImageEXT);
+  t.m.Extension("SPV_EXT_shader_image_int64");
+  const Id u64 = t.m.TypeInt(64, false);
+  if (!t.atomic64_img_types[type_idx]) {
+    t.atomic64_img_types[type_idx] = t.m.TypeImage(
+        u64, is_3d ? spv::Dim::Dim3D : spv::Dim::Dim2D, 0, arrayed ? 1 : 0, 0,
+        2, spv::ImageFormat::R64ui);
+    t.atomic64_img_ptrs[type_idx] = t.m.TypePointer(
+        spv::StorageClass::UniformConstant, t.atomic64_img_types[type_idx]);
+  }
+  if (!sc.atomic64_tex_vars[bind]) {
+    const Id var = t.m.Variable(t.atomic64_img_ptrs[type_idx],
+                                spv::StorageClass::UniformConstant);
+    t.m.Decorate(var, spv::Decoration::DescriptorSet, {0});
+    t.m.Decorate(var, spv::Decoration::Binding, {bind + sc.tex_binding_base});
+    t.m.Name(var, "aimg64_" + base::ToString(bind + sc.tex_binding_base));
+    sc.atomic64_tex_vars[bind] = var;
+    if (sc.iface)
+      sc.iface->push_back(var);
+  }
+  const Id v2u = t.m.TypeVec(t.t_u, 2);
+  const auto join = [&](u32 reg) {
+    return t.m.Bitcast(
+        u64, t.m.CompositeConstruct(v2u, {t.Vg(reg), t.Vg(reg + 1)}));
+  };
+  live_only([&] {
+    const Id ptr = t.m.Emit(spv::Op::OpImageTexelPointer,
+                            t.m.TypePointer(spv::StorageClass::Image, u64),
+                            {sc.atomic64_tex_vars[bind], coord, t.U32(0)});
+    const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
+    const Id relaxed = t.U32(0);
+    const Id data = join(vdata);
+    spv::Op rmw = spv::Op::OpAtomicExchange;
+    switch (op) {
+      case 0x11: rmw = spv::Op::OpAtomicIAdd; break;
+      case 0x12: rmw = spv::Op::OpAtomicISub; break;
+      case 0x14: rmw = spv::Op::OpAtomicSMin; break;
+      case 0x15: rmw = spv::Op::OpAtomicUMin; break;
+      case 0x16: rmw = spv::Op::OpAtomicSMax; break;
+      case 0x17: rmw = spv::Op::OpAtomicUMax; break;
+      case 0x18: rmw = spv::Op::OpAtomicAnd; break;
+      case 0x19: rmw = spv::Op::OpAtomicOr; break;
+      case 0x1a: rmw = spv::Op::OpAtomicXor; break;
+    }
+    const Id old =
+        op == 0x10
+            ? t.m.Emit(spv::Op::OpAtomicCompareExchange, u64,
+                       {ptr, scope, relaxed, relaxed, data, join(vdata + 2)})
+            : t.m.Emit(rmw, u64, {ptr, scope, relaxed, data});
+    if (glc) {
+      const Id halves = t.m.Bitcast(v2u, old);
+      t.SetVg(vdata, t.m.CompositeExtract(t.t_u, halves, 0));
+      t.SetVg(vdata + 1, t.m.CompositeExtract(t.t_u, halves, 1));
+    }
+  });
+}
+
 Id ImageAtomicOp(Translator& t, u32 op, Id ptr, Id data, Id cmp) {
   const Id scope = t.U32(static_cast<u32>(spv::Scope::Device));
   const Id relaxed = t.U32(0);
@@ -1522,7 +1603,11 @@ void EmitMimg(Translator& t,
     // atomic, twice that a 64-bit one, which no GFX7 image format holds.
     const bool swap2 = op == 0x10 || op == 0x1d;
     if (dmask == (swap2 ? 0xFu : 0x3u)) {
-      WarnUnsupported("mimg.atomic64", op, w0, w1);
+      EmitImageAtomic64(t, sc, op, bind, storage_kind, is_3d, arrayed,
+                        int_coord(), vdata, (w0 >> 13) & 1, w0, w1,
+                        live_only);
+      if ((w0 >> 13) & 1)
+        finish(2);
       return;
     }
     const u32 type_idx = storage_kind;

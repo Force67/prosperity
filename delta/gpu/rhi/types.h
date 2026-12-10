@@ -87,6 +87,8 @@ enum class Format : u16 {
   kD32Float,
   kD32FloatS8Uint,
   kS8Uint,
+  // One 64-bit integer, the view 64-bit image atomics need.
+  kR64Uint,
   kCount,
 };
 
@@ -561,6 +563,8 @@ struct Caps {
   bool buffer_address = false;
   // Int64 atomics on storage and physical buffers.
   bool buffer_int64_atomics = false;
+  // 64-bit integer atomics on R64 storage images.
+  bool image_int64_atomics = false;
   bool bindless = false;
   u32 max_bindless_textures = 0;
   bool host_import = false;

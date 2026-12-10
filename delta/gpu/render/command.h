@@ -111,6 +111,7 @@ struct DrawInfo {
     bool force_lod_zero = false;
     bool depth_compare = false;
     bool storage = false;
+    bool atomic64 = false;
     bool null_descriptor = false;
     u32 swizzle = 0;
     u64 src = 0;

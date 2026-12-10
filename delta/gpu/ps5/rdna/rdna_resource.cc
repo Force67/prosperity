@@ -2217,7 +2217,10 @@ base::Vector<TImage> TrackTextures(const u32* ps_code,
       out[b].arrayed = MimgArrayed((w0 >> 3) & 0x7);
       out[b].depth_compare = op == 0x28 || op == 0x2f;
       out[b].force_lod_zero = op == 0x47;
-      out[b].storage = op == 0x08 || op == 0x09;
+      out[b].storage = gcn::MimgIsStorage(op);
+      out[b].atomic64 =
+          gcn::MimgIsAtomic(op) &&
+          ((w0 >> 8) & 0xF) == (op == 0x10 || op == 0x1d ? 0xFu : 0x3u);
       const u32 ssamp = ((w1 >> 21) & 0x1F) * 4;
       if (op >= 0x20 && eval.AllKnown(ssamp, 4)) {
         std::memcpy(out[b].sampler, &eval.sgpr[ssamp], sizeof(out[b].sampler));

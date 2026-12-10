@@ -50,6 +50,8 @@ struct TImage {
   bool force_lod_zero = false;
   bool depth_compare = false;
   bool storage = false;
+  // A 64-bit atomic target, bound as one R64 word per texel.
+  bool atomic64 = false;
   bool null_descriptor = false;
   bool valid = false;
   u64 src = 0;

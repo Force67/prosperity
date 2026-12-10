@@ -115,6 +115,7 @@ bool CreateUploadRings() {
   gpu::gcn::SetHostSubgroupSize(caps.subgroup_size);
   gpu::gcn::SetHostFloat64(caps.shader_float64);
   gpu::gcn::SetHostInt64Atomics(caps.buffer_int64_atomics);
+  gpu::gcn::SetHostImageInt64Atomics(caps.image_int64_atomics);
   BASE_LOGI("gpuvk", "subgroup: {} lanes{}", caps.subgroup_size,
             gpu::gcn::WaveSplitsAcrossSubgroups()
                 ? " (a GCN wave spans several)"

@@ -136,6 +136,18 @@ void SetHostInt64Atomics(bool supported) {
   g_host_int64_atomics = supported;
 }
 
+namespace {
+bool g_host_image_int64_atomics = false;
+}  // namespace
+
+bool HostImageInt64Atomics() {
+  return g_host_image_int64_atomics;
+}
+
+void SetHostImageInt64Atomics(bool supported) {
+  g_host_image_int64_atomics = supported;
+}
+
 Recompiled Recompile(const GfxShaderInputs& in) {
   const memory_debug::Scope memory_scope(memory_debug::Bucket::kShaderCache);
   DELTA_ZONE("gcn.recompile");

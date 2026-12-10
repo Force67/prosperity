@@ -93,6 +93,9 @@ void SetHostSubgroupSize(u32 lanes);
 // atomics serialise under a GDS lock. Assumed until a device says otherwise.
 bool HostInt64Atomics();
 void SetHostInt64Atomics(bool supported);
+// The device runs 64-bit atomics on R64 storage images.
+bool HostImageInt64Atomics();
+void SetHostImageInt64Atomics(bool supported);
 inline bool WaveSplitsAcrossSubgroups() {
   return HostSubgroupSize() < kGcnWave;
 }

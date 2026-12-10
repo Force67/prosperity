@@ -980,6 +980,23 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
     bary.pNext = f13.pNext;
     f13.pNext = &bary;
   }
+  VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_int64{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+  if (HasExtension(exts, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) {
+    VkPhysicalDeviceFeatures2 query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    query.pNext = &image_int64;
+    vkGetPhysicalDeviceFeatures2(phys, &query);
+    if (image_int64.shaderImageInt64Atomics) {
+      image_int64 = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+      image_int64.shaderImageInt64Atomics = VK_TRUE;
+      image_int64.pNext = f13.pNext;
+      f13.pNext = &image_int64;
+      dev_exts.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+      caps_.image_int64_atomics = true;
+    }
+  }
   VkPhysicalDeviceMeshShaderFeaturesEXT mesh{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
   if (HasExtension(exts, VK_EXT_MESH_SHADER_EXTENSION_NAME)) {

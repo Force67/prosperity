@@ -152,6 +152,8 @@ struct Translator {
   // R32ui storage images of the same kinds, for image atomics.
   Id atomic_img_types[3] = {};
   Id atomic_img_ptrs[3] = {};
+  Id atomic64_img_types[3] = {};
+  Id atomic64_img_ptrs[3] = {};
   bool image_query = false;
   bool float64 = false;  // OpCapability Float64 declared
   Id last_texel = 0;
@@ -1051,6 +1053,7 @@ struct StageContext {
   Id tex_vars[kMaxPsSamplers] = {};
   // The same storage bindings typed R32ui, which image atomics require.
   Id atomic_tex_vars[kMaxPsSamplers] = {};
+  Id atomic64_tex_vars[kMaxPsSamplers] = {};
   bool bindless = false;
   Id bindless_images[kBindlessKinds] = {};
   Id bindless_samplers = 0;

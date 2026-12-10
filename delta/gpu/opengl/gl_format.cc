@@ -103,6 +103,7 @@ constexpr GlFormat kFormats[] = {
         GL_DEPTH_STENCIL,
         GL_FLOAT_32_UNSIGNED_INT_24_8_REV),
     Tex(GL_STENCIL_INDEX8, GL_STENCIL_INDEX, kUB),
+    Tex(0, 0, 0),
 };
 
 static_assert(sizeof(kFormats) / sizeof(kFormats[0]) ==
