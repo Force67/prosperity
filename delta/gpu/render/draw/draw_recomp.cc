@@ -1125,7 +1125,7 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
       u32 records = descriptor_bounds ? d.vbufs[j].num_records
                     : d.vbufs[j].per_instance
                         ? base::Max(1u, d.instance_count)
-                        : nv;
+                        : nv + d.index_offset;
       // An index past the V#'s records reads 0 on GCN. Bind no further than
       // the records, so robust access turns such fetches into zeros instead
       // of whatever memory follows (SotC indexes a shared vertex stream past
@@ -2565,9 +2565,10 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
     list->DrawIndirect(indirect_buf, indirect_off);
   else if (indexed || auto_quads)
     list->DrawIndexed(upload_indices, d.instance_count ? d.instance_count : 1,
-                      0, 0, 0);
+                      0, static_cast<i32>(d.index_offset), 0);
   else
-    list->Draw(d.vertex_count, d.instance_count ? d.instance_count : 1, 0, 0);
+    list->Draw(d.vertex_count, d.instance_count ? d.instance_count : 1,
+               d.index_offset, 0);
   if (predicate)
     list->EndConditional();
   DrawProfEnd();

@@ -41,6 +41,12 @@ DELTA_OPTION(u64,
              "For draws with this VS: log each user-data pointer's first "
              "dwords as guest memory holds them, then after pending GPU writes "
              "to them are flushed");
+DELTA_OPTION(u32,
+             kVsWatchDeref,
+             "DELTA_GPU_VS_WATCH_DEREF",
+             0,
+             "With DELTA_GPU_VS_WATCH: also follow the pointer each user-data "
+             "pointer holds at this offset and log 12 dwords there");
 DELTA_OPTION(u32, kUdBase, "DELTA_PS5_UDBASE", 8);
 DELTA_OPTION(bool, kGsIsVs, "DELTA_PS5_GSVS", false);
 DELTA_OPTION(bool, kCbResolve, "DELTA_GPU_CBRESOLVE", false);
@@ -721,6 +727,8 @@ void AppendStageTextures(u64 code,
 void WatchVsDraw(const u32* user_data,
                  u32 user_sgprs,
                  u32 op,
+                 u32 out_prim,
+                 const u32* ge,
                  const render::DrawInfo& d) {
   static u32 logged = 0;
   static u64 last = 0;
@@ -728,7 +736,7 @@ void WatchVsDraw(const u32* user_data,
     return;
   // Per-frame allocations move the pointers; only what they hold counts.
   u64 sig = (u64{d.vertex_count} << 32 | d.index_count) ^ u64{op} << 56 ^
-            u64{d.prim_type} << 48;
+            u64{d.prim_type} << 48 ^ u64{ge[2]} << 20;
   u32 args[4] = {};
   if (d.indirect_args && gpu::IsReadableRange(d.indirect_args, 16)) {
     render::FlushCsWritesRange(render::DefaultRenderer(), d.indirect_args, 16,
@@ -762,9 +770,11 @@ void WatchVsDraw(const u32* user_data,
   last = sig;
   logged++;
   BASE_LOGI("vswatch",
-            "vs {:#x} op={:#x} prim={} vertices={} indices={} instances={} "
-            "indirect={:#x} [{:x} {:x} {:x} {:x}] ud:{}",
-            kVsWatch.get(), op, d.prim_type, d.vertex_count, d.index_count,
+            "vs {:#x} op={:#x} prim={} out_prim={:#x} ge_regs={:x} {:x} {:x} {:x} "
+            "vertices={} indices={} instances={} indirect={:#x} [{:x} {:x} "
+            "{:x} {:x}] ud:{}",
+            kVsWatch.get(), op, d.prim_type, out_prim, ge[0], ge[1], ge[2],
+            ge[3], d.vertex_count, d.index_count,
             d.instance_count, d.indirect_args, args[0], args[1], args[2],
             args[3], line.c_str());
   for (const Pointed& e : pointed) {
@@ -776,6 +786,21 @@ void WatchVsDraw(const u32* user_data,
               "flush({}): {:08x} {:08x} {:08x} {:08x}",
               e.at, e.at + 1, e.address, e.before[0], e.before[1],
               e.before[2], e.before[3], flushed, p[0], p[1], p[2], p[3]);
+    if (!kVsWatchDeref || !gpu::IsReadableRange(e.address + kVsWatchDeref, 8))
+      continue;
+    u64 next = 0;
+    std::memcpy(&next,
+                reinterpret_cast<const void*>(e.address + kVsWatchDeref), 8);
+    next &= (1ull << 48) - 1;
+    if ((next & 3) || !gpu::IsReadableRange(next, 48))
+      continue;
+    render::FlushCsWritesRange(render::DefaultRenderer(), next, 48, "vswatch");
+    const auto* q = reinterpret_cast<const volatile u32*>(next);
+    base::String words;
+    for (u32 k = 0; k < 12; k++)
+      base::FormatTo(words, " {:08x}", q[k]);
+    BASE_LOGI("vswatch", "    +{:#x} -> {:#x}:{}", kVsWatchDeref.get(), next,
+              words.c_str());
   }
 }
 
@@ -982,6 +1007,7 @@ bool BuildDrawInfo(const Regs& regs,
   std::memcpy(d.ps_user_data, binding.ps_user_data, sizeof(d.ps_user_data));
   d.prim_type = regs[mmVGT_PRIMITIVE_TYPE];
   d.instance_count = packet.num_instances;
+  d.index_offset = regs[mmGE_INDX_OFFSET];
   d.indirect_args = packet.indirect_args;
   ResolveIndexBuffer(packet, d);
   ResolveRenderTargets(regs, d);
@@ -999,7 +1025,8 @@ bool BuildDrawInfo(const Regs& regs,
     d.vertex_count = auto_vertex_count;
 
   if (kVsWatch && binding.vs_addr == kVsWatch)
-    WatchVsDraw(binding.vs_user_data, 16, packet.op, d);
+    WatchVsDraw(binding.vs_user_data, 16, packet.op,
+                regs[mmVGT_GS_OUT_PRIM_TYPE], regs.At(mmGE_INDX_OFFSET - 2), d);
   TraceRtProbe(regs, d);
   if (!d.recomp) {
     NoteDrawDropped(d, binding.vs_addr, binding.ps_addr, shader_attrs);

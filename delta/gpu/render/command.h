@@ -39,6 +39,7 @@ struct DrawInfo {
   u32 index_count = 0;
   u32 index_type = 0;
   u32 instance_count = 1;
+  u32 index_offset = 0;  // added to every vertex index (GE_INDX_OFFSET)
   u32 packet_op = 0;  // the PM4 draw opcode, for captures
   u64 indirect_args = 0;
   float mvp[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};

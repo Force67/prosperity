@@ -81,7 +81,9 @@ constexpr u32 mmSPI_SHADER_COL_FORMAT = 0xA1C5;
 constexpr u32 mmPA_CL_VS_OUT_CNTL = 0xA207;
 constexpr u32 mmVGT_SHADER_STAGES_EN = 0xA2D5;
 
+constexpr u32 mmVGT_GS_OUT_PRIM_TYPE = 0xA29B;
 constexpr u32 mmVGT_PRIMITIVE_TYPE = 0xC242;
+constexpr u32 mmGE_INDX_OFFSET = 0xC24A;
 constexpr u32 mmVGT_INDEX_TYPE = 0xC243;
 constexpr u32 mmGE_CNTL = 0xC25B;
 constexpr u32 mmVGT_GS_ONCHIP_CNTL = 0xA291;
