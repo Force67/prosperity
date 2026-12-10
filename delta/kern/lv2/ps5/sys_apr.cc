@@ -536,6 +536,10 @@ int Execute(const u32* cmd, u32 ndw, u32* err_dw) {
         const u64 size = u64(c[2] & 0x1ffffffc) << 12;
         const u32 prot = (hdr >> 12) & 0x7fff;
         void* p = reinterpret_cast<void*>(va);
+        if (kAprTrace)
+          BASE_LOGI("apr", "map{}Begin {:#x}+{:#x} dmem {:#x}",
+                    n == 4 ? "Direct" : "", va, size,
+                    n == 4 ? u64(c[3] & 0x3ffffff) << 14 : 0);
         if (n == 4) {  // mapDirectBegin
           const i64 dmem = static_cast<i64>(u64(c[3] & 0x3ffffff) << 14);
           if (sys_mmap_dmem(p, size, static_cast<int>(prot), kFixed, 0, dmem) <
