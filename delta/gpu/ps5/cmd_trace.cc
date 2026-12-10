@@ -29,6 +29,7 @@
 #include "gpu/ps4/pm4.h"
 #include "gpu/ps5/guest_address.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
+#include "gpu/gcn/spirv/translator.h"
 #include "gpu/gcn/translate_options.h"
 
 namespace {
@@ -583,10 +584,12 @@ void TraceRecompileDone(bool ok) {
 }
 
 void TraceRecompileFailed(u64 vs_addr, u64 ps_addr) {
-  static int n = 0;
-  if (n++ < 32) {
-    BASE_LOGI("agc", "recompile FAILED vs={:#x} ps={:#x}, draw dropped",
-              vs_addr, ps_addr);
+  static base::HashSet<u64> reported;
+  static const guest::SessionReset reset_reported(
+      [] { guest::ResetResource(reported); });
+  if (reported.size() < 256 && reported.insert(vs_addr ^ (ps_addr << 1)).second) {
+    BASE_LOGI("agc", "recompile FAILED vs={:#x} ps={:#x}, draw dropped: {}",
+              vs_addr, ps_addr, gpu::gcn::UnsupportedOps().c_str());
     if (kGpuDrawcensus) {
       WriteShaderFile(vs_addr);
       WriteShaderFile(ps_addr);

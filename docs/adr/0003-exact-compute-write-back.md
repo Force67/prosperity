@@ -1,5 +1,5 @@
 # Publish exactly the dwords a compute dispatch wrote
-Status: draft
+Status: accepted
 
 ## Context
 A compute range (`CsRange`) stages guest memory into a GPU buffer; dispatches
@@ -47,8 +47,7 @@ already compares against.
   the guest table writes the range buffer directly) of the complement must
   still differ from the mark. A collision needs that write to equal value xor
   key exactly.
-- Behind `DELTA_GPU_CS_WRITE_MASK` (default off) until the acceptance below
-  passes, then default on.
+- `DELTA_GPU_CS_WRITE_MASK`, default on since five clean GTA VI runs.
 
 Out of scope for now (still value-diffed or unmerged): FLAT/runtime-address
 stores, storage-image (`runtime_image`) writes, truth ranges, ranges written
