@@ -16,6 +16,7 @@
 #include "gpu/render/frame.h"
 #include "gpu/render/image/texture_cache.h"
 #include "gpu/write_tracker.h"
+#include "options/options.h"
 #include "guest/session.h"
 #include "host_memory/host_memory.h"
 #include "profile/profile.h"
@@ -120,6 +121,47 @@ static bool FlushCsWritesImpl(Renderer& renderer,
   return all_current;
 }
 
+DELTA_OPTION(u32,
+             kCsIdleFlushMs,
+             "DELTA_GPU_CS_IDLE_FLUSH_MS",
+             2000,
+             "Write back a compute range's GPU results once no dispatch used it "
+             "for this long (0: only by frame count); its memory may be reused");
+
+// Hardware results land in memory as the GPU runs. A range left dirty while
+// frames take seconds otherwise publishes its bytes long after the title
+// reused that memory for something else.
+static void FlushIdleDirtyRanges(u64 now) {
+  static u64 frame_ns[256];
+  frame_ns[g_frame.num & 255] = now;
+  if (!kCsIdleFlushMs)
+    return;
+  const u64 idle_ns = u64(kCsIdleFlushMs.get()) * 1000000;
+  thread_local base::Vector<u64> bases;
+  bases.clear();
+  for (const auto& [base, end] : g_cs.dirty_bases)
+    bases.push_back(base);
+  u32 flushed = 0;
+  for (u64 base : bases) {
+    auto it = g_cs.ranges.find(base);
+    if (it == g_cs.ranges.end())
+      continue;
+    CsRange& e = it->second;
+    if (!e.gpu_dirty || e.pending_batch || CsFrameReferenced(e) ||
+        e.last_used_frame >= static_cast<int>(g_frame.num))
+      continue;
+    const u64 frames = g_frame.num - e.last_used_frame;
+    if (frames < 256 && now - frame_ns[e.last_used_frame & 255] < idle_ns)
+      continue;
+    g_cs_stats.NoteWriteback("idle-time");
+    g_cs_stats.wb_why_bytes += e.size;
+    if (!CsRangeFlushOne(base, e) && g_cs.failed)
+      return;
+    if (++flushed >= 64)
+      return;
+  }
+}
+
 bool FlushCsWritesFrameEnd(Renderer& renderer) {
   DELTA_ZONE("gpu.cs_flush_frame_end");
   ReportGpuMemory();
@@ -146,6 +188,7 @@ bool FlushCsWritesFrameEnd(Renderer& renderer) {
                 g_frame.num - e.last_used_frame);
     }
   }
+  FlushIdleDirtyRanges(t0);
   {
     DELTA_ZONE("gpu.cs_evict");
     const size_t budget = (g_cs.ranges.size() + 15) / 16;
