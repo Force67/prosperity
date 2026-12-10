@@ -393,9 +393,15 @@ struct PendingTable {
 };
 base::Vector<PendingTable> g_pending_tables;
 constexpr size_t kMaxPendingTables = 64;
+// Chunks a shader's guest-pointer reads missed, by shader: a pointer the CPU
+// could not resolve (a runtime V#) lands outside every mapping the dispatch
+// names, so later dispatches of it map the chunk explicitly.
+base::HashMap<u64, base::Vector<u64>> g_missed_chunks;
+constexpr size_t kMaxMissedChunks = 256;
 
 const guest::SessionReset g_writers_reset([] {
   guest::ResetResource(g_writer_history);
+  guest::ResetResource(g_missed_chunks);
   guest::ResetResource(g_pending_tables);
 });
 
@@ -412,8 +418,14 @@ void cs::HarvestGuestTables() {
   base::EraseIf(g_pending_tables, [](PendingTable& p) {
     if (p.batch > g_cs.batch_done)
       return false;
-    for (u64 address : TakeGuestMisses(p.set))
+    for (u64 address : TakeGuestMisses(p.set)) {
       MaterializeGuestRange(address);
+      base::Vector<u64>& chunks = g_missed_chunks[p.cs_addr];
+      const u64 chunk = address & ~(kMissChunk - 1);
+      if (chunks.size() < kMaxMissedChunks &&
+          base::Find(chunks.begin(), chunks.end(), chunk) == chunks.end())
+        chunks.push_back(chunk);
+    }
     if (!p.speculative.empty()) {
       SettleSpeculativeWindows(p.owners, p.speculative,
                                TakeWrittenWindows(p.set));
@@ -1431,6 +1443,10 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     nwrite++;
   }
   if (ci.recomp->guest_memory_binding >= 0) {
+    if (const auto missed = g_missed_chunks.find(ci.cs_addr);
+        missed != g_missed_chunks.end())
+      for (u64 chunk : missed->second)
+        ci.guest_memory.push_back({chunk, kMissChunk, 0, true});
     if (g_pending_tables.size() >= kMaxPendingTables &&
         !CsBatchWaitId(g_pending_tables.front().batch, kSyncBatchCap))
       return CsDeclined(ci, "guest-address-map");
