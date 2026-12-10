@@ -353,9 +353,16 @@ CsVariant ChooseVariant(const ComputeShaderState& shader,
   // A buffer V# the CPU replay could not resolve (one per workgroup, loaded
   // through a table) is read on the GPU instead of skipping the dispatch.
   for (const gcn::CsResource& r : plan.resources) {
-    if (r.kind != 0 || r.runtime_address || r.inline_user_data ||
+    // An inline V# past the user data is built by the shader itself.
+    const bool inline_resolved =
+        r.inline_user_data && r.base_sgpr + 4 <= ud_dwords;
+    if (r.kind != 0 || r.runtime_address || inline_resolved ||
         r.binding >= 64)
       continue;
+    if (r.inline_user_data) {
+      v.runtime_mask |= 1ull << r.binding;
+      continue;
+    }
     const auto it = v.resolved.find(r.use_pc);
     if (it == v.resolved.end() || !it->second.descriptor_valid ||
         it->second.descriptor_dwords < 4)
