@@ -717,6 +717,13 @@ u64 StorageVolumeTarget(const DrawInfo::DrawTex& t) {
   return t.base;
 }
 
+DELTA_OPTION(bool,
+             kDirectReadFlush,
+             "DELTA_GPU_DIRECT_READ_FLUSH",
+             false,
+             "Write back GPU-dirty compute ranges before a draw whose shaders "
+             "read guest memory directly");
+
 bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
   DELTA_ZONE("gpu.draw_recomp");
   const u64 t_draw_start = NowNs();
@@ -1885,8 +1892,13 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
   }
   u64 voff = g_ring.vb_offset, ioff = aligned_ioff;
 
-  if (d.recomp->direct_reads)
+  if (d.recomp->direct_reads) {
+    // Direct reads see guest memory and the mirror, not a compute range's
+    // private copy: publish those first.
+    if (kDirectReadFlush && !FlushCsWrites(renderer, "direct-read"))
+      return Decline(kNoRecomp);
     PrepareDirectGuestRead();
+  }
 
   if (d.rt_array_base) {
     static base::HashMap<u64, int> written_frame;
