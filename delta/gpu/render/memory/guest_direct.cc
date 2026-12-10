@@ -20,6 +20,7 @@
 #include "base/time/time.h"
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/guest_memory.h"
+#include "gpu/maps_stats.h"
 #include "gpu/render/compute/compute.h"
 #include "gpu/render/device.h"
 #include "gpu/render/frame.h"
@@ -186,6 +187,8 @@ void ReadMaps(bool force = false, u64 lo = 0, u64 hi = ~0ull) {
   // Parsed by hand from big reads: the title remaps while it streams and the
   // mirror's mprotects split the map into thousands of lines, so stdio and
   // sscanf here were a measurable share of the render thread.
+  static MapsReadStats stats{"direct"};
+  const u64 read_start = kMapsStats ? base::TickClock::NowNs() : 0;
   const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0)
     return;
@@ -246,6 +249,8 @@ void ReadMaps(bool force = false, u64 lo = 0, u64 hi = ~0ull) {
     }
     g_direct.maps.push_back({start, stop, offset});
   }
+  if (kMapsStats)
+    stats.Add(read_start);
 }
 
 bool DirtyTouchesGpu() {

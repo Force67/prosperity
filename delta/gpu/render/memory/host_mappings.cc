@@ -12,6 +12,7 @@
 #include "base/memory/move.h"
 #include "base/time/time.h"
 #include "gpu/guest_memory.h"
+#include "gpu/maps_stats.h"
 #include "guest/session.h"
 #include "hash/fnv.h"
 #include "host_memory/host_memory.h"
@@ -25,11 +26,10 @@ base::Atomic<bool> g_remaps_reported{false};
 u64 g_mappings_version = 0;
 u64 g_file_mappings_version = 0;
 
-DELTA_OPTION(bool, kMapsStats, "DELTA_GPU_MAPS_STATS", false);
-
 struct MapsStats {
   u64 window_ns = 0, parse_ns = 0;
-  u32 frame = 0, stale = 0, forced = 0, changed = 0, lines = 0, found = 0;
+  u32 frame = 0, stale = 0, forced = 0, changed = 0, lines = 0, found = 0,
+      skipped = 0;
 };
 MapsStats g_maps_stats;
 
@@ -40,9 +40,9 @@ void ReportMapsStats(u64 now) {
   if (now - s.window_ns < 5'000'000'000ull)
     return;
   BASE_LOGI("maps",
-            "parses frame={} stale={} forced={} changed={} found={} lines={} "
-            "parse={:.1f} ms/s",
-            s.frame, s.stale, s.forced, s.changed, s.found, s.lines,
+            "parses frame={} stale={} forced={} changed={} found={} "
+            "skipped={} lines={} parse={:.1f} ms/s",
+            s.frame, s.stale, s.forced, s.changed, s.found, s.skipped, s.lines,
             s.parse_ns / 1e6 / ((now - s.window_ns) / 1e9));
   s = {};
   s.window_ns = now;
@@ -219,20 +219,30 @@ base::Vector<GuestMemoryRange> GuestMemoryRanges(
   static base::HashSet<u64> unmapped;
   static const guest::SessionReset reset_unmapped(
       [] { guest::ResetResource(unmapped); });
-  static u64 unmapped_generation = ~0ull;
-  if (unmapped_generation != gpu::MemoryGeneration()) {
+  static u64 unmapped_generation = ~0ull, unmapped_host_generation = ~0ull;
+  if (unmapped_generation != gpu::MemoryGeneration() ||
+      unmapped_host_generation != host_memory::MemoryMappingGeneration()) {
     unmapped.clear();
     unmapped_generation = gpu::MemoryGeneration();
+    unmapped_host_generation = host_memory::MemoryMappingGeneration();
   }
   bool stale = false;
-  for (u64 address : addresses)
-    if (!known(address) && unmapped.insert(address & ~u64(0xFFF)).second) {
-      if (kMapsStats && g_maps_stats.forced < 4)
-        BASE_LOGI("maps", "unknown {:#x} mapped={}", address,
-                  host_memory::IsMemoryRangeMapped(
-                      reinterpret_cast<const void*>(address), 1));
-      stale = true;
+  for (u64 address : addresses) {
+    const u64 page = address & ~u64(0xFFF);
+    if (known(address) || !unmapped.insert(page).second)
+      continue;
+    // Nothing is mapped there at all, so a re-read can't find it; dispatches
+    // name such non-addresses all the time.
+    if (!host_memory::IsMemoryRangeMapped(reinterpret_cast<const void*>(page),
+                                          1)) {
+      if (kMapsStats)
+        g_maps_stats.skipped++;
+      continue;
     }
+    if (kMapsStats && g_maps_stats.forced < 4)
+      BASE_LOGI("maps", "unknown {:#x}", address);
+    stale = true;
+  }
   if (stale)
     g_mappings_forced.store(true, base::memory_order_release);
   const base::Vector<HostMapping>& mappings = HostMappings();
