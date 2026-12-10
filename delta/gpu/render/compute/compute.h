@@ -146,7 +146,7 @@ void CsForgetGuestRange(u64 base, u64 bytes);
 void CollectGuestWrites();
 void CollectGuestWritesForSubmission();
 
-void CsNoteGuestWrites(u64 first, u64 end);
+void CsNoteGuestWrites(u64 first, u64 end, bool remapped = false);
 
 bool QueueCheck(const char* where);
 void NoteHostWait(const char* why, u64 ns);

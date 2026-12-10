@@ -288,7 +288,7 @@ bool Launcher::Init() {
   // boundaries.
   gpu::ps4::SetWriteWatchCallback(&kern::probe::StartWriteWatch);
   kern::SetCsRangeDescriber(&gpu::render::DescribeCsRangeCovering);
-  kern::SetMappingChangedHook(&gpu::render::NoteGuestRemap);
+  kern::SetMappingChangedHook(&gpu::render::NoteGuestMappingChanged);
   if (gpu::render::GuestVramEnabled()) {
     kern::DirectMemoryHooks hooks;
     hooks.mapped_alone = &gpu::render::PlaceGuestDirectMemory;

@@ -41,6 +41,8 @@
 #include "base/containers/map.h"
 #include "base/containers/unordered_map.h"
 #include "base/containers/vector.h"
+#include "base/threading/lock_guard.h"
+#include "base/threading/mutex.h"
 #include "base/logging.h"
 #include "base/math/value_bounds.h"
 #include "base/strings/format.h"
@@ -411,6 +413,9 @@ bool IsReadableThisFrame(u64 base, u32 size) {
 namespace {
 int g_collect_frame = -1;
 u32 g_collect_dcb = 0;
+// Spans the kernel mapped new pages at, from any thread.
+base::Mutex g_remap_lock;
+base::Vector<gpu::WriteTracker::Range> g_remapped;
 }  // namespace
 
 void CollectGuestWrites() {
@@ -423,6 +428,12 @@ void CollectGuestWrites() {
   g_collect_dcb = render::g_dcb_n;
   written.clear();
   const size_t announced = gpu::GuestWriteTracker().Collect(written);
+  {
+    base::LockGuard lock(g_remap_lock);
+    for (const auto& [first, end] : g_remapped)
+      CsNoteGuestWrites(first, end, true);
+    g_remapped.clear();
+  }
   for (size_t i = 0; i < written.size(); i++) {
     const auto [first, end] = written[i];
     InvalidateCachedBuffers(first, end);
@@ -435,6 +446,14 @@ void CollectGuestWrites() {
   }
   MirrorWritesCollected();
   MirrorRefreshWritten();
+}
+
+void NoteGuestMappingChanged(u64 base, u64 bytes) {
+  if (bytes && gpu::GuestWriteTracker().enabled()) {
+    base::LockGuard lock(g_remap_lock);
+    g_remapped.push_back({base, base + bytes});
+  }
+  NoteGuestRemap(base, bytes);
 }
 
 void NoteGuestRemap(u64 base, u64 bytes) {

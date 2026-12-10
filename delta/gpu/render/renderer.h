@@ -114,6 +114,9 @@ void MirrorWritesCollected();
 bool DescribeCsRangeCovering(u64 addr, char* out, size_t out_size);
 
 void NoteGuestRemap(u64 base, u64 bytes);
+// The kernel put new pages behind [base, base + bytes): GPU writes still
+// pending there are not written over them.
+void NoteGuestMappingChanged(u64 base, u64 bytes);
 // DELTA_GPU_GUEST_VRAM: the kernel's direct-memory hooks (kern::
 // DirectMemoryHooks) move guest memory mapped alone into VRAM.
 bool GuestVramEnabled();

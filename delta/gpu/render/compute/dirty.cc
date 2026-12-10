@@ -205,7 +205,7 @@ bool CsTracksGuestWrites() {
   return kCsTrack && GuestWriteTracker().enabled();
 }
 
-void CsNoteGuestWrites(u64 first, u64 end) {
+void CsNoteGuestWrites(u64 first, u64 end, bool remapped) {
   if (g_cs.range_blocks.empty() || first >= end)
     return;
   thread_local base::Vector<u64> bases;
@@ -234,7 +234,9 @@ void CsNoteGuestWrites(u64 first, u64 end) {
     e.staged_clean = false;
     if (!e.gpu_dirty)
       e.last_validated_frame = -1;
-    if (!CsTracksGuestWrites())
+    // New pages behind a remapped span: pending GPU bytes there belong to the
+    // old ones, so the write-back skips them even without write tracking.
+    if (!CsTracksGuestWrites() && !remapped)
       continue;
     if (!e.gpu_dirty) {
       e.last_validated_frame = -1;
