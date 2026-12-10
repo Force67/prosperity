@@ -11,6 +11,8 @@
 
 #include <sys/mman.h>
 #include <unistd.h>
+#include <cstdio>
+#include <ctime>
 #include "base/algorithm.h"
 #include "base/atomic.h"
 #include "base/containers/map.h"
@@ -471,6 +473,52 @@ void SetHostWriteHook(HostWriteHook hook) {
 void BeforeHostWrite(void* addr, size_t len) {
   if (const HostWriteHook hook = g_host_write_hook.load(); hook && len)
     hook(addr, len);
+}
+
+namespace {
+struct EmulatorWrite {
+  uint64_t addr, len, ns;
+  const char* tag;
+};
+constexpr size_t kEmulatorWrites = 1 << 16;
+EmulatorWrite g_emulator_writes[kEmulatorWrites];
+base::Atomic<uint64_t> g_emulator_write_next{0};
+}  // namespace
+
+void NoteEmulatorWrite(uint64_t addr, uint64_t len, const char* tag) {
+  if (!len)
+    return;
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t i = g_emulator_write_next.fetch_add(1);
+  g_emulator_writes[i % kEmulatorWrites] = {
+      addr, len, uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec),
+      tag};
+}
+
+size_t DescribeEmulatorWrites(uint64_t lo, uint64_t hi, char* out,
+                              size_t out_size) {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now =
+      uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+  const uint64_t next = g_emulator_write_next.load();
+  size_t n = 0, found = 0;
+  out[0] = 0;
+  for (uint64_t k = 0; k < kEmulatorWrites && k < next && found < 8; k++) {
+    const EmulatorWrite& w = g_emulator_writes[(next - 1 - k) % kEmulatorWrites];
+    if (!w.tag || w.addr >= hi || w.addr + w.len <= lo)
+      continue;
+    found++;
+    const int r = snprintf(out + n, out_size - n, "%s%s %#llx+%#llx %.3fs ago",
+                           found > 1 ? " | " : "", w.tag,
+                           (unsigned long long)w.addr,
+                           (unsigned long long)w.len, (now - w.ns) / 1e9);
+    if (r < 0 || size_t(r) >= out_size - n)
+      break;
+    n += size_t(r);
+  }
+  return found;
 }
 
 }  // namespace host_memory

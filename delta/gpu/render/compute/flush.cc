@@ -470,6 +470,7 @@ static bool ApplyGpuFill(u64 base, u64 bytes, u32 lo, u32 hi) {
 }
 
 void ApplyMemoryFill(Renderer& renderer, u64 base, u64 bytes, u32 value) {
+  host_memory::NoteEmulatorWrite(base, bytes, "gpu-fill");
   ScopeNs fill_timer(&g_stats.ns_memory_fill);
   g_stats.memory_fill_bytes += bytes;
   g_stats.memory_fill_n++;
@@ -486,6 +487,7 @@ void ApplyMemoryFill64(Renderer& renderer, u64 base, u64 bytes, u64 value) {
 }
 
 bool ApplyMemoryCopy(Renderer& renderer, u64 dst, u64 src, u64 bytes) {
+  host_memory::NoteEmulatorWrite(dst, bytes, "gpu-copy");
   if (!FlushCsWritesForGpu(renderer, src, bytes, "dma") ||
       !FlushCsWritesForGpu(renderer, dst, bytes, "dma"))
     return false;

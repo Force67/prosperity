@@ -460,6 +460,11 @@ static void CrashHandler(int sig, siginfo_t* si, void* ucv) {
         BASE_LOGI("crashHandler", "  [gpu] {} in {}", kNames[i], what);
       if (DescribeAmmAddress(v, what, sizeof(what)))
         BASE_LOGI("crashHandler", "  [amm] {} in {}", kNames[i], what);
+      char writes[512];
+      if (v >= 0x1000000 && host_memory::DescribeEmulatorWrites(
+                                (v & ~0xfffull), (v & ~0xfffull) + 0x1000,
+                                writes, sizeof(writes)))
+        BASE_LOGI("crashHandler", "  [wrote] {} page: {}", kNames[i], writes);
     }
   }
   // A jump into unmapped memory faults with rip THERE, so the opcode dump would

@@ -3,6 +3,7 @@
  */
 
 #include "gpu/render/compute/internal.h"
+#include "host_memory/host_memory.h"
 
 #include <sys/mman.h>
 #include <sys/uio.h>
@@ -1069,6 +1070,7 @@ bool RecordWordMerge(u64 run, u64 to, const MirrorShadow& shadow) {
     const base::Vector<base::Pair<u64, u64>>& skip,
     u64 src_off = 0,
     const MergeOperand* shadow = nullptr) {
+  host_memory::NoteEmulatorWrite(base, n, "gpu-writeback");
   if (via != GuestWriteVia::kByOwner) {
     RecordGuestWrite(c, via == GuestWriteVia::kMirror, base, n, src, skip,
                      src_off, shadow);

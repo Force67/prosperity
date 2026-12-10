@@ -221,6 +221,7 @@ void WriteLabel(u64 address, u64 value, bool is_64bit) {
                                         is_64bit ? 8 : 4))
     return;
   u64 old;
+  host_memory::NoteEmulatorWrite(address, is_64bit ? 8 : 4, "label");
   if (is_64bit) {
     old = *reinterpret_cast<volatile u64*>(address);
     *reinterpret_cast<volatile u64*>(address) = value;
@@ -366,6 +367,7 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
       copied = true;
     } else if (render::GuestBytesSettled(src, bytes) &&
                render::GuestBytesSettled(dst, bytes)) {
+      host_memory::NoteEmulatorWrite(dst, bytes, "dma-copy");
       std::memcpy(reinterpret_cast<void*>(dst),
                   reinterpret_cast<const void*>(src), bytes);
       copied = true;
@@ -773,6 +775,8 @@ void HandleWriteData(const u32* body, u32 count) {
           if (!host_memory::IsMemoryRangeMapped(
                   reinterpret_cast<void*>(address), words.size() * 4))
             return;
+          host_memory::NoteEmulatorWrite(address, words.size() * 4,
+                                         "write-data");
           auto* dst = reinterpret_cast<u32*>(address);
           for (size_t k = 0; k < words.size(); k++) {
             const u32 old = dst[k];

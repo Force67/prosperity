@@ -95,4 +95,12 @@ bool HandleWriteFault(uintptr_t addr);
 using HostWriteHook = void (*)(void* addr, size_t len);
 void SetHostWriteHook(HostWriteHook hook);
 void BeforeHostWrite(void* addr, size_t len);
+
+// A ring of the last writes the emulator itself made into guest memory (file
+// reads, GPU write-backs, labels), so a crash can name who last wrote what it
+// tripped over. `tag` must be a string literal.
+void NoteEmulatorWrite(uint64_t addr, uint64_t len, const char* tag);
+// Formats the ring's entries overlapping [lo, hi), newest first.
+size_t DescribeEmulatorWrites(uint64_t lo, uint64_t hi, char* out,
+                              size_t out_size);
 }  // namespace host_memory

@@ -216,6 +216,7 @@ int ReadFile(u32 id, u64 dst, u64 len, u64 off) {
       got += r;
     }
   }
+  host_memory::NoteEmulatorWrite(dst, got, "apr-read");
   if (probe::ReadWatching())
     probe::NoteFileRead("apr", f->path.c_str(), static_cast<i64>(off), p, n,
                         static_cast<i64>(got));
