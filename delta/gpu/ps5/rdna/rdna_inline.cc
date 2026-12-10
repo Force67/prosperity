@@ -28,9 +28,9 @@ using gpu::gcn::Inst;
 using gpu::gcn::Program;
 
 constexpr u32 kMaxDepth = 4;
-// Large inlined kernels compile for long enough on the submitting thread to
-// stall a title past its hang watchdog.
-constexpr u32 kMaxDwords = 0x1800;
+// Within the reach of a relative branch. Kernels this large compile for
+// seconds; declining them instead leaves whatever they produce unwritten.
+constexpr u32 kMaxDwords = 0x8000;
 constexpr u32 kNone = ~0u;
 constexpr u64 kHashSeed = 1469598103934665603ull;
 
