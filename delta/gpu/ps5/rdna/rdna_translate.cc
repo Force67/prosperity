@@ -3341,8 +3341,10 @@ bool TranslateVs(const Program& program,
   } else {
     if (!RdnaPlanCbufs(program, 0, r.vs_cbufs, sc.cbuf_bind, sc.smem_cbuf_by_pc,
                        r.indirect_cbufs ? gpu::gcn::kIndirectCbufBindings
-                                        : kMaxCbufBindings))
+                                        : kMaxCbufBindings)) {
+      gpu::gcn::WarnUnsupported("vs.cbuf-plan", r.indirect_cbufs);
       return false;
+    }
     base::HashSet<u32> lifted;
     for (const FetchAttr& a : attrs)
       if (a.pc != ~0u)
@@ -3666,8 +3668,10 @@ bool TranslateMesh(Program es_program,
       base::Vector<ShaderCbuf> cbufs;
       const u32 cb_base = static_cast<u32>(r.vs_cbufs.size());
       if (!RdnaPlanCbufs(program, cb_base, cbufs, sc.cbuf_bind,
-                         sc.smem_cbuf_by_pc, gpu::gcn::kIndirectCbufBindings))
+                         sc.smem_cbuf_by_pc, gpu::gcn::kIndirectCbufBindings)) {
+        gpu::gcn::WarnUnsupported("mesh.cbuf-plan", half);
         return false;
+      }
       NoteCbufWindows(cbufs, sc);
       for (auto& cb : cbufs) {
         cb.from_gs = half != 0;
@@ -3914,8 +3918,10 @@ bool TranslatePs(const Program& program,
     if (!RdnaPlanCbufs(program, static_cast<u32>(r.vs_cbufs.size()), r.ps_cbufs,
                        sc.cbuf_bind, sc.smem_cbuf_by_pc,
                        r.indirect_cbufs ? gpu::gcn::kIndirectCbufBindings
-                                        : kMaxCbufBindings))
+                                        : kMaxCbufBindings)) {
+      gpu::gcn::WarnUnsupported("ps.cbuf-plan", r.indirect_cbufs);
       return false;
+    }
     RdnaPlanGfxBuffers(program, static_cast<u32>(r.vs_bufs.size()), nullptr,
                        r.ps_bufs, sc.gfx_buf_bind);
     NoteCbufWindows(r.ps_cbufs, sc);
@@ -3923,9 +3929,8 @@ bool TranslatePs(const Program& program,
   PlanGraphicsLds(program, t, sc);
   const gpu::gcn::MimgBindingPlan mimg_plan = RdnaPlanMimg(program);
   if (mimg_plan.binding_srsrc.size() > StageContext::kMaxPsSamplers) {
-    if (ShDbg() || kDrawCensus)
-      BASE_LOGI("gcnspv", "ps {:#x} rejected: {} textures", g_ps_addr,
-                mimg_plan.binding_srsrc.size());
+    gpu::gcn::WarnUnsupported("ps.texture-count",
+                              static_cast<u32>(mimg_plan.binding_srsrc.size()));
     return false;
   }
   sc.mimg_plan = &mimg_plan;
@@ -4793,6 +4798,8 @@ Recompiled Recompile(const GfxShaderInputs& in) {
                           gl_clip_space, r, tv)
           : TranslateVs(vs_program, vs_user_data, flat_attrs, r, tv,
                         gl_clip_space, vs_user_sgprs, ps_tex_count);
+  if (!vertex_ok && !gpu::gcn::HadUnsupported())
+    gpu::gcn::WarnUnsupported(ngg ? "mesh.declined" : "vs.declined", 0);
   if (!vertex_ok || gpu::gcn::HadUnsupported()) {
     if (ShDbg() || kDrawCensus)
       BASE_LOGI("gcnspv", "vs {:#x} rejected: {}",
@@ -4814,8 +4821,11 @@ Recompiled Recompile(const GfxShaderInputs& in) {
   if (ps_code ? !TranslatePs(ps_program, flat_attrs, ps_input_ena, r, tp,
                              ps_user_sgprs, ps_in_cntl, ps_num_interp,
                              &vs_exported_params)
-              : !gpu::gcn::TranslateDepthOnlyPs(tp))
+              : !gpu::gcn::TranslateDepthOnlyPs(tp)) {
+    if (!gpu::gcn::HadUnsupported())
+      gpu::gcn::WarnUnsupported("ps.declined", 0);
     return r;
+  }
   if (gpu::gcn::HadUnsupported()) {
     if (ShDbg() || kDrawCensus)
       BASE_LOGI("gcnspv", "ps {:#x} rejected: {}",
