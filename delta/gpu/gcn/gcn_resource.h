@@ -187,6 +187,9 @@ void TrackVertexBuffers(base::Vector<VBuffer>& out,
                         const u32* vs_user_data);
 
 extern void (*g_flush_guest_range)(u64 address, u64 bytes);
+// Who a descriptor replay's g_flush_guest_range calls are for, as the sync
+// reports name them: "srt" for draws, "srt-cs" for compute dispatches.
+extern const char* g_replay_reader;
 extern void (*g_overlay_guest_range)(u64 address, u32 dwords, u32* values);
 
 extern u64 g_direct_table, g_direct_misses;

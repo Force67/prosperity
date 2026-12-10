@@ -401,6 +401,10 @@ void DispatchCompute(render::Renderer& renderer,
                                       (initiator & (1u << 15)) != 0)};
   const u32* ud = shader.user_data;
   const u32 ud_dwords = base::Min(user_sgpr, 16u);
+  struct ReplayReader {
+    ReplayReader() { gcn::g_replay_reader = "srt-cs"; }
+    ~ReplayReader() { gcn::g_replay_reader = "srt"; }
+  } replay_reader;
   const gcn::RecompiledCs& plan = GetComputeShader(shader, 0, 0, true);
   if (plan.ok && plan.direct_reads)
     render::PrefillGuestDirect(ud, ud_dwords);

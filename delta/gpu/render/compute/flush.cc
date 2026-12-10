@@ -378,7 +378,7 @@ static bool FlushDirtyRanges(Renderer& renderer,
   for (u64 dirty : overlapping) {
     auto found = g_cs.ranges.find(dirty);
     if (found != g_cs.ranges.end() && found->second.truth &&
-        !std::strcmp(why, "srt"))
+        !std::strncmp(why, "srt", 3))
       continue;
     if (found != g_cs.ranges.end() && found->second.gpu_dirty) {
       const CsRange& e = found->second;
@@ -392,7 +392,7 @@ static bool FlushDirtyRanges(Renderer& renderer,
     // A descriptor read needs a few words, not the whole range.
     constexpr u64 kSpanPage = 4096;
     if (found != g_cs.ranges.end() && found->second.gpu_dirty &&
-        !std::strcmp(why, "srt") && bytes <= 16 * kSpanPage &&
+        !std::strncmp(why, "srt", 3) && bytes <= 16 * kSpanPage &&
         GpuWriteBackSpan(dirty, found->second, base & ~(kSpanPage - 1),
                          (base + bytes + kSpanPage - 1) & ~(kSpanPage - 1))) {
       g_cs_stats.NoteWriteback("srt-span");

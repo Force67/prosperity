@@ -545,6 +545,7 @@ bool WriteTracker::Enable() {
 
 namespace gpu::gcn {
 void (*g_flush_guest_range)(u64, u64) = nullptr;
+const char* g_replay_reader = "srt";
 }  // namespace gpu::gcn
 
 // NOLINTBEGIN(readability-identifier-naming): C-linkage bridge

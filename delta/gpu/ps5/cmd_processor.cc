@@ -1390,9 +1390,10 @@ void StartRendererOnce(render::Renderer& renderer) {
   GuestWriteTracker().Enable();
   gcn::g_flush_guest_range = [](u64 address, u64 bytes) {
     render::Renderer& renderer = render::DefaultRenderer();
-    if (!render::FlushCsWritesForGpu(renderer, address, bytes, "srt") ||
+    const char* why = gcn::g_replay_reader;
+    if (!render::FlushCsWritesForGpu(renderer, address, bytes, why) ||
         !render::SpeculateGuestRead(address, bytes))
-      render::FlushCsWritesRange(renderer, address, bytes, "srt");
+      render::FlushCsWritesRange(renderer, address, bytes, why);
   };
   if (rdna::MeshProbeShader() && renderer.available())
     render::trace::InitMeshProbe();
