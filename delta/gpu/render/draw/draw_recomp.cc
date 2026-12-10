@@ -1436,11 +1436,15 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
           if (format != rhi::Format::kUndefined)
             GetRT(base, t.w, t.h, format);
         }
-        if (base && g_rts.count(base)) {
-          multi_storage[i] = base;
-          multi_transition_source |=
-              g_rts[base].layout != rhi::TextureState::kGeneral;
-        }
+        // A storage image binds a target or nothing: a null view in a
+        // storage descriptor is invalid, and a 64-bit atomic needs 8-byte
+        // texels to view as R64.
+        if (!base || !g_rts.count(base) ||
+            (t.atomic64 && FormatBytes(g_rts[base].fmt) != 8))
+          return Decline(kGuestTex);
+        multi_storage[i] = base;
+        multi_transition_source |=
+            g_rts[base].layout != rhi::TextureState::kGeneral;
         continue;
       }
       const bool rt_eligible =
