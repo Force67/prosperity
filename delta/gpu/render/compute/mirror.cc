@@ -1164,8 +1164,9 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
                         e.shadow_stamp == e.staged_stamp &&
                         e.shadow_bytes >= staged_bytes;
   if (!shadowed && !retile) {
-    static u32 logged = 0;
-    if (logged++ < 24)
+    static base::HashSet<u64> logged;
+    if (base >= 0x80000000000ull && logged.size() < 64 &&
+        logged.insert(base).second)
       BASE_LOGI("cswb",
                 "unmerged write-back {:#x}+{:#x}: shadow={} stamps {}/{} "
                 "bytes {:#x}/{:#x} truth={} res.written={}",
