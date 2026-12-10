@@ -167,6 +167,8 @@ void OnHostWrite(void* addr, size_t len) {
       (reinterpret_cast<u64>(addr) + len + kPage - 1) & ~(kPage - 1);
   if (const auto resolve = g_owner_resolve.load(base::memory_order_acquire))
     resolve(first, end);
+  // Reported whether armed or not, so GPU copies of these bytes restage.
+  GuestWriteTracker().NoteWrite(first, end - first);
   const GuestPageTable& table = GuestPages();
   u64 run = 0;
   const auto flush = [&](u64 at) {
