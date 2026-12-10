@@ -407,6 +407,7 @@ bool BuildDrawInfo(const Regs&,
   draw.rt_base = kDrawTarget;
   return g_accept_draw;
 }
+void PrefetchComputeDispatch(const Regs&, u32) {}
 void DispatchCompute(render::Renderer&,
                      const Regs& regs,
                      const u32* body,

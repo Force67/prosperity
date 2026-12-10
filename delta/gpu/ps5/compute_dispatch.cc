@@ -304,6 +304,108 @@ void WatchAfterDispatch(render::Renderer& renderer,
             cs_addr, groups[0], groups[1], groups[2], line.c_str());
 }
 
+namespace {
+
+struct CsVariant {
+  base::HashMap<u32, rdna::BufferResource> resolved;
+  base::Vector<gcn::TImage> images;
+  base::Vector<u32> formats;
+  u64 native = 0, uint_mask = 0, runtime_mask = 0;
+};
+
+// Which module variant a dispatch of `shader` needs, from its descriptors.
+CsVariant ChooseVariant(const ComputeShaderState& shader,
+                        const gcn::RecompiledCs& plan) {
+  CsVariant v;
+  const auto* code = reinterpret_cast<const u32*>(shader.cs_addr);
+  const u32* ud = shader.user_data;
+  const u32 ud_dwords = base::Min(shader.user_sgpr, 16u);
+  base::Vector<u32> roots;
+  if (plan.ok && plan.direct_reads)
+    for (const gcn::CsResource& r : plan.resources) {
+      if (!r.direct)
+        roots.push_back(r.use_pc);
+      if (r.image_table_pc != ~0u)
+        roots.push_back(r.image_table_pc);
+    }
+  v.resolved = rdna::ResolveBuffers(
+      code, ud, ud_dwords, 0, shader.code_dwords, 0,
+      plan.ok && plan.direct_reads ? &roots : nullptr);
+  if (plan.ok && plan.native_candidates && render::CsBindsImages()) {
+    v.images =
+        rdna::TrackTextures(code, ud, ud_dwords, 0, 0, shader.code_dwords);
+    v.native = plan.native_candidates;
+    for (u32 i = 0; i < v.images.size() && i < 64; i++)
+      if (v.images[i].nfmt == 4 || v.images[i].nfmt == 5)
+        v.uint_mask |= 1ull << i;
+  }
+  if (!plan.ok)
+    return v;
+  for (const gcn::CsResource& r : plan.resources) {
+    const auto it = v.resolved.find(r.use_pc);
+    if (r.kind == 1 && !r.runtime_image && r.binding < 0x10000 &&
+        !(r.binding < 64 && ((v.native >> r.binding) & 1)) &&
+        it != v.resolved.end() && it->second.descriptor_valid &&
+        it->second.descriptor_dwords >= 8)
+      v.formats.push_back(r.binding << 16 |
+                          ((it->second.descriptor[1] >> 20) & 0x3FF));
+  }
+  // A buffer V# the CPU replay could not resolve (one per workgroup, loaded
+  // through a table) is read on the GPU instead of skipping the dispatch.
+  for (const gcn::CsResource& r : plan.resources) {
+    if (r.kind != 0 || r.runtime_address || r.inline_user_data ||
+        r.binding >= 64)
+      continue;
+    const auto it = v.resolved.find(r.use_pc);
+    if (it == v.resolved.end() || !it->second.descriptor_valid ||
+        it->second.descriptor_dwords < 4)
+      v.runtime_mask |= 1ull << r.binding;
+  }
+  return v;
+}
+
+}  // namespace
+
+void PrefetchComputeDispatch(const Regs& regs, u32 initiator) {
+  const u64 cs_addr = (static_cast<u64>(regs[mmCOMPUTE_PGM_HI] & 0xFF) << 32 |
+                       regs[mmCOMPUTE_PGM_LO])
+                      << 8;
+  const u32 rsrc2 = regs[mmCOMPUTE_PGM_RSRC2];
+  const bool wave32 = (initiator & (1u << 15)) != 0;
+  const u32 threads[3] = {regs[mmCOMPUTE_NUM_THREAD_X] & 0xFFFF,
+                          regs[mmCOMPUTE_NUM_THREAD_Y] & 0xFFFF,
+                          regs[mmCOMPUTE_NUM_THREAD_Z] & 0xFFFF};
+  if (kNoCs || !IsGuestAddress(cs_addr) || !threads[0] || !threads[1] ||
+      !gpu::IsReadableRangeCached(cs_addr, kMaxShaderBytes))
+    return;
+  const ComputeShaderState shader{
+      .cs_addr = cs_addr,
+      .code_dwords =
+          rdna::ComputeCodeDwords(reinterpret_cast<const u32*>(cs_addr)),
+      .thread_x = threads[0],
+      .thread_y = threads[1],
+      .thread_z = threads[2],
+      .user_sgpr = (rsrc2 >> 1) & 0x1F,
+      .tgid_enable = (rsrc2 >> 7) & 0x7,
+      .lds_dwords = (rsrc2 >> 15) & 0x1FF,
+      .trap_present = (rsrc2 & 0x40) != 0,
+      .wave32 = wave32,
+      .user_data = regs.At(mmCOMPUTE_USER_DATA_0),
+      .scratch_lane_bytes =
+          ScratchLaneBytes(regs[mmCOMPUTE_TMPRING_SIZE], wave32)};
+  // Descriptors are read as the CPU left them: a GPU-written one may pick a
+  // variant the dispatch does not use, which only wastes a build.
+  const auto flush = gcn::g_flush_guest_range;
+  gcn::g_flush_guest_range = nullptr;
+  const gcn::RecompiledCs& plan = GetComputeShader(shader, 0, 0, true);
+  if (plan.ok) {
+    const CsVariant v = ChooseVariant(shader, plan);
+    PrefetchComputeShader(shader, v.native, v.uint_mask, v.formats,
+                          v.runtime_mask);
+  }
+  gcn::g_flush_guest_range = flush;
+}
+
 void DispatchCompute(render::Renderer& renderer,
                      const Regs& regs,
                      const u32* body,
@@ -408,53 +510,13 @@ void DispatchCompute(render::Renderer& renderer,
   const gcn::RecompiledCs& plan = GetComputeShader(shader, 0, 0, true);
   if (plan.ok && plan.direct_reads)
     render::PrefillGuestDirect(ud, ud_dwords);
-  base::Vector<u32> roots;
-  if (plan.ok && plan.direct_reads)
-    for (const gcn::CsResource& r : plan.resources) {
-      if (!r.direct)
-        roots.push_back(r.use_pc);
-      if (r.image_table_pc != ~0u)
-        roots.push_back(r.image_table_pc);
-    }
-  const auto resolved = rdna::ResolveBuffers(
-      reinterpret_cast<const u32*>(cs_addr), ud, ud_dwords, 0, code_dwords, 0,
-      plan.ok && plan.direct_reads ? &roots : nullptr);
-  base::Vector<gcn::TImage> images;
-  u64 native = 0, uint_mask = 0;
-  if (plan.ok && plan.native_candidates &&
-      render::CsBindsImages()) {
-    images = rdna::TrackTextures(
-        reinterpret_cast<const u32*>(cs_addr), ud, ud_dwords, 0, 0,
-        code_dwords);
-    native = plan.native_candidates;
-    for (u32 i = 0; i < images.size() && i < 64; i++)
-      if (images[i].nfmt == 4 || images[i].nfmt == 5)
-        uint_mask |= 1ull << i;
-  }
-  base::Vector<u32> formats;
-  if (plan.ok)
-    for (const gcn::CsResource& r : plan.resources) {
-      const auto it = resolved.find(r.use_pc);
-      if (r.kind == 1 && !r.runtime_image && r.binding < 0x10000 &&
-          !(r.binding < 64 && ((native >> r.binding) & 1)) &&
-          it != resolved.end() && it->second.descriptor_valid &&
-          it->second.descriptor_dwords >= 8)
-        formats.push_back(r.binding << 16 |
-                          ((it->second.descriptor[1] >> 20) & 0x3FF));
-    }
-  // A buffer V# the CPU replay could not resolve (one per workgroup, loaded
-  // through a table) is read on the GPU instead of skipping the dispatch.
-  u64 runtime_mask = 0;
-  if (plan.ok)
-    for (const gcn::CsResource& r : plan.resources) {
-      if (r.kind != 0 || r.runtime_address || r.inline_user_data ||
-          r.binding >= 64)
-        continue;
-      const auto it = resolved.find(r.use_pc);
-      if (it == resolved.end() || !it->second.descriptor_valid ||
-          it->second.descriptor_dwords < 4)
-        runtime_mask |= 1ull << r.binding;
-    }
+  const CsVariant variant = ChooseVariant(shader, plan);
+  const auto& resolved = variant.resolved;
+  const base::Vector<gcn::TImage>& images = variant.images;
+  u64 native = variant.native;
+  const u64 uint_mask = variant.uint_mask;
+  const base::Vector<u32>& formats = variant.formats;
+  const u64 runtime_mask = variant.runtime_mask;
   const gcn::RecompiledCs* module = &GetComputeShader(
       shader, native, uint_mask, false, formats, runtime_mask);
   if (!module->ok && native) {

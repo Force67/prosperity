@@ -60,6 +60,12 @@ DELTA_OPTION(u32,
              "wait forever");
 DELTA_OPTION(u64, kLabelWatchSize, "DELTA_AGC_LABELWATCH_SIZE", 0x4000000);
 DELTA_OPTION(bool,
+             kCsPrefetch,
+             "DELTA_GPU_CS_PREFETCH",
+             true,
+             "Build the compute pipelines a submission needs before walking "
+             "it, in parallel on the shader pool");
+DELTA_OPTION(bool,
              kSettleIndirect,
              "DELTA_GPU_SETTLE_INDIRECT",
              false,
@@ -1031,6 +1037,97 @@ bool OnlyDraws(const u32* p, u32 at, u32 dwords, u32 words) {
   return at == end;
 }
 
+base::Map<u64, u32> g_prefetched;
+
+// A shader's first few dispatches decide which variants it needs; after that
+// the descriptor replay a prefetch costs is wasted.
+void PrefetchDispatch(const Regs& regs, u32 initiator) {
+  constexpr u32 kPrefetchesPerShader = 8;
+  const u64 cs_addr = (static_cast<u64>(regs[mmCOMPUTE_PGM_HI] & 0xFF) << 32 |
+                       regs[mmCOMPUTE_PGM_LO])
+                      << 8;
+  if (g_prefetched[cs_addr]++ < kPrefetchesPerShader)
+    PrefetchComputeDispatch(regs, initiator);
+}
+
+// Finds the dispatches a submission holds before it runs, so the pipelines
+// they need compile side by side instead of one per dispatch.
+void PrefetchWalk(Regs& regs, const u32* p, u32 words, u32 depth) {
+  u32 hops = 0;
+  u32 i = 0;
+  while (i < words) {
+    const u32 hdr = p[i];
+    const Pm4Type type = Pm4TypeOf(hdr);
+    const u32 count = Pm4Count(hdr);
+    if (type == Pm4Type::kType0) {
+      const u32 first = Pm4Type0Reg(hdr);
+      if (first + count <= kRegFileSize && i + 1 + count <= words)
+        for (u32 k = 0; k < count; k++)
+          regs[first + k] = p[i + 1 + k];
+      i += 1 + count;
+      continue;
+    }
+    if (type != Pm4Type::kType3 || i + 1 + count > words) {
+      i += 1;
+      continue;
+    }
+    const u32 op = Pm4Opcode(hdr);
+    const u32* body = &p[i + 1];
+    switch (op) {
+      case IT_INDIRECT_BUFFER:
+      case IT_INDIRECT_BUFFER_CNST: {
+        if (count < 3)
+          break;
+        const u64 ib = (static_cast<u64>(body[1] & 0xFFFF) << 32) | body[0];
+        const u32 ib_words = body[2] & 0xFFFFF;
+        if (!ib_words || ib_words > 0x40000 || !IsGuestAddress(ib) ||
+            !gpu::IsReadableRangeCached(
+                ib, static_cast<u64>(ib_words) * sizeof(u32)))
+          break;
+        const auto* target = reinterpret_cast<const u32*>(ib);
+        if (((body[2] >> 20) & 1) && depth > 0) {
+          if (hops++ >= kMaxIbChain)
+            return;
+          p = target;
+          words = ib_words;
+          i = 0;
+          continue;
+        }
+        if (depth < kMaxIbDepth)
+          PrefetchWalk(regs, target, ib_words, depth + 1);
+        break;
+      }
+      case IT_SET_SH_REG:
+        SetRegs(regs, kShRegBase, body, count);
+        break;
+      case 0x5f:
+        LoadRegImage(regs, kShRegBase, body, count);
+        break;
+      case 0x63:
+        LoadRegBlock(regs, kShRegBase, body, count);
+        break;
+      case IT_DISPATCH_DIRECT:
+        PrefetchDispatch(regs, count >= 4 ? body[3] : 5);
+        break;
+      case 0x16:
+        PrefetchDispatch(regs, count >= 2 ? body[count - 1] : 5);
+        break;
+      default:
+        break;
+    }
+    i += 1 + count;
+  }
+}
+
+void PrefetchSubmission(const u32* p, u32 words) {
+  if (!kCsPrefetch)
+    return;
+  static Regs regs;
+  for (u32 r = mmCOMPUTE_START_X; r < mmCOMPUTE_USER_DATA_0 + 16; r++)
+    regs[r] = g_queue->regs[r];
+  PrefetchWalk(regs, p, words, 0);
+}
+
 u32 Walk(render::Renderer& renderer,
          const u32* p,
          u32 words,
@@ -1422,6 +1519,8 @@ u32 SubmitDcbRing(const void* dcb, u32 size_bytes, u32 queue, u64 visible_ns) {
   g_queue->stall.stalled = false;
   if (kRingStallDump)
     NoteRingSubmit(*g_queue, dcb, words);
+  if (renderer.available())
+    PrefetchSubmission(static_cast<const u32*>(dcb), words);
   const u32 done = Walk(renderer, static_cast<const u32*>(dcb), words, dump, 0);
   render::SubmitForPublishedLabels();
   g_queue->stall.ring_walk = false;
@@ -1461,6 +1560,8 @@ static void ProcessGraphicsDcb(const void* dcb,
   const u32 words = size_bytes / 4;
   const u64 submission = ++g_total_submits;
   const bool dump = TraceSubmit(dcb, size_bytes, words, submission);
+  if (renderer.available())
+    PrefetchSubmission(static_cast<const u32*>(dcb), words);
   Walk(renderer, static_cast<const u32*>(dcb), words, dump, 0);
   render::SubmitForPublishedLabels();
   TraceOpcodeCensus(dcb, words, submission);
@@ -1573,6 +1674,7 @@ const guest::SessionReset g_session_reset([] {
   g_queue = &g_graphics_queue;
   guest::ResetResource(g_graphics_queue);
   guest::ResetResource(g_ring_queues);
+  guest::ResetResource(g_prefetched);
   guest::ResetResource(g_renderer_started);
   guest::ResetResource(g_frame_active);
   guest::ResetResource(g_total_submits);

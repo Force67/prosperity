@@ -11,6 +11,9 @@
 
 namespace gpu::ps5 {
 
+// Starts building the pipeline the dispatch `regs` describe will need.
+void PrefetchComputeDispatch(const Regs& regs, u32 initiator);
+
 void DispatchCompute(render::Renderer& renderer,
                      const Regs& regs,
                      const u32* body,

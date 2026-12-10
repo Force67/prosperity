@@ -49,4 +49,12 @@ const gcn::RecompiledCs& GetComputeShader(
     const base::Vector<u32>& formats = {},
     u64 runtime_mask = 0);
 
+// Translates the variant a dispatch further down a submission will need and
+// builds its pipeline on the shader pool, so cold compiles overlap.
+void PrefetchComputeShader(const ComputeShaderState& state,
+                           u64 native_mask,
+                           u64 uint_mask,
+                           const base::Vector<u32>& formats,
+                           u64 runtime_mask);
+
 }  // namespace gpu::ps5

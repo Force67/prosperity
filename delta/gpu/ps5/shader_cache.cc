@@ -11,15 +11,18 @@
 #include "ui/shader_activity.h"
 
 #include "gpu/gcn/gcn_resource.h"
+#include "gpu/gcn/spirv/spv_post.h"
 #include "gpu/gpu_perf.h"
 #include "gpu/ps5/cmd_trace.h"
 #include "gpu/ps5/rdna/rdna_compute.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
 #include "gpu/ps5/rdna/rdna_inline.h"
 #include "gpu/ps5/rdna/rdna_translate.h"
+#include "gpu/render/renderer.h"
 
 #include "base/containers/array.h"
 #include "base/containers/hash_map.h"
+#include "base/containers/set.h"
 #include "base/containers/map.h"
 #include "base/hashing/hash.h"
 #include "base/logging.h"
@@ -250,15 +253,14 @@ const gcn::Recompiled& GetGraphicsShader(const GraphicsShaderState& state) {
   return rc;
 }
 
-const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
-                                          u64 native_mask,
-                                          u64 uint_mask,
-                                          bool plan_only,
-                                          const base::Vector<u32>& formats,
-                                          u64 runtime_mask) {
-  static base::HashMap<ComputeKey, gcn::RecompiledCs, ComputeKeyHash> cache;
-  static const guest::SessionReset reset_cache(
-      [] { guest::ResetResource(cache); });
+namespace {
+
+ComputeKey ComputeKeyOf(const ComputeShaderState& state,
+                        u64 native_mask,
+                        u64 uint_mask,
+                        bool plan_only,
+                        const base::Vector<u32>& formats,
+                        u64 runtime_mask) {
   const auto* code = reinterpret_cast<const u32*>(state.cs_addr);
   const u32 code_dwords =
       state.code_dwords ? state.code_dwords : rdna::ComputeCodeDwords(code);
@@ -266,47 +268,104 @@ const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
   if (state.user_data)
     rdna::CachedInlinedProgram(code, code_dwords, state.user_data,
                                base::Min(state.user_sgpr, 16u), 0, &calls);
-  const ComputeKey key{
-      CodeHash(state.cs_addr, code_dwords),
-      state.thread_x,
-      state.thread_y,
-      state.thread_z,
-      state.user_sgpr,
-      state.tgid_enable,
-      state.lds_dwords,
-      state.trap_present,
-      state.wave32,
-      native_mask,
-      uint_mask,
-      runtime_mask,
-      plan_only,
-      formats,
-      calls,
-      state.scratch_lane_bytes};
+  return {CodeHash(state.cs_addr, code_dwords),
+          state.thread_x,
+          state.thread_y,
+          state.thread_z,
+          state.user_sgpr,
+          state.tgid_enable,
+          state.lds_dwords,
+          state.trap_present,
+          state.wave32,
+          native_mask,
+          uint_mask,
+          runtime_mask,
+          plan_only,
+          formats,
+          calls,
+          state.scratch_lane_bytes};
+}
+
+gcn::RecompiledCs RecompileComputeState(const ComputeShaderState& state,
+                                        u64 native_mask,
+                                        u64 uint_mask,
+                                        bool plan_only,
+                                        const base::Vector<u32>& formats,
+                                        u64 runtime_mask) {
+  return rdna::RecompileCompute(
+      {.cs_code = reinterpret_cast<const u32*>(state.cs_addr),
+       .num_thread_x = state.thread_x,
+       .num_thread_y = state.thread_y,
+       .num_thread_z = state.thread_z,
+       .user_sgpr = state.user_sgpr,
+       .tgid_enable = state.tgid_enable,
+       .lds_dwords = state.lds_dwords,
+       .trap_present = state.trap_present,
+       .wave32 = state.wave32,
+       .native_mask = native_mask,
+       .uint_mask = uint_mask,
+       .runtime_mask = runtime_mask,
+       .plan_only = plan_only,
+       .formats = formats,
+       .user_data = state.user_data,
+       .scratch_lane_bytes = state.scratch_lane_bytes});
+}
+
+base::HashMap<ComputeKey, gcn::RecompiledCs, ComputeKeyHash>& ComputeCache() {
+  static base::HashMap<ComputeKey, gcn::RecompiledCs, ComputeKeyHash> cache;
+  static const guest::SessionReset reset_cache(
+      [] { guest::ResetResource(cache); });
+  return cache;
+}
+
+}  // namespace
+
+const gcn::RecompiledCs& GetComputeShader(const ComputeShaderState& state,
+                                          u64 native_mask,
+                                          u64 uint_mask,
+                                          bool plan_only,
+                                          const base::Vector<u32>& formats,
+                                          u64 runtime_mask) {
+  auto& cache = ComputeCache();
+  const ComputeKey key = ComputeKeyOf(state, native_mask, uint_mask, plan_only,
+                                      formats, runtime_mask);
   auto it = cache.find(key);
   if (it != cache.end())
     return it->second;
   ReportComputeMiss(key, state, cache);
   const RecompTimer timer;
   return cache
-      .emplace(key, rdna::RecompileCompute(
-                        {.cs_code = reinterpret_cast<const u32*>(state.cs_addr),
-                         .num_thread_x = state.thread_x,
-                         .num_thread_y = state.thread_y,
-                         .num_thread_z = state.thread_z,
-                         .user_sgpr = state.user_sgpr,
-                         .tgid_enable = state.tgid_enable,
-                         .lds_dwords = state.lds_dwords,
-                         .trap_present = state.trap_present,
-                         .wave32 = state.wave32,
-                         .native_mask = native_mask,
-                         .uint_mask = uint_mask,
-                         .runtime_mask = runtime_mask,
-                         .plan_only = plan_only,
-                         .formats = formats,
-                         .user_data = state.user_data,
-                         .scratch_lane_bytes = state.scratch_lane_bytes}))
+      .emplace(key, RecompileComputeState(state, native_mask, uint_mask,
+                                          plan_only, formats, runtime_mask))
       .first->second;
+}
+
+void PrefetchComputeShader(const ComputeShaderState& state,
+                           u64 native_mask,
+                           u64 uint_mask,
+                           const base::Vector<u32>& formats,
+                           u64 runtime_mask) {
+  static base::HashSet<ComputeKey, ComputeKeyHash> started;
+  static const guest::SessionReset reset_started(
+      [] { guest::ResetResource(started); });
+  const ComputeKey key = ComputeKeyOf(state, native_mask, uint_mask, false,
+                                      formats, runtime_mask);
+  if (ComputeCache().count(key) || !started.insert(key).second)
+    return;
+  gcn::RecompiledCs rc;
+  {
+    gcn::spirv::PrefetchScope prefetch;
+    rc = RecompileComputeState(state, native_mask, uint_mask, false, formats,
+                               runtime_mask);
+  }
+  if (!rc.ok || rc.gds_binding >= 0)
+    return;
+  gcn::spirv::PrefetchThen(
+      rc.spirv, [n = static_cast<u32>(rc.resources.size()),
+                 guest = rc.guest_memory_binding,
+                 textures = rc.textures](const base::Vector<u32>& spv) {
+        render::PrebuildComputePipeline(spv, n, guest, textures);
+      });
 }
 
 }  // namespace gpu::ps5
