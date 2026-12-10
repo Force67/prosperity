@@ -1163,15 +1163,16 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
   const bool shadowed = e.shadow && e.staged_stamp &&
                         e.shadow_stamp == e.staged_stamp &&
                         e.shadow_bytes >= staged_bytes;
-  if (!shadowed && !retile) {
+  if (!shadowed) {
     static base::HashSet<u64> logged;
     if (base >= 0x80000000000ull && logged.size() < 64 &&
         logged.insert(base).second)
       BASE_LOGI("cswb",
                 "unmerged write-back {:#x}+{:#x}: shadow={} stamps {}/{} "
-                "bytes {:#x}/{:#x} truth={} res.written={}",
+                "bytes {:#x}/{:#x} truth={} res.written={} retile={} rt={}",
                 base, n, e.shadow != nullptr, e.shadow_stamp, e.staged_stamp,
-                e.shadow_bytes, staged_bytes, e.truth, e.res.written);
+                e.shadow_bytes, staged_bytes, e.truth, e.res.written, retile,
+                e.rt_sourced);
   }
   MergeOperand shadow{e.shadow, 0};
   if (retile) {

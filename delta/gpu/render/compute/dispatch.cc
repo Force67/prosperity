@@ -264,7 +264,7 @@ struct SpeculativeWindow {
   bool was_dirty;
 };
 
-bool RefreshGuestWindow(u64 base, CsRange& e, u64 n) {
+bool RefreshGuestWindow(u64 base, CsRange& e, u64 n, bool writable) {
   e.wt_clean = GuestWriteTracker().Arm(base, n);
   CsBatchBeginImpl();
   if (!g_cs.batch_open || !RecordGuestRead(g_cs.list, base, n, e.buf))
@@ -273,6 +273,9 @@ bool RefreshGuestWindow(u64 base, CsRange& e, u64 n) {
   MarkPending(e);
   e.last_validated_frame = g_frame.num;
   e.staged_stamp = ++g_cs.dirty_stamp;
+  // A guest-pointer store may dirty the range; its write-back merges.
+  if (kCsWriteMask && writable)
+    CaptureStageShadow(e, n);
   return true;
 }
 
@@ -298,7 +301,7 @@ void MaterializeGuestRange(u64 address) {
   e.size = e.guest_bytes = kMissChunk;
   e.last_used_frame = g_frame.num;
   IndexCsRange(base, kMissChunk);
-  if (!RefreshGuestWindow(base, e, kMissChunk)) {
+  if (!RefreshGuestWindow(base, e, kMissChunk, true)) {
     EraseCsRange(g_cs.ranges.find(base));
     return;
   }
@@ -471,7 +474,8 @@ bool GuestWindows(const ComputeInfo& ci,
           e.last_validated_frame != g_frame.num &&
           !RefreshGuestWindow(
               c.base, e,
-              e.guest_bytes ? base::Min(e.size, e.guest_bytes) : e.size))
+              e.guest_bytes ? base::Min(e.size, e.guest_bytes) : e.size,
+              c.writable))
         continue;
       address = e.buf->address();
     } else if (e.gpu_dirty) {
