@@ -433,6 +433,13 @@ void cs::HarvestGuestTables() {
   });
 }
 
+DELTA_OPTION(bool,
+             kDirtyWindows,
+             "DELTA_GPU_DIRTY_WINDOWS",
+             true,
+             "Guest-pointer tables also map every GPU-dirty compute range, read "
+             "only");
+
 bool GuestWindows(const ComputeInfo& ci,
                   base::Vector<GuestMemoryWindow>& out,
                   base::Vector<GuestWindowOwner>& owners) {
@@ -448,12 +455,20 @@ bool GuestWindows(const ComputeInfo& ci,
     const u64 n = e.guest_bytes ? base::Min(e.size, e.guest_bytes) : e.size;
     if (!n || !e.buf || e.imported)
       continue;
+    bool overlaps = false;
     for (const auto& r : ci.guest_memory) {
       const u64 lo = base::Max(base, r.base);
       const u64 hi = base::Min(base + n, r.base + r.size);
-      if (lo < hi)
+      if (lo < hi) {
         candidates.push_back({base, lo - base, hi - lo, &e, r.writable});
+        overlaps = true;
+      }
     }
+    // A pointer only the GPU resolves can reach a range no named mapping
+    // covers; its newest bytes are this copy, not guest memory.
+    if (!overlaps && e.gpu_dirty && kDirtyWindows &&
+        (!e.image_staging || e.truth))
+      candidates.push_back({base, 0, n, &e, false});
   }
   base::Sort(
       candidates.begin(), candidates.end(),
