@@ -17,6 +17,10 @@ namespace kern {
 // {size, vaStart, vaEnd, multimapVaStart, multimapVaEnd, 0, 0}.
 void FillAmmParam(u64* param);
 
+// For crash reports: the extent behind an AMM address and every other address
+// its physical page is mapped at. False outside the window or while busy.
+bool DescribeAmmAddress(u64 va, char* out, size_t out_size);
+
 class AmmDevice : public Device {
  public:
   AmmDevice(ObjectTable& objects) : Device(objects) {}

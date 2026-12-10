@@ -520,4 +520,47 @@ i32 AmmDevice::Ioctl(u32 command, void* args) {
   }
 }
 
+
+bool DescribeAmmAddress(u64 va, char* out, size_t out_size) {
+  if (va < kVaStart || va >= kVaEnd || !g_m.try_lock())
+    return false;
+  const auto unlock = [] { g_m.unlock(); };
+  auto it = g_extents.upper_bound(va);
+  if (it == g_extents.begin()) {
+    unlock();
+    return false;
+  }
+  --it;
+  if (va >= it->second.end) {
+    unlock();
+    std::snprintf(out, out_size, "AMM window, nothing mapped");
+    return true;
+  }
+  const Extent& e = it->second;
+  const char* kind = e.kind == Kind::kPrt      ? "prt"
+                     : e.kind == Kind::kPooled ? "pooled"
+                                               : "direct";
+  const u64 page = e.kind == Kind::kPrt
+                       ? 0
+                       : e.dmem + ((va - it->first) & ~(kPage - 1));
+  int n = std::snprintf(out, out_size, "AMM %s extent %#llx-%#llx", kind,
+                        (unsigned long long)it->first,
+                        (unsigned long long)e.end);
+  if (e.kind != Kind::kPrt) {
+    n += std::snprintf(out + n, out_size - n, " page dmem %#llx",
+                       (unsigned long long)page);
+    // Any other VA backed by the same physical page.
+    for (const auto& [start, other] : g_extents) {
+      if (&other == &e || other.kind == Kind::kPrt || page < other.dmem ||
+          page >= other.dmem + (other.end - start) ||
+          n >= static_cast<int>(out_size) - 48)
+        continue;
+      n += std::snprintf(out + n, out_size - n, " also at %#llx",
+                         (unsigned long long)(start + (page - other.dmem)));
+    }
+  }
+  unlock();
+  return true;
+}
+
 }  // namespace kern

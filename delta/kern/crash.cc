@@ -30,6 +30,7 @@
 #include "base/strings/xstring.h"
 
 #include "kern/crash.h"
+#include "kern/ps5/dev/amm_dev.h"
 #include "kern/lv2/dispatch.h"
 #include "kern/lv2/sys_signal.h"
 #include "kern/probe/probe_arm.h"
@@ -444,6 +445,23 @@ static void CrashHandler(int sig, siginfo_t* si, void* ucv) {
   BASE_LOGI("crashHandler", "  r12={:016x} r13={:016x} r14={:016x} r15={:016x}",
             (unsigned long long)gr[REG_R12], (unsigned long long)gr[REG_R13],
             (unsigned long long)gr[REG_R14], (unsigned long long)gr[REG_R15]);
+  {
+    static constexpr int kRegs[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX,
+                                      REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                      REG_R8,  REG_R9,  REG_R10, REG_R11,
+                                      REG_R12, REG_R13, REG_R14, REG_R15};
+    static const char* kNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp",
+                                     "rsi", "rdi", "r8",  "r9",  "r10", "r11",
+                                     "r12", "r13", "r14", "r15"};
+    char what[256];
+    for (int i = 0; i < 16; i++) {
+      const u64 v = static_cast<u64>(gr[kRegs[i]]);
+      if (DescribeCsRange(v, what, sizeof(what)))
+        BASE_LOGI("crashHandler", "  [gpu] {} in {}", kNames[i], what);
+      if (DescribeAmmAddress(v, what, sizeof(what)))
+        BASE_LOGI("crashHandler", "  [amm] {} in {}", kNames[i], what);
+    }
+  }
   // A jump into unmapped memory faults with rip THERE, so the opcode dump would
   // fault again and bury the report, so check the page first.
   if (gr[REG_RIP] && [&] {
@@ -838,9 +856,12 @@ static void CrashHandler(int sig, siginfo_t* si, void* ucv) {
                                          "r8",  "r9",  "r10", "r11",
                                          "r12", "r13", "r14", "r15"};
       char cs[256];
-      for (int i = 0; i < 16; i++)
+      for (int i = 0; i < 16; i++) {
         if (DescribeCsRange(g[i], cs, sizeof(cs)))
           BASE_LOGI("crashHandler", "  [gpu] {} in {}", kRegName[i], cs);
+        if (DescribeAmmAddress(g[i], cs, sizeof(cs)))
+          BASE_LOGI("crashHandler", "  [amm] {} in {}", kRegName[i], cs);
+      }
     }
 
     // Corroborate against si_addr: some GPR should sit within a small
