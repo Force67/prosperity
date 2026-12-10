@@ -684,6 +684,11 @@ void ReconcileTextureDims(const base::Vector<gcn::ShaderTex>& plan,
     if (slot >= d.num_texs)
       continue;
     render::DrawInfo::DrawTex& dt = d.texs[slot];
+    // The module's binding decides the descriptor type; a slot the tracker
+    // saw used both ways must match it.
+    dt.storage = st.storage;
+    if (!st.storage)
+      dt.atomic64 = false;
     if (dt.is_3d == st.is_3d)
       continue;
     if (kDimTrace)
