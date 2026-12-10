@@ -292,9 +292,12 @@ void HandleDmaData(render::Renderer& renderer, const u32* body, u32 count) {
   if (MemWatchHit(dst, bytes))
     BASE_LOGI("memwatch", "DMA_DATA control={:#x} src={:#x} dst={:#x} bytes={}",
               control, (unsigned long)src, (unsigned long)dst, bytes);
+  // A GPU page fault, not a host one: an address with nothing mapped is
+  // skipped.
   const auto addressable = [](u64 address, u64 bytes) {
     return address >= 0x1000000ull && address < kGuestEnd &&
-           bytes <= kGuestEnd - address;
+           bytes <= kGuestEnd - address &&
+           gpu::IsReadableRangeCached(address, bytes);
   };
   bool copied = false;
   if (!kNoCopy && bytes && (src_sel == 1 || dst_sel == 1)) {
