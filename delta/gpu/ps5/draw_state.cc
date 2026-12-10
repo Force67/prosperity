@@ -134,7 +134,10 @@ void RecoverShaderAddresses(const Regs& regs, ShaderBinding& binding) {
   }
   if (nf >= 1 && !IsGuestAddress(binding.vs_addr))
     binding.vs_addr = found[0];
-  if (nf >= 2 && !IsGuestAddress(binding.ps_addr))
+  // A zero PS program register is a depth-only draw, not a lost address: the
+  // next program found would be the geometry stage's.
+  if (nf >= 2 && !IsGuestAddress(binding.ps_addr) &&
+      regs[mmSPI_SHADER_PGM_LO_PS])
     binding.ps_addr = found[1];
   TraceShaderScan(found_reg, found, nf);
   TraceUserDataPointers(binding.vs_user_data, binding.ps_user_data);
