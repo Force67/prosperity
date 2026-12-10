@@ -116,6 +116,11 @@ void PublishLabel(base::Function<void()> write,
   }
 }
 
+bool LabelsHeld() {
+  base::LockGuard<base::Mutex> lock(g_lock);
+  return g_head < g_held.size();
+}
+
 void ReportHeldLabels() {
   base::LockGuard<base::Mutex> lock(g_lock);
   base::String line;

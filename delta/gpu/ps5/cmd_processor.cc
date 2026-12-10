@@ -49,6 +49,14 @@ namespace {
 DELTA_OPTION(bool, kNoCopy, "DELTA_GPU_NODMACOPY", false);
 DELTA_OPTION(u64, kMemWatch, "DELTA_AGC_MEMWATCH", 0);
 DELTA_OPTION(u64, kLabelWatch, "DELTA_AGC_LABELWATCH", 0);
+DELTA_OPTION(u32,
+             kGraphicsWaitPassMs,
+             "DELTA_AGC_GRAPHICS_WAIT_PASS_MS",
+             2000,
+             "Pass a graphics wait after this long with no label written "
+             "anywhere and none held for GPU work: the rings that would write "
+             "it are parked behind fences the graphics walk writes later. 0: "
+             "wait forever");
 DELTA_OPTION(u64, kLabelWatchSize, "DELTA_AGC_LABELWATCH_SIZE", 0x4000000);
 DELTA_OPTION(bool,
              kSettleIndirect,
@@ -180,10 +188,13 @@ struct ParkedWait {
 base::Mutex g_parked_lock;
 base::Map<const void*, ParkedWait> g_parked;
 
+base::Atomic<u64> g_last_label_ns{0};
+
 void RecordLabelWrite(u64 address, u64 value, u64 old) {
   const u32 i =
       g_label_history_n.fetch_add(1) % base::ArraySize(g_label_history);
   g_label_history[i] = {address, value, old, base::TickClock::NowNs()};
+  g_last_label_ns.store(g_label_history[i].ns, base::memory_order_relaxed);
   NoteLabelWritten();
   base::LockGuard<base::Mutex> lock(g_parked_lock);
   for (auto& [queue, w] : g_parked) {
@@ -535,6 +546,25 @@ bool WaitGraphics(u32 op, const u32* body, u32 count) {
     const u64 seen = LabelSequence();
     if (CheckWait(op, body, count))
       break;
+    // Everything parked: the rings wait on fences this walk writes after the
+    // wait, so the cycle only breaks if graphics moves on.
+    const u64 pass_ns = u64(kGraphicsWaitPassMs.get()) * 1'000'000;
+    const u64 now_ns = base::TickClock::NowNs();
+    if (pass_ns &&
+        base::TimeTicks::Now() - since >=
+            base::Microseconds(static_cast<i64>(pass_ns / 1000)) &&
+        now_ns - g_last_label_ns.load(base::memory_order_relaxed) >= pass_ns &&
+        !LabelsHeld()) {
+      static u32 passed = 0;
+      if (passed++ < 16)
+        BASE_LOGW("agc",
+                  "graphics waitOnAddress {:#x} ref={:#x} passed: no label "
+                  "written for {} ms",
+                  (unsigned long)((static_cast<u64>(body[2] & 0xFFFF) << 32) |
+                                  body[1]),
+                  (unsigned long)body[3], kGraphicsWaitPassMs.get());
+      break;
+    }
     if (!told && base::TimeTicks::Now() - since >= base::Seconds(5)) {
       told = true;
       const u64 address = (static_cast<u64>(body[2] & 0xFFFF) << 32) | body[1];

@@ -17,4 +17,6 @@ u64 LabelSequence();
 void NoteLabelWritten();
 void WaitLabelWritten(u64 seen, base::TimeDelta timeout);
 void ReportHeldLabels();
+// Whether label writes are waiting on GPU work.
+bool LabelsHeld();
 }  // namespace gpu::ps5
