@@ -192,7 +192,27 @@ Finalized RunFinalize(const base::Vector<u32>& spv, u64 key) {
 // A Finalize result several threads may wait on.
 class Job {
  public:
+  using Then = base::Function<void(const base::Vector<u32>&)>;
+
+  // Runs `then` before the result is published, so whoever waits on the job
+  // sees what it produced; false once the result is out.
+  bool AddThen(Then& then) {
+    base::LockGuard<base::Mutex> lock(mutex_);
+    if (publishing_)
+      return false;
+    thens_.push_back(base::move(then));
+    return true;
+  }
   void Set(Finalized f) {
+    base::Vector<Then> thens;
+    {
+      base::LockGuard<base::Mutex> lock(mutex_);
+      publishing_ = true;
+      thens = base::move(thens_);
+    }
+    if (f.valid)
+      for (Then& then : thens)
+        then(f.spv);
     {
       base::LockGuard<base::Mutex> lock(mutex_);
       result_ = base::move(f);
@@ -210,6 +230,8 @@ class Job {
   base::Mutex mutex_;
   base::ConditionVariable finished_;
   bool done_ = false;
+  bool publishing_ = false;
+  base::Vector<Then> thens_;
   Finalized result_;
 };
 using JobRef = base::SharedPointer<Job>;
@@ -241,26 +263,31 @@ class FinalizePool {
             u64 key,
             base::Function<void(const base::Vector<u32>&)> then) {
     base::LockGuard<base::Mutex> lock(mutex_);
-    const auto it = pending_.find(key);
     JobRef job;
-    if (it != pending_.end())
+    if (const auto it = pending_.find(key); it != pending_.end()) {
       job = it->second;
-    queue_.push_back([spv, key, job, then = base::move(then)] {
-      if (job) {
+    } else {
+      job = base::MakeShared<Job>();
+      pending_.emplace(key, job);
+      queue_.push_back([this, job, spv, key] {
+        Finalized f;
+        if (ReadEntry(key, &f.spv))
+          f.valid = true;
+        else
+          f = RunFinalize(spv, key);
+        job->Set(base::move(f));
+        if (!CacheDir().empty()) {
+          base::LockGuard<base::Mutex> lock(mutex_);
+          pending_.erase(key);
+        }
+      });
+    }
+    if (!job->AddThen(then))
+      queue_.push_back([job, then = base::move(then)] {
         const Finalized& f = job->Get();
         if (f.valid)
           then(f.spv);
-        return;
-      }
-      base::Vector<u32> out;
-      if (ReadEntry(key, &out)) {
-        then(out);
-        return;
-      }
-      const Finalized f = RunFinalize(spv, key);
-      if (f.valid)
-        then(f.spv);
-    });
+      });
     ready_.NotifyOne();
   }
 
