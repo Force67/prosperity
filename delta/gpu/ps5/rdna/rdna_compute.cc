@@ -455,10 +455,8 @@ void EmitSmem(Translator& t, const Inst& inst, StageContext& sc) {
                           ? immediate
                           : t.Add(t.SrcRaw(smem.soffset, 0), immediate);
   const Id dword0 = t.Shr(byte_off, t.U32(2));
-  base::Vector<Id> values;
-  for (u32 k = 0; k < n; k++)
-    values.push_back(gpu::gcn::CsSsboLoad(t, sc, static_cast<u32>(b),
-                                          t.Add(dword0, t.U32(k))));
+  const base::Vector<Id> values =
+      gpu::gcn::CsSsboLoads(t, sc, static_cast<u32>(b), dword0, n);
   for (u32 k = 0; k < n; k++)
     t.SetSdst(smem.sdst, k, values[k]);
 }

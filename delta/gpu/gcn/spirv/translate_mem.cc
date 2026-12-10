@@ -183,6 +183,18 @@ Id CsSsboLoad(Translator& t, StageContext& sc, u32 binding, Id dword_idx) {
     return t.U32(0);
   return t.m.Load(t.t_u, CsSsboPtr(t, sc, binding, dword_idx));
 }
+base::Vector<Id> CsSsboLoads(Translator& t,
+                             StageContext& sc,
+                             u32 binding,
+                             Id dword_idx,
+                             u32 n) {
+  if (n > 1 && sc.cs_runtime_resources.count(binding))
+    return CsGuestLoads(t, sc, binding, dword_idx, n);
+  base::Vector<Id> values;
+  for (u32 i = 0; i < n; i++)
+    values.push_back(CsSsboLoad(t, sc, binding, t.Add(dword_idx, t.U32(i))));
+  return values;
+}
 void CsSsboStore(Translator& t,
                  StageContext& sc,
                  u32 binding,
@@ -2792,9 +2804,10 @@ void EmitCsSmrd(Translator& t, const Inst& inst, StageContext& sc) {
   const Id dword_off = so.in_sgpr
                            ? t.Shr(t.SrcRaw(so.sgpr, inst.literal), t.U32(2))
                            : t.U32(so.dwords);
+  const base::Vector<Id> values =
+      CsSsboLoads(t, sc, static_cast<u32>(b), dword_off, n);
   for (u32 i = 0; i < n; i++)
-    t.SetSg(sdst + i,
-            CsSsboLoad(t, sc, static_cast<u32>(b), t.Add(dword_off, t.U32(i))));
+    t.SetSg(sdst + i, values[i]);
 }
 
 void EmitCsGlobal(Translator& t, const Inst& inst, StageContext& sc) {
@@ -2829,9 +2842,9 @@ void EmitCsGlobal(Translator& t, const Inst& inst, StageContext& sc) {
     t.SetVg(vdata, v);
   };
   const auto load_dwords = [&](u32 n) {
+    const base::Vector<Id> values = CsSsboLoads(t, sc, binding, dword_idx, n);
     for (u32 i = 0; i < n; i++)
-      t.SetVg(vdata + i,
-              CsSsboLoad(t, sc, binding, t.Add(dword_idx, t.U32(i))));
+      t.SetVg(vdata + i, values[i]);
   };
   const auto store_dwords = [&](u32 n) {
     for (u32 i = 0; i < n; i++)
@@ -3161,9 +3174,9 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
   const Id dword_idx = t.Shr(byte_off, t.U32(2));
 
   const auto load_dwords = [&](u32 n) {
+    const base::Vector<Id> values = CsSsboLoads(t, sc, binding, dword_idx, n);
     for (u32 i = 0; i < n; i++)
-      t.SetVg(vdata + i,
-              CsSsboLoad(t, sc, binding, t.Add(dword_idx, t.U32(i))));
+      t.SetVg(vdata + i, values[i]);
   };
   const auto store_dwords = [&](u32 n) {
     for (u32 i = 0; i < n; i++)

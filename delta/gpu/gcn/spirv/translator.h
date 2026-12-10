@@ -1451,6 +1451,17 @@ Id CsGuestLoad(Translator& t,
                u32 binding,
                Id dword_idx,
                Id required_end = 0);
+// One translation for n consecutive dwords of a runtime-address binding.
+base::Vector<Id> CsGuestLoads(Translator& t,
+                              StageContext& sc,
+                              u32 binding,
+                              Id dword_idx,
+                              u32 n);
+base::Vector<Id> CsSsboLoads(Translator& t,
+                             StageContext& sc,
+                             u32 binding,
+                             Id dword_idx,
+                             u32 n);
 Id CsPhysicalLoad(Translator& t, StageContext& sc, Id address);
 void CsGuestStoreMasked(Translator& t,
                         StageContext& sc,

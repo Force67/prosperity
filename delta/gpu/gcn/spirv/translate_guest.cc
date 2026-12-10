@@ -468,6 +468,59 @@ Id CsGuestLoad(Translator& t,
   return t.SelectB(valid, value, t.U32(0));
 }
 
+base::Vector<Id> CsGuestLoads(Translator& t,
+                              StageContext& sc,
+                              u32 binding,
+                              Id dword_idx,
+                              u32 n) {
+  const Id wide = t.m.TypeInt(64, false);
+  const Id offset = t.m.Emit(spv::Op::OpShiftLeftLogical, wide,
+                             {Wide(t, dword_idx), t.U32(2)});
+  const auto [kind, sgpr] = sc.cs_runtime_resources.at(binding);
+  Id bytes = 0;
+  Id span = t.U32(4 * n);
+  if (kind == 0) {
+    const Id stride = t.And(t.Shr(t.Sg(sgpr + 1), t.U32(16)), t.U32(0x3fff));
+    bytes =
+        t.m.Emit(spv::Op::OpIMul, wide,
+                 {Wide(t, t.UMax(stride, t.U32(1))), Wide(t, t.Sg(sgpr + 2))});
+    // Translate only the in-bounds part, so a load running off the end of
+    // the buffer still returns the dwords before it.
+    const Id full = Wide(t, t.U32(4 * n));
+    const Id left = t.m.Emit(spv::Op::OpISub, wide, {bytes, offset});
+    const Id inside =
+        t.m.Emit(spv::Op::OpULessThan, t.t_bool, {offset, bytes});
+    const Id shorter =
+        t.LAnd(inside, t.m.Emit(spv::Op::OpULessThan, t.t_bool, {left, full}));
+    span = t.SelectB(
+        shorter, t.m.Emit(spv::Op::OpUConvert, t.t_u, {left}), t.U32(4 * n));
+  }
+  const Id address = CsGuestAddress(
+      t, sc,
+      t.m.Emit(spv::Op::OpIAdd, wide, {CsGuestBase(t, sc, binding), offset}),
+      span);
+  const Id found =
+      t.m.Emit(spv::Op::OpINotEqual, t.t_bool, {address, Wide(t, t.U32(0))});
+  base::Vector<Id> values;
+  for (u32 i = 0; i < n; i++) {
+    Id valid = found;
+    if (kind == 0)
+      valid = t.LAnd(valid, t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool,
+                                     {t.m.Emit(spv::Op::OpIAdd, wide,
+                                               {offset,
+                                                Wide(t, t.U32(4 * (i + 1)))}),
+                                      bytes}));
+    // Past the translated span is not ours to touch, keep it null.
+    Id at = address;
+    if (i)
+      at = t.m.Emit(spv::Op::OpIAdd, wide, {address, Wide(t, t.U32(4 * i))});
+    if (i || kind == 0)
+      at = t.m.Emit(spv::Op::OpSelect, wide, {valid, at, Wide(t, t.U32(0))});
+    values.push_back(t.SelectB(valid, CsPhysicalLoad(t, sc, at), t.U32(0)));
+  }
+  return values;
+}
+
 namespace {
 Id PhysicalPointer(Translator& t, Id address) {
   return t.m.Emit(
