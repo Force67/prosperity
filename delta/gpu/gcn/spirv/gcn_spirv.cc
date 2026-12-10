@@ -3507,8 +3507,8 @@ bool TranslateVs(const Program& program,
     for (u32 i = 0; i < vs_mimg_plan.binding_srsrc.size(); i++)
       r.vs_texs.push_back({i + tex_binding_base, vs_mimg_plan.binding_srsrc[i],
                            vs_mimg_plan.binding_storage[i],
-                           ((tex_3d_mask >> i) & 1u) != 0,
-                           ((tex_1d_mask >> i) & 1u) != 0, false});
+                           MaskBit(tex_3d_mask, i),
+                           MaskBit(tex_1d_mask, i), false});
   }
   for (const FetchAttr& attr : attrs)
     if (attr.direct_fetch)
@@ -3860,8 +3860,8 @@ bool TranslatePs(const Program& program,
   for (u32 i = 0; i < mimg_plan.binding_srsrc.size(); i++)
     r.ps_texs.push_back(
         {i, mimg_plan.binding_srsrc[i], mimg_plan.binding_storage[i],
-         ((tex_3d_mask >> i) & 1u) != 0, ((tex_1d_mask >> i) & 1u) != 0,
-         ((tex_uint_mask >> i) & 1u) != 0});
+         MaskBit(tex_3d_mask, i), MaskBit(tex_1d_mask, i),
+         MaskBit(tex_uint_mask, i)});
 
   if (UsesDsSwizzle(program, reachable.data()))
     EnableDsSwizzle(t, sc, iface);

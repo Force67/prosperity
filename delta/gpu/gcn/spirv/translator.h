@@ -35,6 +35,10 @@ inline bool InGuest(u64 a) {
 u32 ReadableDwords(u64 address, u32 max_dwords);
 
 void WarnUnsupported(const char* enc, u32 op, u32 w0 = 0, u32 w1 = 0);
+// Bit `i` of a per-binding mask; bindings past its width read as clear.
+inline bool MaskBit(u64 mask, u32 i) {
+  return i < 64 && ((mask >> i) & 1u) != 0;
+}
 void NoteApproximated(const char* enc, u32 op);
 void ResetUnsupported();
 bool HadUnsupported();
@@ -1047,7 +1051,9 @@ struct StageContext {
   const base::HashSet<u32>* flat_attrs = nullptr;
   const MimgBindingPlan* mimg_plan = nullptr;
   u32 tex_binding_base = 0;
-  static constexpr u32 kMaxPsSamplers = 64;
+  // Per-binding masks (3D, 1D, cube, uint) cover the first 64; later
+  // bindings read as plain 2D float images.
+  static constexpr u32 kMaxPsSamplers = 128;
   // Textures of all stages of one draw together.
   static constexpr u32 kMaxDrawTextures = 128;
   Id tex_vars[kMaxPsSamplers] = {};

@@ -1551,11 +1551,11 @@ void EmitMimg(Translator& t,
     return;
   }
 
-  const bool is_3d = ((sc.tex_3d_mask >> bind) & 1u) != 0;
-  const bool is_cube = ((t.tex_cube_mask >> bind) & 1u) != 0 && !is_3d;
+  const bool is_3d = MaskBit(sc.tex_3d_mask, bind);
+  const bool is_cube = MaskBit(t.tex_cube_mask, bind) && !is_3d;
   const bool arrayed = ((w0 & 0x4000) != 0 || is_cube) && !is_3d;
   const u32 coord_components = arrayed || is_3d ? 3u : 2u;
-  const bool is_1d = ((sc.tex_1d_mask >> bind) & 1u) != 0 && !is_3d;
+  const bool is_1d = MaskBit(sc.tex_1d_mask, bind) && !is_3d;
   const u32 addr_components = is_1d ? (arrayed ? 2u : 1u) : coord_components;
   if (is_3d && (dref || gather)) {
     NoteApproximated("mimg.3d-dref-gather", op);
@@ -1697,7 +1697,7 @@ void EmitMimg(Translator& t,
   }
 
   if (!sc.tex_vars[bind] && !(sc.bindless && sc.tex_types[bind])) {
-    const bool int_img = !dref && ((sc.tex_uint_mask >> bind) & 1u) != 0;
+    const bool int_img = !dref && MaskBit(sc.tex_uint_mask, bind);
     const u32 type_idx = (arrayed ? 1u : 0u) | (dref ? 2u : 0u) |
                          (is_3d ? 4u : 0u) | (int_img ? 8u : 0u);
     if (!t.img_types[type_idx]) {

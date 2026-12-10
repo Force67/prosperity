@@ -3117,7 +3117,7 @@ u64 RdnaTexDimMask(const Program& program,
       continue;
     const auto it = plan.binding_by_pc.find(inst.pc);
     if (it != plan.binding_by_pc.end() &&
-        it->second < StageContext::kMaxPsSamplers)
+        it->second < 64)
       mask |= 1ull << it->second;
   }
   return mask;
@@ -3370,7 +3370,7 @@ bool TranslateVs(const Program& program,
     for (u32 i = 0; i < vs_mimg_plan.binding_srsrc.size(); i++)
       r.vs_texs.push_back({i + tex_binding_base, vs_mimg_plan.binding_srsrc[i],
                            vs_mimg_plan.binding_storage[i],
-                           ((sc.tex_3d_mask >> i) & 1u) != 0});
+                           gpu::gcn::MaskBit(sc.tex_3d_mask, i)});
   }
   PlanCrossLane(program, t, sc, iface);
   PlanGraphicsLds(program, t, sc);
@@ -3706,7 +3706,7 @@ bool TranslateMesh(Program es_program,
     for (u32 i = 0; i < image_plan.binding_srsrc.size(); ++i)
       r.vs_texs.push_back({i + tex_binding_base, image_plan.binding_srsrc[i],
                            image_plan.binding_storage[i],
-                           ((sc.tex_3d_mask >> i) & 1u) != 0});
+                           gpu::gcn::MaskBit(sc.tex_3d_mask, i)});
     g_stage_bufs = ResolveBuffers(half ? cfg.gs_code : es_code, user_data,
                                   user_sgprs, 8, 4096, cfg.gs_user_data_addr);
     g_stage_id = half ? 2 : 0;
@@ -3939,7 +3939,7 @@ bool TranslatePs(const Program& program,
   for (u32 i = 0; i < mimg_plan.binding_srsrc.size(); i++)
     r.ps_texs.push_back({i, mimg_plan.binding_srsrc[i],
                          mimg_plan.binding_storage[i],
-                         ((sc.tex_3d_mask >> i) & 1u) != 0});
+                         gpu::gcn::MaskBit(sc.tex_3d_mask, i)});
 
   const Id user_data = gpu::gcn::DeclareUserData(t, t.user_data_slot);
   if (sc.direct)
