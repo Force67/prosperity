@@ -1287,6 +1287,19 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
         g_cs_stats.stage_rw_bytes += sz[i];
       else
         g_cs_stats.stage_ro_bytes += sz[i];
+    } else if (ci.res[i].written && !e.gpu_dirty && !e.image_staging &&
+               !(e.shadow && e.staged_stamp &&
+                 e.shadow_stamp == e.staged_stamp)) {
+      // Staged for reading only: without a snapshot to merge against, the
+      // write-back would republish every byte, including ones the title has
+      // replaced since. The buffer matches guest memory here.
+      CsBatchBeginImpl();
+      if (g_cs.batch_open) {
+        if (!e.staged_stamp)
+          e.staged_stamp = ++g_cs.dirty_stamp;
+        CaptureStageShadow(
+            e, e.guest_bytes ? base::Min(e.size, e.guest_bytes) : e.size);
+      }
     }
     if (!subset) {
       e.size = truth_i ? guest_bytes : sz[i];
