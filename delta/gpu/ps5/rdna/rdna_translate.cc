@@ -1800,6 +1800,47 @@ bool IsVectorInst(const Inst& inst) {
   }
 }
 
+// Appends eight VGPRs of each active lane, from `first`, to the lane probe
+// ring the host logs after the submission.
+void AppendLaneProbe(Translator& t, u32 first) {
+  t.m.PhysicalStorageBuffers();
+  const Id wide = t.m.TypeInt(64, false);
+  const u64 ring = gpu::gcn::g_lane_probe;
+  const Id base = t.m.Bitcast(
+      wide, t.m.CompositeConstruct(t.m.TypeVec(t.t_u, 2),
+                                   {t.U32(u32(ring)), t.U32(u32(ring >> 32))}));
+  const Id u32_ptr =
+      t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u);
+  const auto at = [&](Id byte) {
+    return t.m.Emit(spv::Op::OpConvertUToPtr, u32_ptr,
+                    {t.m.Emit(spv::Op::OpIAdd, wide,
+                              {base, t.m.Emit(spv::Op::OpUConvert, wide,
+                                              {byte})})});
+  };
+  const Id active = t.LaneActive(t.Exec());
+  const Id body = t.m.NewBlock(), done = t.m.NewBlock();
+  t.m.SelectionMerge(done);
+  t.m.BranchConditional(active, body, done);
+  t.m.OpenBlock(body);
+  const Id device = t.U32(static_cast<u32>(spv::Scope::Device));
+  const Id slot = t.m.Emit(spv::Op::OpAtomicIAdd, t.t_u,
+                           {at(t.U32(0)), device, t.U32(0), t.U32(1)});
+  const Id store = t.m.NewBlock(), stored = t.m.NewBlock();
+  t.m.SelectionMerge(stored);
+  t.m.BranchConditional(t.Ult(slot, t.U32(gpu::gcn::kLaneProbeSlots)), store,
+                        stored);
+  t.m.OpenBlock(store);
+  for (u32 i = 0; i < 8; i++)
+    t.m.EmitVoid(
+        spv::Op::OpStore,
+        {at(t.Add(t.U32(32), t.Add(t.Mul(slot, t.U32(32)), t.U32(i * 4)))),
+         t.Vg(first + i), static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
+  t.m.Branch(stored);
+  t.m.OpenBlock(stored);
+  t.m.Branch(done);
+  t.m.OpenBlock(done);
+}
+
 void RdnaEmitInst(Translator& t, const Inst& inst, StageContext& sc) {
   if (t.dual && !t.hold_scalar_writes && IsVectorInst(inst)) {
     t.hold_scalar_writes = true;
@@ -1841,6 +1882,8 @@ void RdnaEmitInst(Translator& t, const Inst& inst, StageContext& sc) {
                                                        t.t_f, {value}))
                          : value);
     }
+  if (probing && inst.pc == kCsVgprPc && gpu::gcn::g_lane_probe)
+    AppendLaneProbe(t, kCsVgpr);
   if (sc.mesh_probe_var && inst.pc == kMeshProbePc)
     CaptureMeshProbe(t, sc, t.LaneActive(t.Exec()));
 }

@@ -33,6 +33,12 @@ namespace gpu::render {
 namespace {
 DELTA_OPTION(bool, kDirect, "DELTA_GPU_DIRECT", true);
 DELTA_OPTION(bool, kDirectStats, "DELTA_GPU_DIRECT_STATS", false);
+DELTA_OPTION(bool,
+             kLaneProbe,
+             "DELTA_GPU_LANE_PROBE",
+             false,
+             "Log 8 VGPRs of every lane that reaches DELTA_GPU_CSVGPR_PC in "
+             "DELTA_GPU_CSVGPR_CS (from VGPR DELTA_GPU_CSVGPR)");
 
 constexpr u64 kBlocks = kDirectBlocks;
 constexpr u64 kFlatBlocks = gcn::kDirectFlatBlocks;
@@ -104,6 +110,7 @@ struct GuestDirectState {
   u64 alias_size = 0;
   rhi::Buffer* table = nullptr;
   rhi::Buffer* misses = nullptr;
+  rhi::Buffer* probe = nullptr;
   base::HashMap<u64, rhi::Buffer*> chunks;
   base::HashMap<u64, BindImport> binds;
   base::Vector<Mapping> maps;
@@ -664,6 +671,16 @@ bool InitGuestDirect() {
   desc.memory = rhi::MemoryKind::kReadback;
   desc.name = "guest direct misses";
   g_direct.misses = CreateBuffer(Pool::kGuestDirect, desc);
+  if (kLaneProbe) {
+    desc.size = 32 + gcn::kLaneProbeSlots * 32;
+    desc.name = "lane probe";
+    g_direct.probe = CreateBuffer(Pool::kGuestDirect, desc);
+    if (g_direct.probe && g_direct.probe->mapped() &&
+        g_direct.probe->address()) {
+      std::memset(g_direct.probe->mapped(), 0, desc.size);
+      gcn::g_lane_probe = g_direct.probe->address();
+    }
+  }
   if (!g_direct.table || !g_direct.misses || !g_direct.table->mapped() ||
       !g_direct.misses->mapped() || !g_direct.table->address() ||
       !g_direct.misses->address())
@@ -844,6 +861,22 @@ void SyncGuestDirect() {
   }
   ReapImports();
   MirrorRefreshCached();
+  if (g_direct.probe) {
+    auto* probe = reinterpret_cast<volatile u32*>(g_direct.probe->mapped());
+    const u32 lanes = probe[0];
+    static u32 logged = 0;
+    if (lanes && logged < 2048) {
+      const u32 n = base::Min(lanes, gcn::kLaneProbeSlots);
+      BASE_LOGI("laneprobe", "{} lanes", lanes);
+      for (u32 i = 0; i < n && logged < 2048; i++, logged++) {
+        const volatile u32* r = probe + 8 + i * 8;
+        BASE_LOGI("laneprobe",
+                  "{:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                  r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+      }
+    }
+    probe[0] = 0;
+  }
   auto* misses = reinterpret_cast<volatile u32*>(g_direct.misses->mapped());
   const u32 count = base::Min<u32>(misses[0], kDirectMissSlots);
   if (kDirectStats) {

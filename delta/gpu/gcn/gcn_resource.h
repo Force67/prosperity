@@ -195,6 +195,9 @@ extern const char* g_replay_reader;
 extern void (*g_overlay_guest_range)(u64 address, u32 dwords, u32* values);
 
 extern u64 g_direct_table, g_direct_misses;
+// Lane probe ring (DELTA_GPU_LANE_PROBE): a u32 count, then 8-dword records.
+extern u64 g_lane_probe;
+constexpr u32 kLaneProbeSlots = 4096;
 
 // A 2_10_10_10 vertex attribute in anything but UNORM: no portable host vertex
 // format decodes it, so it is fetched as a raw R32_UINT and unpacked by the
