@@ -2828,7 +2828,13 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
       const bool d16_ok =
           !d16 || inst.opcode == 0x00 || inst.opcode == 0x08 ||
           (inst.opcode >= 0x20 && inst.opcode <= 0x6f);
-      if (a16 || !d16_ok || tfe || lwe || unrm) {
+      // A16 packs two 16-bit address components per VGPR; only the forms
+      // whose address is coordinates plus an optional lod are unpacked.
+      const bool a16_sample = inst.opcode == 0x20 || inst.opcode == 0x21 ||
+                              inst.opcode == 0x24 || inst.opcode == 0x27;
+      const bool a16_load = inst.opcode == 0x00 || inst.opcode == 0x01;
+      const bool a16_ok = !a16 || ((a16_sample || a16_load) && !((w >> 1) & 3));
+      if (!a16_ok || !d16_ok || tfe || lwe || unrm) {
         gpu::gcn::WarnUnsupported("mimg.control.rdna", inst.opcode, w, w1);
         break;
       }
@@ -2846,10 +2852,30 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
       lowered.raw[0] = (w & ~0x4000u) | (arrayed_dim ? 0x4000u : 0u);
       const u32 nsa = (w >> 1) & 0x3;
       const bool cube = dim == 3;
-      if (nsa || cube) {
+      if (nsa || cube || a16) {
         base::Array<Id, 13> address{};
         const u32 vaddr = w1 & 0xFF;
-        if (nsa) {
+        if (a16) {
+          lowered.raw[1] &= ~(1u << 30);
+          static constexpr u8 kCoords[6] = {1, 2, 3, 3, 2, 3};
+          const u32 count =
+              kCoords[dim] + (inst.opcode == 0x21 || inst.opcode == 0x24 ||
+                              inst.opcode == 0x01);
+          for (u32 c = 0; c < count; c++) {
+            const Id word = t.Vg(vaddr + c / 2);
+            const Id half = c & 1 ? t.Shr(word, t.U32(16))
+                                  : t.And(word, t.U32(0xFFFF));
+            address[c] =
+                a16_load ? half
+                         : t.m.Bitcast(t.t_u, t.m.CompositeExtract(
+                                                 t.t_f,
+                                                 t.m.ExtInst(
+                                                     t.t_v2,
+                                                     GLSLstd450UnpackHalf2x16,
+                                                     {half}),
+                                                 0));
+          }
+        } else if (nsa) {
           address[0] = t.Vg(vaddr);
           for (u32 d = 0; d < nsa; d++)
             for (u32 c = 0; c < 4; c++)
