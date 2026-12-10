@@ -399,7 +399,7 @@ bool TruthEligible(const ComputeInfo::Res& r) {
            r.stage_elem_bytes == 4) ||
           ((r.dfmt == 6 || r.dfmt == 7) && r.elem_bytes == 4 &&
            r.stage_elem_bytes == 16)) &&
-         r.dfmt != 35 && r.dfmt != 40 && !gcn::TilingIsLinear(r.tiling_idx) &&
+         !CsBcFormat(r.dfmt) && !gcn::TilingIsLinear(r.tiling_idx) &&
          r.guest_size <= Device().caps().max_storage_buffer_range &&
          r.size <= Device().caps().max_storage_buffer_range &&
          r.guest_size <= (768ull << 20) && r.size <= (768ull << 20) &&
@@ -411,10 +411,14 @@ bool StageBcImageOnGpu(const ComputeInfo::Res& res,
                        const gcn::TextureLayout32& tiled,
                        const gcn::TextureLayout32& linear) {
   const bool bc6 = res.dfmt == 40;
+  static constexpr rhi::Format kUnorm[] = {
+      rhi::Format::kBC1Unorm, rhi::Format::kBC2Unorm, rhi::Format::kBC3Unorm,
+      rhi::Format::kBC4Unorm, rhi::Format::kBC5Unorm, rhi::Format::kBC6HUfloat,
+      rhi::Format::kBC7Unorm};
   const rhi::Format block_format =
       bc6 ? (res.nfmt == 1 ? rhi::Format::kBC6HSfloat
                            : rhi::Format::kBC6HUfloat)
-          : rhi::Format::kBC1Unorm;
+          : kUnorm[res.dfmt - 35];
   const rhi::Format plain_format =
       bc6 ? rhi::Format::kRGBA32Float : rhi::Format::kRGBA8Unorm;
   gcn::TextureLayout32 blocks;
@@ -513,8 +517,7 @@ bool RecordGuestImageStage(rhi::CommandList* c,
   if (e.truth)
     return RecordGuestRead(c, res.base, e.guest_bytes, e.buf);
   gcn::TextureLayout32 tiled, linear;
-  if (!BuildCsImageLayouts(res, tiled, linear) || res.dfmt == 35 ||
-      res.dfmt == 40)
+  if (!BuildCsImageLayouts(res, tiled, linear) || CsBcFormat(res.dfmt))
     return false;
   const TileTable* table = GetTileTable(
       tiled, linear,
@@ -530,7 +533,7 @@ bool RecordGuestImageStage(rhi::CommandList* c,
 }
 
 bool StageImageOnGpu(const ComputeInfo::Res& res, CsRange& e) {
-  if (res.dfmt == 35 || res.dfmt == 40) {
+  if (CsBcFormat(res.dfmt)) {
     gcn::TextureLayout32 tiled, linear;
     return BuildCsImageLayouts(res, tiled, linear) &&
            StageBcImageOnGpu(res, e, tiled, linear);

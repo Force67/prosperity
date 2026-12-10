@@ -104,22 +104,25 @@ ResourceRange ResolveImageResource(u64 cs_addr,
   const bool rg32 = t.dfmt == 11 && (t.nfmt == 4 || t.nfmt == 5 || t.nfmt == 7);
   const bool block128 =
       t.dfmt == 14 && (t.nfmt == 4 || t.nfmt == 5 || t.nfmt == 7);
-  const bool bc1 = t.dfmt == 35 && (t.nfmt == 0 || t.nfmt == 9) &&
-                   !res.written && t.type != 10 &&
-                   (t.mip_levels == 1 || (!(t.width & (t.width - 1)) &&
-                                          !(t.height & (t.height - 1))));
+  // BC1..BC5 and BC7, decoded to RGBA8 at staging.
+  const bool bc_rgba8 = t.dfmt >= 35 && t.dfmt <= 41 && t.dfmt != 40 &&
+                        (t.nfmt == 0 || t.nfmt == 9) && !res.written &&
+                        t.type != 10 &&
+                        (t.mip_levels == 1 || (!(t.width & (t.width - 1)) &&
+                                               !(t.height & (t.height - 1))));
+  const bool bc_half_block = t.dfmt == 35 || t.dfmt == 38;
   const bool bc6 = t.dfmt == 40 && (t.nfmt == 0 || t.nfmt == 1) &&
                    !res.written && t.type != 10 &&
                    (t.mip_levels == 1 || (!(t.width & (t.width - 1)) &&
                                           !(t.height & (t.height - 1))));
-  const bool compressed = bc1 || bc6;
-  out.elem_bytes = (block128 || bc6)         ? 16u
-                   : (rgba16 || rg32 || bc1) ? 8u
-                   : (r16 || rg8)            ? 2u
-                   : r8                      ? 1u
-                                             : 4u;
+  const bool compressed = bc_rgba8 || bc6;
+  out.elem_bytes = (block128 || bc6 || (bc_rgba8 && !bc_half_block)) ? 16u
+                   : (rgba16 || rg32 || bc_rgba8)                     ? 8u
+                   : (r16 || rg8)                                      ? 2u
+                   : r8                                                ? 1u
+                                                                       : 4u;
   out.stage_elem_bytes = (r11g11b10f || bc6) ? 16u
-                         : bc1               ? 4u
+                         : bc_rgba8          ? 4u
                                              : base::Max(out.elem_bytes, 4u);
 
   const bool supported_type = t.type >= 8 && t.type <= 13;

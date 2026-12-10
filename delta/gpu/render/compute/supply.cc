@@ -260,7 +260,7 @@ bool CsSupplyTexture(u64 base,
   const bool float11 = r.dfmt == 6 || r.dfmt == 7;
   const bool unpacked = float11 && !e.truth && r.stage_elem_bytes == 16 &&
                         r.mip_levels == 1 && r.layers == 1;
-  if ((float11 && !unpacked) || r.dfmt == 35 || r.dfmt == 40 ||
+  if ((float11 && !unpacked) || CsBcFormat(r.dfmt) ||
       (!narrow && !unpacked && r.elem_bytes != r.stage_elem_bytes))
     return declined("converted staging");
   if (r.elem_bytes != layout.elem_bytes)

@@ -1138,7 +1138,7 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
   gcn::TextureLayout32 tiled, linear;
   const TileTable* table = nullptr;
   if (retile) {
-    if (e.res.dfmt == 35 || e.res.dfmt == 40 ||
+    if (CsBcFormat(e.res.dfmt) ||
         !BuildCsImageLayouts(e.res, tiled, linear))
       return decline("layout");
     table = GetTileTable(

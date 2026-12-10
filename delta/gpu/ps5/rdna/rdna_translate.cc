@@ -2833,7 +2833,7 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
       const bool a16_sample = inst.opcode == 0x20 || inst.opcode == 0x21 ||
                               inst.opcode == 0x24 || inst.opcode == 0x27;
       const bool a16_load = inst.opcode == 0x00 || inst.opcode == 0x01;
-      const bool a16_ok = !a16 || ((a16_sample || a16_load) && !((w >> 1) & 3));
+      const bool a16_ok = !a16 || a16_sample || a16_load;
       if (!a16_ok || !d16_ok || tfe || lwe || unrm) {
         gpu::gcn::WarnUnsupported("mimg.control.rdna", inst.opcode, w, w1);
         break;
@@ -2861,8 +2861,14 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
           const u32 count =
               kCoords[dim] + (inst.opcode == 0x21 || inst.opcode == 0x24 ||
                               inst.opcode == 0x01);
+          // Under NSA each packed pair names its own VGPR.
+          const auto pair_vgpr = [&](u32 k) {
+            if (!nsa || !k)
+              return vaddr + k;
+            return (inst.raw[2 + (k - 1) / 4] >> (((k - 1) % 4) * 8)) & 0xFF;
+          };
           for (u32 c = 0; c < count; c++) {
-            const Id word = t.Vg(vaddr + c / 2);
+            const Id word = t.Vg(pair_vgpr(c / 2));
             const Id half = c & 1 ? t.Shr(word, t.U32(16))
                                   : t.And(word, t.U32(0xFFFF));
             address[c] =

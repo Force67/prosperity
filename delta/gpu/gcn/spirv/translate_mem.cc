@@ -3783,12 +3783,15 @@ static void EmitCsMimgStaged(Translator& t,
     return any;
   };
   const Id is_unorm =
-      t.rdna_sources ? is_gfmt({1, 7, 14, 23, 56, 65, 169}) : t.IsZero(nfmt);
+      t.rdna_sources
+          ? is_gfmt({1, 7, 14, 23, 56, 65, 169, 171, 173, 175, 177, 181})
+          : t.IsZero(nfmt);
   const Id is_signed8 =
       t.rdna_sources ? is_gfmt({61})
                      : t.LAnd(t.Eq(dfmt, t.U32(10)), t.Eq(nfmt, t.U32(5)));
   const Id is_srgb =
-      t.rdna_sources ? is_gfmt({130, 170}) : t.Eq(nfmt, t.U32(9));
+      t.rdna_sources ? is_gfmt({130, 170, 172, 174, 182})
+                     : t.Eq(nfmt, t.U32(9));
   const Id is_snorm8 =
       t.rdna_sources
           ? t.m.ConstBool(false)
@@ -3815,7 +3818,8 @@ static void EmitCsMimgStaged(Translator& t,
   };
   const Id is_rgba8 =
       t.rdna_sources
-          ? is_gfmt({56, 60, 61, 130, 1, 5, 169, 170})
+          ? is_gfmt({56, 60, 61, 130, 1, 5, 169, 170, 171, 172, 173, 174,
+                     175, 177, 181, 182})
           : t.LAnd(logical_or(t.Eq(dfmt, t.U32(10)), t.Eq(dfmt, t.U32(1))),
                    logical_or(logical_or(logical_or(is_unorm, is_signed8),
                                          t.Eq(nfmt, t.U32(4))),

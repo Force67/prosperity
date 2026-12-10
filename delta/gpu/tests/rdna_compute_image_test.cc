@@ -2129,6 +2129,74 @@ TEST(RdnaComputeImageConversion, Bc1LoadsRespectTilingMipsLayersAndSrgb) {
   }
 }
 
+// BC3 (16-byte blocks: alpha then BC1 colour) decodes like BC1 at staging.
+TEST(RdnaComputeImageConversion, Bc3LoadsDecodeColourAndAlpha) {
+  auto& renderer = gpu::render::DefaultRenderer();
+  if (!gpu::render::Init(renderer))
+    GTEST_SKIP() << "A Vulkan device is required";
+  alignas(65536) static base::Array<base::Array<u8, 131072>, 2> inputs{};
+  alignas(65536) static base::Array<u32, 16384> output{};
+  alignas(256) static base::Array<u32, 4096> code{};
+  gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(inputs.data()), sizeof(inputs));
+  gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(output.data()), sizeof(output));
+  constexpr u16 kColors[] = {0xf800, 0x07e0, 0x001f, 0x8410};
+  constexpr u8 kAlpha[] = {0xff, 0x80, 0x40, 0x00};
+  for (u32 variant = 0; variant < 2; variant++) {
+    auto& input = inputs[variant];
+    const u32 tile = variant ? 9 : 0;
+    gpu::gcn::TextureLayout32 blocks;
+    ASSERT_TRUE(gpu::gcn::BuildTextureLayout32(blocks, 2, 2, 2, 1, 1,
+                                               0x100 | tile, false, 16));
+    ASSERT_LE(blocks.size, input.size());
+    base::Array<u64, 8> encoded{};
+    for (u32 b = 0; b < 4; b++) {
+      encoded[2 * b] = u64(kAlpha[b]) | u64(kAlpha[b]) << 8;
+      encoded[2 * b + 1] = kColors[b];
+    }
+    ASSERT_TRUE(gpu::gcn::RetileTextureMip32(encoded.data(), input.data(),
+                                             blocks, 0, 0));
+    for (u32 b = 0; b < 4; b++) {
+      const u32 x = (b & 1) * 4 + 1, y = (b >> 1) * 4 + 2;
+      const u32 shader[] = {0x7e0802ff, x,          0x7e0a02ff, y,
+                            0x7e0c02ff, 0,          0xf0000f28, 0x00000804,
+                            0xe0780000, 0x80020800, 0xbf810000};
+      base::Copy(shader, shader + base::ArraySize(shader), code.begin());
+      gpu::rdna::NextProgramGeneration();
+      gpu::ps5::Regs regs;
+      const u64 pc = reinterpret_cast<u64>(code.data());
+      regs[gpu::ps5::mmCOMPUTE_PGM_LO] = pc >> 8;
+      regs[gpu::ps5::mmCOMPUTE_PGM_HI] = pc >> 40;
+      regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_X] = 1;
+      regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Y] = 1;
+      regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Z] = 1;
+      regs[gpu::ps5::mmCOMPUTE_PGM_RSRC2] = 12 << 1;
+      const u32 ud = gpu::ps5::mmCOMPUTE_USER_DATA_0;
+      const u64 src = reinterpret_cast<u64>(input.data());
+      regs[ud] = src >> 8;
+      regs[ud + 1] = ((src >> 40) & 255) | (173u << 20) | (3u << 30);
+      regs[ud + 2] = 1 | (7 << 14);
+      regs[ud + 3] = 0x90000fac | (tile << 20);
+      const u64 dst = reinterpret_cast<u64>(output.data());
+      regs[ud + 8] = dst;
+      regs[ud + 9] = (dst >> 32) & 0xffff;
+      regs[ud + 10] = 16;
+      regs[ud + 11] = 0x20000;
+      const u32 dispatch[] = {1, 1, 1, 1};
+      gpu::ps5::DispatchCompute(renderer, regs, dispatch, 4);
+      ASSERT_TRUE(FlushCsWritesLanded(renderer));
+      const u16 color = kColors[b];
+      const u32 rgb[] = {((color >> 11) * 527 + 23) >> 6,
+                         (((color >> 5) & 63) * 259 + 33) >> 6,
+                         ((color & 31) * 527 + 23) >> 6};
+      for (u32 c = 0; c < 4; c++) {
+        const float expected = (c < 3 ? rgb[c] : kAlpha[b]) / 255.f;
+        EXPECT_NEAR(base::BitCast<float>(output[c]), expected, 0.00001f)
+            << "variant " << variant << " block " << b << " channel " << c;
+      }
+    }
+  }
+}
+
 TEST(RdnaComputeImageConversion, LargeShadowArrayReadsPastRawBufferLimit) {
   auto& renderer = gpu::render::DefaultRenderer();
   if (!gpu::render::Init(renderer))

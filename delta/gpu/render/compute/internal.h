@@ -220,6 +220,11 @@ const TileTable* GetTileTable(const gcn::TextureLayout32& tiled,
                               bool packed = false,
                               bool pack11 = false,
                               bool repack111110 = false);
+// BC1..BC7 (image dfmt 35..41): staged decoded by a GPU blit.
+inline bool CsBcFormat(u32 dfmt) {
+  return dfmt >= 35 && dfmt <= 41;
+}
+
 // A staged CS image's table: 11_11_10 (dfmt 7) orders its channels R10 G11 B11.
 inline const TileTable* CsTileTable(const ComputeInfo::Res& res,
                                     const gcn::TextureLayout32& tiled,

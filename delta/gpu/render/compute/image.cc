@@ -26,7 +26,7 @@ bool BuildCsImageLayouts(const ComputeInfo::Res& res,
                          gcn::TextureLayout32& tiled,
                          gcn::TextureLayout32& linear) {
   const u32 stage_tiling = res.tiling_idx == 31 ? 31 : 8;
-  const bool compressed = res.dfmt == 35 || res.dfmt == 40;
+  const bool compressed = CsBcFormat(res.dfmt);
   return res.image_staging &&
          gcn::BuildTextureLayout32(
              tiled, compressed ? (res.width + 3) / 4 : res.width,
