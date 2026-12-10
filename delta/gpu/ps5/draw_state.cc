@@ -18,6 +18,7 @@
 #include "base/containers/set.h"
 #include "base/containers/vector.h"
 #include "base/math/value_bounds.h"
+#include "base/strings/format.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gpu_perf.h"
 #include "gpu/guest_memory.h"
@@ -26,12 +27,20 @@
 #include "gpu/ps5/guest_address.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
 #include "gpu/ps5/shader_cache.h"
+#include "gpu/render/renderer.h"
 #include "hash/fnv.h"
 
 namespace {
 DELTA_OPTION(bool, kNoDepth, "DELTA_GPU_NODEPTH", false);
 DELTA_OPTION(bool, kNoStickyRt, "DELTA_GPU_NOSTICKYRT", false);
 DELTA_OPTION(u64, kSkipVs, "DELTA_PS5_SKIPVS", 0);
+DELTA_OPTION(u64,
+             kVsWatch,
+             "DELTA_GPU_VS_WATCH",
+             0,
+             "For draws with this VS: log each user-data pointer's first "
+             "dwords as guest memory holds them, then after pending GPU writes "
+             "to them are flushed");
 DELTA_OPTION(u32, kUdBase, "DELTA_PS5_UDBASE", 8);
 DELTA_OPTION(bool, kGsIsVs, "DELTA_PS5_GSVS", false);
 DELTA_OPTION(bool, kCbResolve, "DELTA_GPU_CBRESOLVE", false);
@@ -707,6 +716,55 @@ void AppendStageTextures(u64 code,
   TraceDrawTextures(d);
 }
 
+// Logs a draw only when its user data, what it points at or its counts
+// changed since the last one logged.
+void WatchVsDraw(const u32* user_data,
+                 u32 user_sgprs,
+                 const render::DrawInfo& d) {
+  static u32 logged = 0;
+  static u64 last = 0;
+  if (logged >= 64)
+    return;
+  // Per-frame allocations move the pointers; only what they hold counts.
+  u64 sig = u64{d.vertex_count} << 32 | d.index_count;
+  base::String line;
+  for (u32 i = 0; i < user_sgprs; i++)
+    base::FormatTo(line, " {:08x}", user_data[i]);
+  struct Pointed {
+    u32 at;
+    u64 address;
+    u32 before[4];
+  };
+  base::Vector<Pointed> pointed;
+  for (u32 i = 0; i + 1 < user_sgprs; i++) {
+    const u64 address = user_data[i] | (u64{user_data[i + 1] & 0xFFFF} << 32);
+    if ((address & 3) || !IsGuestAddress(address) ||
+        !gpu::IsReadableRange(address, 16))
+      continue;
+    const auto* p = reinterpret_cast<const volatile u32*>(address);
+    Pointed e{i, address, {p[0], p[1], p[2], p[3]}};
+    for (u32 v : e.before)
+      sig = sig * 0x100000001b3ull ^ v;
+    pointed.push_back(e);
+  }
+  if (sig == last)
+    return;
+  last = sig;
+  logged++;
+  BASE_LOGI("vswatch", "vs {:#x} vertices={} indices={} ud:{}",
+            kVsWatch.get(), d.vertex_count, d.index_count, line.c_str());
+  for (const Pointed& e : pointed) {
+    const auto* p = reinterpret_cast<const volatile u32*>(e.address);
+    const bool flushed = render::FlushCsWritesRange(
+        render::DefaultRenderer(), e.address, 16, "vswatch");
+    BASE_LOGI("vswatch",
+              "  ud{}:{} -> {:#x}: {:08x} {:08x} {:08x} {:08x} | after "
+              "flush({}): {:08x} {:08x} {:08x} {:08x}",
+              e.at, e.at + 1, e.address, e.before[0], e.before[1],
+              e.before[2], e.before[3], flushed, p[0], p[1], p[2], p[3]);
+  }
+}
+
 void ResolveRecompiledShaders(const Regs& regs,
                               const ShaderBinding& binding,
                               render::DrawInfo& d,
@@ -820,6 +878,8 @@ void ResolveRecompiledShaders(const Regs& regs,
     }
   }
   const gcn::Recompiled& rc = *shader;
+  if (kVsWatch && binding.vs_addr == kVsWatch)
+    WatchVsDraw(binding.vs_user_data, vs_user_sgprs, d);
   if (rc.direct) {
     render::PrefillGuestDirect(binding.vs_user_data, vs_user_sgprs);
     if (binding.ps_addr)
