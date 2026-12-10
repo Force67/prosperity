@@ -495,15 +495,31 @@ base::Vector<Id> CsGuestLoads(Translator& t,
     span = t.SelectB(
         shorter, t.m.Emit(spv::Op::OpUConvert, t.t_u, {left}), t.U32(4 * n));
   }
-  const Id address = CsGuestAddress(
-      t, sc,
-      t.m.Emit(spv::Op::OpIAdd, wide, {CsGuestBase(t, sc, binding), offset}),
-      span);
-  const Id found =
-      t.m.Emit(spv::Op::OpINotEqual, t.t_bool, {address, Wide(t, t.U32(0))});
+  // Mappings and windows never cross a boundary of the load's own aligned
+  // size, so the part before it and the part after each translate whole.
+  u32 block = 4;
+  while (block < 4 * n)
+    block <<= 1;
+  const Id start =
+      t.m.Emit(spv::Op::OpIAdd, wide, {CsGuestBase(t, sc, binding), offset});
+  const Id to_boundary = t.Sub(
+      t.U32(block),
+      t.And(t.m.Emit(spv::Op::OpUConvert, t.t_u, {start}), t.U32(block - 1)));
+  const Id head = t.UMin(span, to_boundary);
+  const Id tail = t.Sub(span, head);
+  const Id first = CsGuestAddress(t, sc, start, head);
+  const Id second = CsGuestAddress(
+      t, sc, t.m.Emit(spv::Op::OpIAdd, wide, {start, Wide(t, head)}),
+      t.UMax(tail, t.U32(4)));
+  const Id null = Wide(t, t.U32(0));
   base::Vector<Id> values;
   for (u32 i = 0; i < n; i++) {
-    Id valid = found;
+    const Id in_head = t.Ult(t.U32(4 * i), head);
+    const Id part = t.m.Emit(spv::Op::OpSelect, wide, {in_head, first, second});
+    const Id within = t.SelectB(in_head, t.U32(4 * i),
+                                t.Sub(t.U32(4 * i), head));
+    Id valid =
+        t.m.Emit(spv::Op::OpINotEqual, t.t_bool, {part, null});
     if (kind == 0)
       valid = t.LAnd(valid, t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool,
                                      {t.m.Emit(spv::Op::OpIAdd, wide,
@@ -511,11 +527,10 @@ base::Vector<Id> CsGuestLoads(Translator& t,
                                                 Wide(t, t.U32(4 * (i + 1)))}),
                                       bytes}));
     // Past the translated span is not ours to touch, keep it null.
-    Id at = address;
-    if (i)
-      at = t.m.Emit(spv::Op::OpIAdd, wide, {address, Wide(t, t.U32(4 * i))});
-    if (i || kind == 0)
-      at = t.m.Emit(spv::Op::OpSelect, wide, {valid, at, Wide(t, t.U32(0))});
+    const Id at = t.m.Emit(
+        spv::Op::OpSelect, wide,
+        {valid, t.m.Emit(spv::Op::OpIAdd, wide, {part, Wide(t, within)}),
+         null});
     values.push_back(t.SelectB(valid, CsPhysicalLoad(t, sc, at), t.U32(0)));
   }
   return values;
