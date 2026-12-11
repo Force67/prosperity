@@ -859,7 +859,37 @@ bool CsStorageBuffer(u64 base,
   return GatherDrawBuffer(base, bytes, buffer, offset, found, padded_bytes);
 }
 
+DELTA_OPTION(u64,
+             kRtRefreshLog,
+             "DELTA_GPU_RTREFRESH_LOG",
+             0,
+             "Log every compute-to-render-target refresh decision for the "
+             "render target at this guest address");
+u64 g_refresh_base = 0;
+
+void LogRefresh(const char* what, const CsRange* e) {
+  static u64 frame = 0;
+  static int shown = 0;
+  if (!kRtRefreshLog || g_refresh_base != kRtRefreshLog)
+    return;
+  if (frame != g_frame.num) {
+    frame = g_frame.num;
+    shown = 0;
+  }
+  if (shown++ >= 40)
+    return;
+  if (e)
+    BASE_LOGI("rtrefresh",
+              "{:#x} {} f{} truth={} img={} dirty={} rt_seq={} write_seq={}",
+              g_refresh_base, what, g_frame.num, (int)e->truth,
+              (int)e->image_staging, (int)e->gpu_dirty, e->rt_seq,
+              e->write_seq);
+  else
+    BASE_LOGI("rtrefresh", "{:#x} {} f{}", g_refresh_base, what, g_frame.num);
+}
+
 bool RtRefreshMiss(const char* why) {
+  LogRefresh(why, nullptr);
   if (CsSyncReporting()) {
     static base::Map<const char*, u64> counts;
     static const guest::SessionReset reset_counts(
@@ -877,6 +907,8 @@ bool RtRefreshMiss(const char* why) {
 }
 
 bool CsRefreshRtInFrame(u64 base, CsRange& e) {
+  g_refresh_base = base;
+  LogRefresh("refresh", &e);
   if ((!e.truth && !e.image_staging) || !e.gpu_dirty || !e.buf ||
       e.rt_seq == e.write_seq || !g_frame.recording)
     return RtRefreshMiss("state");
@@ -1080,6 +1112,7 @@ bool CsRefreshDepthFromCs(u64 base) {
 }
 
 bool CsRefreshRtFromTruth(u64 base) {
+  g_refresh_base = base;
   auto it = g_cs.ranges.find(base);
   if (it == g_cs.ranges.end())
     return RtRefreshMiss("no-range-at-base");
