@@ -60,6 +60,13 @@ u32 ComputeCodeDwords(const u32* code) {
 
 namespace {
 DELTA_OPTION(bool, kDualLanes, "DELTA_GPU_DUAL_LANES", true);
+// A stored-to image whose descriptor is set on only some paths binds the
+// value straight-line replay finds (the last write before the store), rather
+// than skipping the dispatch.
+DELTA_OPTION(bool,
+             kConditionalImageWrites,
+             "DELTA_GPU_CS_CONDITIONAL_IMAGE_WRITES",
+             false);
 // Directory to write each compute shader's guest code to, as cs_<addr>.bin.
 DELTA_OPTION(const char*, kCsCodeDump, "DELTA_GPU_CS_CODE_DUMP", nullptr);
 DELTA_OPTION(bool, kCsDirect, "DELTA_GPU_CS_DIRECT", false);
@@ -198,10 +205,15 @@ bool PlanResources(const Program& program,
       const ScalarReplayPlan::Loss loss =
           replay.LossAt(base_sgpr, dwords, index);
       if (loss != ScalarReplayPlan::kCovered) {
-        if (written && kind == 1) {
+        if (written && kind == 1 &&
+            !(kConditionalImageWrites &&
+              loss == ScalarReplayPlan::kConditional)) {
           gpu::gcn::WarnUnsupported(LossTag(loss), base_sgpr);
           return false;
         }
+        if (written && kind == 1)
+          gpu::gcn::NoteApproximated("cs.descriptor-conditional-write.rdna",
+                                     base_sgpr);
         if (kind != 1)
           runtime_address = true;
         else
