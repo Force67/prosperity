@@ -360,6 +360,9 @@ struct Translator {
     return m.CompositeExtract(t_u, b, 0);
   }
   Id MaskOf(Id cond) {
+    // A 32-lane host subgroup is one half of the guest wave.
+    if (full_wave_masks && HostSubgroupSize() == 32)
+      return BallotLow(cond);
     if (full_wave_masks) {
       const Id half = XchgAt(Add(wave_base, And(WaveLane(), U32(32))));
       const Id init = m.NewBlock(), ready = m.NewBlock();
