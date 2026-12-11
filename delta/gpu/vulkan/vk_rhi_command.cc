@@ -160,14 +160,51 @@ VkClearColorValue ToVkClear(const rhi::ClearColor& c) {
 
 }  // namespace
 
+VkDescriptorPool VulkanDevice::TakeDescriptorPool() {
+  {
+    base::LockGuard<base::Mutex> lock(descriptor_pool_mutex_);
+    if (!free_descriptor_pools_.empty()) {
+      const VkDescriptorPool pool = free_descriptor_pools_.back();
+      free_descriptor_pools_.pop_back();
+      return pool;
+    }
+  }
+  const VkDescriptorPoolSize sizes[] = {
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
+  };
+  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pi.maxSets = 512;
+  pi.poolSizeCount = 4;
+  pi.pPoolSizes = sizes;
+  VkDescriptorPool pool = VK_NULL_HANDLE;
+  if (vkCreateDescriptorPool(native.device, &pi, nullptr, &pool) != VK_SUCCESS)
+    return VK_NULL_HANDLE;
+  static base::Atomic<u32> created{0};
+  const u32 n = created.fetch_add(1) + 1;
+  if (!(n & (n - 1)))
+    BASE_LOGI("gpuvk", "{} transient descriptor pools created", n);
+  return pool;
+}
+
+void VulkanDevice::ReturnDescriptorPools(base::Vector<VkDescriptorPool>& pools) {
+  for (VkDescriptorPool pool : pools)
+    vkResetDescriptorPool(native.device, pool, 0);
+  base::LockGuard<base::Mutex> lock(descriptor_pool_mutex_);
+  for (VkDescriptorPool pool : pools)
+    free_descriptor_pools_.push_back(pool);
+  pools.clear();
+}
+
 VulkanCommandList::~VulkanCommandList() {
   VkDevice dev = device_.native.device;
   if (prof_pool_)
     vkDestroyQueryPool(dev, prof_pool_, nullptr);
   if (cmd)
     vkFreeCommandBuffers(dev, device_.command_pool, 1, &cmd);
-  for (VkDescriptorPool pool : transient_pools_)
-    vkDestroyDescriptorPool(dev, pool, nullptr);
+  device_.ReturnDescriptorPools(transient_pools_);
 }
 
 namespace {
@@ -225,8 +262,8 @@ void VulkanCommandList::Begin() {
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, prof_pool_, 0);
   }
   pipeline_ = nullptr;
-  for (VkDescriptorPool pool : transient_pools_)
-    vkResetDescriptorPool(device_.native.device, pool, 0);
+  // The command buffer's last use has finished, so its sets have too.
+  device_.ReturnDescriptorPools(transient_pools_);
   transient_pool_ = 0;
 }
 
@@ -368,25 +405,10 @@ void VulkanCommandList::PushBindGroup(u32 index,
   VkDescriptorSet set = VK_NULL_HANDLE;
   while (true) {
     if (transient_pool_ == transient_pools_.size()) {
-      const VkDescriptorPoolSize sizes[] = {
-          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096},
-          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
-          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024},
-          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
-      };
-      VkDescriptorPoolCreateInfo pi{
-          VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-      pi.maxSets = 512;
-      pi.poolSizeCount = 4;
-      pi.pPoolSizes = sizes;
-      VkDescriptorPool pool = VK_NULL_HANDLE;
-      if (vkCreateDescriptorPool(dev, &pi, nullptr, &pool) != VK_SUCCESS)
+      const VkDescriptorPool pool = device_.TakeDescriptorPool();
+      if (!pool)
         return;
       transient_pools_.push_back(pool);
-      static base::Atomic<u32> created{0};
-      const u32 n = created.fetch_add(1) + 1;
-      if (!(n & (n - 1)))
-        BASE_LOGI("gpuvk", "{} transient descriptor pools created", n);
     }
     ai.descriptorPool = transient_pools_[transient_pool_];
     if (vkAllocateDescriptorSets(dev, &ai, &set) == VK_SUCCESS)

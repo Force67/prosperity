@@ -354,6 +354,9 @@ class VulkanDevice final : public rhi::Device {
   // pipeline has (NVIDIA local memory: bytes x every resident thread), outside
   // the memory budget it reports. Counts that reservation as ours.
   void NoteLocalMemory(const rhi::ShaderCode& code);
+  // Transient descriptor pools shared by every command list.
+  VkDescriptorPool TakeDescriptorPool();
+  void ReturnDescriptorPools(base::Vector<VkDescriptorPool>& pools);
   void LogPipelineStats(VkPipeline pipeline, u64 code_hash, u64 code_words);
   // Whether memory of `memory_type` counts as VRAM, given the limits refused
   // VRAM for it.
@@ -440,6 +443,11 @@ class VulkanDevice final : public rhi::Device {
   // Threads the GPU keeps resident at once; 0 when unknown.
   u64 resident_threads_ = 0;
   base::Mutex local_mutex_;
+  // Reset transient descriptor pools any command list may take. Each filled
+  // pool holds ~1.6 MB of VRAM the budget does not see; kept per list, the
+  // total was the sum of every list's peak.
+  base::Mutex descriptor_pool_mutex_;
+  base::Vector<VkDescriptorPool> free_descriptor_pools_;
   u64 local_bytes_ = 0;
   rhi::MemoryCharge local_charge_;
   // VK_EXT_map_memory_placed, with VK_MEMORY_UNMAP_RESERVE_BIT_EXT.
