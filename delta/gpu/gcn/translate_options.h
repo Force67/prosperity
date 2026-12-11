@@ -21,5 +21,8 @@ DELTA_OPTION_INLINE(bool, kAgcTrace, "DELTA_AGC_TRACE", false);
 // Compute stores also mark their dword in the range's staged shadow, so a
 // write-back publishes exactly the dwords the dispatches wrote.
 DELTA_OPTION_INLINE(bool, kCsWriteMask, "DELTA_GPU_CS_WRITE_MASK", true);
+// A wave64 split over 32-lane host subgroups builds its lane masks with a
+// subgroup ballot per half instead of a shared-memory OR.
+DELTA_OPTION_INLINE(bool, kWaveBallot, "DELTA_GPU_WAVE_BALLOT", true);
 
 }  // namespace gpu
