@@ -949,9 +949,13 @@ bool CsRefreshRtInFrame(u64 base, CsRange& e) {
   rhi::CommandList* const list = g_frame.list;
   list->Barrier(rhi::kAccessComputeWrite | rhi::kAccessCopyWrite,
                 rhi::kAccessCopyRead);
-  if (fresh)
+  if (fresh) {
     RecordImageTiling(list, *table, e.buf, 0, e.guest_bytes, src, linear.size,
                       true, 1, 1);
+    // Mip 0 of layer 0 is the whole view only for a one-mip, one-layer image.
+    if (table->params.size() == 1 && table->layers == 1)
+      StampView(src, base, 0, table, e.write_seq);
+  }
   if (widened) {
     rhi::Buffer* guest = e.buf;
     u64 guest_bytes = e.guest_bytes;
@@ -1040,9 +1044,13 @@ bool CsRefreshDepthFromCs(u64 base) {
   rhi::CommandList* const list = g_frame.list;
   list->Barrier(rhi::kAccessComputeWrite | rhi::kAccessCopyWrite,
                 rhi::kAccessCopyRead);
-  if (fresh)
+  if (fresh) {
     RecordImageTiling(list, *table, e.buf, 0, e.guest_bytes, src, linear.size,
                       true, 1, 1);
+    // Mip 0 of layer 0 is the whole view only for a one-mip, one-layer image.
+    if (table->params.size() == 1 && table->layers == 1)
+      StampView(src, base, 0, table, e.write_seq);
+  }
   // Every size this address was bound or sampled at holds the same pixels.
   const auto load = [&](DepthTarget& target) {
     if (!target.texture || target.layers != 1)
