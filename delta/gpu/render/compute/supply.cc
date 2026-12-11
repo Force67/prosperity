@@ -888,6 +888,11 @@ void LogRefresh(const char* what, const CsRange* e) {
     BASE_LOGI("rtrefresh", "{:#x} {} f{}", g_refresh_base, what, g_frame.num);
 }
 
+void LogRefreshAt(u64 base, const char* what, const CsRange* e) {
+  g_refresh_base = base;
+  LogRefresh(what, e);
+}
+
 bool RtRefreshMiss(const char* why) {
   LogRefresh(why, nullptr);
   if (CsSyncReporting()) {
@@ -1117,8 +1122,10 @@ bool CsRefreshRtFromTruth(u64 base) {
   if (it == g_cs.ranges.end())
     return RtRefreshMiss("no-range-at-base");
   CsRange& e = it->second;
-  if ((!e.truth && !e.image_staging) || !e.gpu_dirty)
+  if ((!e.truth && !e.image_staging) || !e.gpu_dirty) {
+    LogRefresh("check", &e);
     return RtRefreshMiss(e.gpu_dirty ? "buffer-range" : "clean");
+  }
   return e.rt_seq == e.write_seq || CsRefreshRtInFrame(base, e);
 }
 

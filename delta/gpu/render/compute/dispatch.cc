@@ -1229,6 +1229,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
       e.hash = 0;
       e.last_validated_frame = -1;
       g_cs_stats.NoteWriteback("rt-superseded");
+      LogRefreshAt(base, "superseded", &e);
     }
     const bool rt_stale = e.rt_sourced && e.last_rt_frame >= 0 &&
                           AliasedImageRenderSerial(base) <= e.rt_serial;
@@ -1340,6 +1341,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
       }
       e.gpu_dirty = false;
       e.write_seq++;
+      LogRefreshAt(base, "staged", &e);
       BumpTextureEpoch();
       g_stats.cs_stage_n++;
       g_stats.cs_stage_bytes += sz[i];
@@ -1441,6 +1443,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
       e.write_seq++;
       e.dirty_stamp = ++g_cs.dirty_stamp;
       e.dirty_render_serial = g_targets.render_serial;
+      LogRefreshAt(base, "cs-write", &e);
       BumpTextureEpoch();
       MarkPending(e);
       g_cs_stats.truth_fold_n++;
@@ -1523,7 +1526,14 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     ResolveComputeTexture(t, &view, &state, &format);
     CsBatchBeginImpl();
     if (!view) {
-      view = DefaultTexView(t, t.nfmt == 4 || t.nfmt == 5);
+      // An all-zero or format-INVALID T# reads as zero on the hardware.
+      const bool uint_view = t.nfmt == 4 || t.nfmt == 5;
+      if ((t.null_descriptor || !t.dfmt) && !uint_view)
+        view = t.is_3d     ? g_tex.zero_3d_view
+               : t.arrayed ? g_tex.zero_array_view
+                           : g_tex.zero_view;
+      else
+        view = DefaultTexView(t, uint_view);
       state = rhi::TextureState::kShaderRead;
     }
     rhi::BindingWrite& w = wr[nwrite++];
@@ -1829,6 +1839,7 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     it->second.write_seq++;
     it->second.dirty_stamp = ++g_cs.dirty_stamp;
     it->second.dirty_render_serial = g_targets.render_serial;
+    LogRefreshAt(it->first, "cs-write-view", &it->second);
     BumpTextureEpoch();
     if (truth_view[i])
       StampView(truth_view[i], dirty_base, parent_off[i], truth_table[i],

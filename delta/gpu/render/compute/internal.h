@@ -701,6 +701,9 @@ bool MirrorHoldsNewest(u64 base, u64 bytes);
 // Why a buffer binding is staged as a range rather than bound in place.
 const char* StagedWhy(const ComputeInfo::Res& r);
 bool MemStatReporting();
+// DELTA_GPU_RTREFRESH_LOG: one line about a compute range backing a render
+// target.
+void LogRefreshAt(u64 base, const char* what, const CsRange* e);
 
 bool MirrorSupplyBuffer(u64 base, u64 bytes, rhi::Buffer* dst, u64 dst_off);
 
