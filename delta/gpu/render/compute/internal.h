@@ -352,6 +352,9 @@ namespace gpu::render::cs {
 
 struct TileTable {
   rhi::Buffer* buf = nullptr;
+  // A VRAM copy of `buf`: every texel reads the table, and `buf` can be
+  // system memory once the CPU-writable VRAM budget is spent.
+  mutable rhi::Buffer* device = nullptr;
   u64 bytes = 0;
   base::Vector<gcn::ImageTilingParams> params;
   u32 layers = 0;

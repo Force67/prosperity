@@ -141,14 +141,14 @@ const TileTable* GetTileTable(const gcn::TextureLayout32& tiled,
   t.layers = tiled.layers;
   t.expanded = expanded;
   t.bytes = table.size() * 4;
-  t.buf = CreateCsBuffer(t.bytes, rhi::kBufferStorage,
+  t.buf = CreateCsBuffer(t.bytes, rhi::kBufferStorage | rhi::kBufferCopySrc,
                          rhi::MemoryKind::kUploadDevice, Pool::kComputeScratch);
   if (t.buf && !t.buf->mapped()) {
     Device().Destroy(t.buf);
     t.buf = nullptr;
   }
   if (!t.buf) {
-    t.buf = CreateCsBuffer(t.bytes, rhi::kBufferStorage,
+    t.buf = CreateCsBuffer(t.bytes, rhi::kBufferStorage | rhi::kBufferCopySrc,
                            rhi::MemoryKind::kUpload, Pool::kComputeScratch);
     if (t.buf && t.buf->mapped())
       BASE_LOGI("csgpu", "tiling table {} bytes uses host memory", t.bytes);
@@ -185,6 +185,15 @@ void RecordImageTiling(rhi::CommandList* c,
   const u32 layer_count = layers ? base::Min(layers, t.layers) : t.layers;
   c->Barrier(kAccessComputeRW | kAccessCopyRW | rhi::kAccessHostWrite,
              kAccessComputeRW | rhi::kAccessCopyWrite);
+  if (!t.device) {
+    t.device = CreateCsBuffer(t.bytes,
+                              rhi::kBufferStorage | rhi::kBufferCopyDst,
+                              rhi::MemoryKind::kDevice, Pool::kComputeScratch);
+    if (t.device) {
+      c->CopyBuffer(t.device, 0, t.buf, 0, t.bytes);
+      c->Barrier(rhi::kAccessCopyWrite, kAccessComputeRW);
+    }
+  }
   c->SetPipeline(s.pipe);
   rhi::BindingWrite writes[3];
   writes[0].binding = 0;
@@ -195,7 +204,7 @@ void RecordImageTiling(rhi::CommandList* c,
   writes[1].buffer = linear;
   writes[1].range = linear_bytes;
   writes[2].binding = 2;
-  writes[2].buffer = t.buf;
+  writes[2].buffer = t.device ? t.device : t.buf;
   writes[2].range = t.bytes;
   c->PushBindGroup(0, s.set_layout, writes, 3);
   for (u32 m = 0; m < mip_count; m++) {
