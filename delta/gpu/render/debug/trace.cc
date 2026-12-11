@@ -2081,6 +2081,11 @@ bool CaptureDispatchInputs(Renderer& renderer, const render::ComputeInfo& ci) {
   if (!kCaptureCs || ci.cs_addr < kCaptureCs || ci.cs_addr > end ||
       g_finished || g_cs_captured.count(ci.cs_addr))
     return false;
+  // With _AFTER as well, only a dispatch after that time arms it.
+  if (kCaptureAfter.get() > 0.f &&
+      (!g_start_ns ||
+       double(NowNs() - g_start_ns) / 1e9 < double(kCaptureAfter.get())))
+    return false;
   static u32 skipped = 0;
   if (skipped < kCaptureCsSkip) {
     skipped++;
