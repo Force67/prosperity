@@ -490,7 +490,8 @@ struct CsStats {
   u64 in_overlap_n, in_reshape_n, in_alloc_n, recycled_n;
   u64 lazy_kept_n, lazy_kept_bytes;
   u64 truth_stage_bytes, truth_import_n, truth_detile_n, truth_retile_n,
-      truth_parent_n, truth_fold_n, truth_rt_n, truth_view_hits;
+      truth_parent_n, truth_fold_n, truth_rt_n, truth_view_hits,
+      truth_view_stale, truth_view_new;
   base::Map<base::String, u64> wb_why;
   u64 wb_why_bytes;
   // Counts a write-back by reason for the CSSYNC report; free while it's off.

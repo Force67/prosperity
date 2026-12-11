@@ -68,7 +68,8 @@ void CsSyncReport(double frames) {
       "alloc={:.1f}ms x{:.1f} recycled={:.1f} ranges={} {:.0f}MB "
       "membuf={:.1f}ms lazy-kept={:.1f}x {:.1f}MB | truth stage={:.1f}MB "
       "import={:.1f} detile={:.1f} retile={:.1f} parent={:.1f} "
-      "fold={:.1f} rt={:.1f} view-hits={:.1f} scratch={:.0f}MB",
+      "fold={:.1f} rt={:.1f} view-hits={:.1f} stale={:.1f} new={:.1f} "
+      "scratch={:.0f}MB",
       g_cs_stats.in_overlap_ns / frames / 1e6, g_cs_stats.in_overlap_n / frames,
       g_cs_stats.in_reshape_ns / frames / 1e6, g_cs_stats.in_reshape_n / frames,
       g_cs_stats.in_alloc_ns / frames / 1e6, g_cs_stats.in_alloc_n / frames,
@@ -80,7 +81,9 @@ void CsSyncReport(double frames) {
       g_cs_stats.truth_import_n / frames, g_cs_stats.truth_detile_n / frames,
       g_cs_stats.truth_retile_n / frames, g_cs_stats.truth_parent_n / frames,
       g_cs_stats.truth_fold_n / frames, g_cs_stats.truth_rt_n / frames,
-      g_cs_stats.truth_view_hits / frames, g_cs.scratch_bytes / 1e6);
+      g_cs_stats.truth_view_hits / frames,
+      g_cs_stats.truth_view_stale / frames, g_cs_stats.truth_view_new / frames,
+      g_cs.scratch_bytes / 1e6);
   {
     base::String why;
     base::FormatTo(why, "writebacks/frame ({:.1f}MB):",

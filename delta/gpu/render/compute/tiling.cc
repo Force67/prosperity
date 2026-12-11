@@ -241,6 +241,10 @@ rhi::Buffer* AcquireView(u64 bytes,
       stale = &s;
   }
   *fresh = true;
+  if (stale)
+    g_cs_stats.truth_view_stale++;
+  else
+    g_cs_stats.truth_view_new++;
   // The same view of older bytes is dead: its buffer takes the new view.
   // Otherwise a title rewriting an image every frame would leave one dead
   // view a frame holding scratch until the pool's cap.
