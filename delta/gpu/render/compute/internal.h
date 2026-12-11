@@ -512,6 +512,7 @@ struct CsStats {
   u64 vtx_bridge_n;
   u64 guest_override_n, guest_mirror_tiles, rt_variants_made;
   u64 gds_imported_n, guest_misses_n, indirect_n, indirect_staged_n;
+  u64 predicted_misses_n;
 };
 extern CsStats g_cs_stats;
 

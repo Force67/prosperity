@@ -350,12 +350,15 @@ void MarkWrittenWindows(u64 cs_addr,
 
 base::Vector<SpeculativeWindow> MarkAllWindows(
     u64 cs_addr,
-    const base::Vector<GuestWindowOwner>& owners) {
+    const base::Vector<GuestWindowOwner>& owners,
+    const base::HashSet<u64>* only = nullptr) {
   base::Vector<SpeculativeWindow> marked;
   base::Vector<u32> all;
   for (u32 w = 0; w < owners.size(); w++) {
     const auto found = g_cs.ranges.find(owners[w].range);
     if (owners[w].mirror || found == g_cs.ranges.end())
+      continue;
+    if (only && !only->count(owners[w].range))
       continue;
     marked.push_back({w, 0, found->second.gpu_dirty});
     all.push_back(w);
@@ -390,13 +393,33 @@ constexpr u32 kQuietAfter = 16;
 struct WriterHistory {
   u32 quiet = 0;
   bool writes = false;
+  // Dispatches waited for, and the window ranges they stored to.
+  u32 seen = 0;
+  base::HashSet<u64> wrote;
 };
+
+DELTA_OPTION(bool,
+             kPredictedWrites,
+             "DELTA_GPU_CS_PREDICTED_WRITES",
+             true,
+             "After a guest-pointer writer was waited for enough times, mark "
+             "only the windows it stored to before as dirty and check the "
+             "rest at batch retire, instead of waiting after each dispatch");
+
+void NoteWrites(WriterHistory& history,
+                const base::Vector<GuestWindowOwner>& owners,
+                const base::Vector<u32>& written) {
+  for (u32 w : written)
+    if (w < owners.size())
+      history.wrote.insert(owners[w].range);
+}
 base::HashMap<u64, WriterHistory> g_writer_history;
 struct PendingTable {
   u32 set = 0;
   u64 batch = 0;
   u64 cs_addr = 0;
   bool check_writes = false;
+  bool predicted = false;
   base::Vector<GuestWindowOwner> owners;
   base::Vector<SpeculativeWindow> speculative;
 };
@@ -423,7 +446,29 @@ void cs::HarvestGuestTables() {
       return false;
     for (u64 address : TakeGuestMisses(p.set))
       MaterializeGuestRange(address);
-    if (!p.speculative.empty()) {
+    if (p.predicted) {
+      const auto written = TakeWrittenWindows(p.set);
+      SettleSpeculativeWindows(p.owners, p.speculative, written);
+      base::Vector<u32> missed;
+      for (u32 w : written) {
+        bool marked = false;
+        for (const SpeculativeWindow& m : p.speculative)
+          marked |= m.window == w;
+        if (!marked)
+          missed.push_back(w);
+      }
+      if (!missed.empty()) {
+        g_cs_stats.predicted_misses_n++;
+        static int shown = 0;
+        if (shown++ < 16)
+          BASE_LOGW("csgpu",
+                    "CS @{:#x} stored to {} window(s) its history did not "
+                    "predict",
+                    p.cs_addr, missed.size());
+        NoteWrites(g_writer_history[p.cs_addr], p.owners, missed);
+        MarkWrittenWindows(p.cs_addr, p.owners, missed);
+      }
+    } else if (!p.speculative.empty()) {
       SettleSpeculativeWindows(p.owners, p.speculative,
                                TakeWrittenWindows(p.set));
     } else if (p.check_writes) {
@@ -1804,6 +1849,11 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
       if (!history.writes && history.quiet >= kQuietAfter) {
         pending.check_writes = true;
         pending.owners = base::move(window_owners);
+      } else if (kPredictedWrites && history.seen >= kQuietAfter) {
+        pending.speculative =
+            MarkAllWindows(ci.cs_addr, window_owners, &history.wrote);
+        pending.predicted = true;
+        pending.owners = base::move(window_owners);
       } else if (kSpeculativeDirty) {
         pending.speculative = MarkAllWindows(ci.cs_addr, window_owners);
         pending.owners = base::move(window_owners);
@@ -1815,10 +1865,12 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
           return CsDeclined(ci, "guest-writeback");
         }
         const auto written = TakeWrittenWindows(pending.set);
+        history.seen++;
         if (written.empty()) {
           history.quiet++;
         } else {
           history.writes = true;
+          NoteWrites(history, window_owners, written);
           MarkWrittenWindows(ci.cs_addr, window_owners, written);
         }
       }

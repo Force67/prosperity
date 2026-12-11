@@ -206,6 +206,9 @@ void CsSyncReport(double frames) {
   base::String syncs;
   base::FormatTo(syncs, "{:.1f} syncs/frame ({:.1f} submits):", total / frames,
                  g_cs_stats.submit_n / frames);
+  if (g_cs_stats.predicted_misses_n)
+    base::FormatTo(syncs, " mispredicted writers={:.1f}",
+                   g_cs_stats.predicted_misses_n / frames);
   for (int i = 0; i < kSyncCount; i++) {
     if (!g_cs_stats.sync_n[i])
       continue;
