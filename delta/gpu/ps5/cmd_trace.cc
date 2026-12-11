@@ -30,6 +30,7 @@
 #include "gpu/ps5/guest_address.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
 #include "gpu/gcn/spirv/translator.h"
+#include "hash/fnv.h"
 #include "gpu/gcn/translate_options.h"
 
 namespace {
@@ -866,8 +867,24 @@ void TraceShaderListing(u64 address) {
     }
     return out;
   }();
-  if (!wanted.erase(address) || !IsGuestAddress(address) ||
+  if (wanted.empty() || !IsGuestAddress(address) ||
       !gpu::IsReadableRange(address, kMaxShaderBytes))
+    return;
+  // Entries are addresses or code hashes (the capture's guest_hash), since
+  // a shader loads at a different address from run to run.
+  static base::HashSet<u64> checked;
+  bool hit = wanted.erase(address);
+  if (!hit && checked.insert(address).second) {
+    const auto* code = reinterpret_cast<const u32*>(address);
+    u64 h = 1469598103934665603ull;
+    for (u32 i = 0; i < kMaxShaderBytes / 4; i++) {
+      h = hash::Fnv1a64Mix(h, code[i]);
+      if (code[i] == 0xBF810000u)
+        break;
+    }
+    hit = wanted.erase(h);
+  }
+  if (!hit)
     return;
   DumpProgram("SHADER", address);
   WriteShaderFile(address);
