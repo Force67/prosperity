@@ -8,6 +8,7 @@
 #include "host_memory/host_memory.h"
 #include "guest/session.h"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -32,6 +33,81 @@
 #include "gpu/rhi/write_journal.h"
 #include "profile/profile.h"
 #include "ui/shader_activity.h"
+
+namespace {
+// NVML counts what the VRAM budget extension does not (the driver's
+// reservation for shader private arrays, its own allocations), and it is what
+// nvidia-smi and the watchdogs see: the budget compares against the larger.
+struct NvmlProcess {
+  unsigned pid;
+  unsigned long long used;
+  unsigned gpu_instance, compute_instance;
+};
+using NvmlProcesses = int (*)(void*, unsigned*, NvmlProcess*);
+struct Nvml {
+  void* device = nullptr;
+  NvmlProcesses compute = nullptr, graphics = nullptr;
+  base::Mutex mutex;
+  u64 used = 0, at_ns = 0;
+};
+Nvml g_nvml;
+
+void OpenNvml(const u8 (&uuid)[VK_UUID_SIZE]) {
+  void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+  // NixOS keeps the driver's libraries off the default search path.
+  if (!lib)
+    lib = dlopen("/run/opengl-driver/lib/libnvidia-ml.so.1",
+                 RTLD_NOW | RTLD_LOCAL);
+  if (!lib)
+    return;
+  using Init = int (*)();
+  using ByUuid = int (*)(const char*, void**);
+  const auto init = reinterpret_cast<Init>(dlsym(lib, "nvmlInit_v2"));
+  const auto by_uuid =
+      reinterpret_cast<ByUuid>(dlsym(lib, "nvmlDeviceGetHandleByUUID"));
+  g_nvml.compute = reinterpret_cast<NvmlProcesses>(
+      dlsym(lib, "nvmlDeviceGetComputeRunningProcesses_v3"));
+  g_nvml.graphics = reinterpret_cast<NvmlProcesses>(
+      dlsym(lib, "nvmlDeviceGetGraphicsRunningProcesses_v3"));
+  char name[64];
+  std::snprintf(name, sizeof(name),
+                "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+                "%02x%02x%02x%02x%02x%02x",
+                uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6],
+                uuid[7], uuid[8], uuid[9], uuid[10], uuid[11], uuid[12],
+                uuid[13], uuid[14], uuid[15]);
+  if (!init || !by_uuid || !g_nvml.compute || !g_nvml.graphics || init() ||
+      by_uuid(name, &g_nvml.device)) {
+    g_nvml.device = nullptr;
+    return;
+  }
+  BASE_LOGI("gpumem", "VRAM budget also counts this process as NVML sees it");
+}
+
+// This process's VRAM per NVML, refreshed at most every 250 ms; 0 without it.
+u64 NvmlProcessUsage() {
+  if (!g_nvml.device)
+    return 0;
+  base::LockGuard<base::Mutex> lock(g_nvml.mutex);
+  const u64 now = gpu::NowNs();
+  if (g_nvml.at_ns && now - g_nvml.at_ns < 250'000'000)
+    return g_nvml.used;
+  g_nvml.at_ns = now;
+  const unsigned pid = static_cast<unsigned>(::getpid());
+  u64 used = 0;
+  for (NvmlProcesses list : {g_nvml.compute, g_nvml.graphics}) {
+    NvmlProcess procs[64];
+    unsigned n = 64;
+    if (list(g_nvml.device, &n, procs))
+      continue;
+    for (unsigned i = 0; i < n && i < 64; i++)
+      if (procs[i].pid == pid && procs[i].used != ~0ull)
+        used = base::Max<u64>(used, procs[i].used);
+  }
+  g_nvml.used = used;
+  return used;
+}
+}  // namespace
 
 namespace gpu::vk {
 
@@ -636,6 +712,8 @@ VulkanDevice::~VulkanDevice() {
     vkDeviceWaitIdle(native.device);
     SavePipelineCache(true);
     for (VkDescriptorPool pool : set_pools_)
+      vkDestroyDescriptorPool(native.device, pool, nullptr);
+    for (VkDescriptorPool pool : free_descriptor_pools_)
       vkDestroyDescriptorPool(native.device, pool, nullptr);
     if (timeline_)
       vkDestroySemaphore(native.device, timeline_, nullptr);
@@ -1244,6 +1322,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
                                    sysconf(_SC_PAGESIZE))
                   : static_cast<u64>(sysconf(_SC_PAGESIZE));
   std::memcpy(caps_.device_uuid, id.deviceUUID, VK_UUID_SIZE);
+  OpenNvml(id.deviceUUID);
   const VkPhysicalDeviceLimits& lim = props2.properties.limits;
   device_name_ = props2.properties.deviceName;
 
@@ -2729,6 +2808,7 @@ bool VulkanDevice::SupportsBlit(rhi::Format src, rhi::Format dst) const {
          (d.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
 }
 
+
 void VulkanDevice::QueryMemoryBudget(u64* used, u64* budget) const {
   *used = *budget = 0;
   if (!memory_budget_)
@@ -2744,6 +2824,7 @@ void VulkanDevice::QueryMemoryBudget(u64* used, u64* budget) const {
       *used += b.heapUsage[i];
       *budget += b.heapBudget[i];
     }
+  *used = base::Max(*used, NvmlProcessUsage());
 }
 
 // Applies the renderer's limits. The driver's budget counts every process on
