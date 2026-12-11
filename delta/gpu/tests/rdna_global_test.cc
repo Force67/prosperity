@@ -20,6 +20,7 @@
 #include "gpu/render/compute/compute.h"
 #include "gpu/render/device.h"
 #include "host_memory/host_memory.h"
+#include "options/options.h"
 
 namespace {
 bool FlushCsWritesLanded(gpu::render::Renderer& renderer) {
@@ -30,6 +31,8 @@ bool FlushCsWritesLanded(gpu::render::Renderer& renderer) {
 class RdnaGlobal : public testing::Test {
  protected:
   void SetUp() override {
+    static const bool options_ready = (options::Init(), true);
+    (void)options_ready;
     if (!gpu::render::Init(gpu::render::DefaultRenderer()))
       GTEST_SKIP() << "Vulkan is required";
   }
@@ -306,6 +309,28 @@ TEST_F(RdnaGlobal, CompareMaskControlsUpperWaveLanesAndConditionalMoves) {
       EXPECT_EQ(dest[lane], lane == 35 ? 17u : 1u) << lane;
       EXPECT_EQ(dest[128 + lane], lane == 35 ? 17u : 0xa5a5a5a5) << lane;
     }
+  }
+}
+
+TEST_F(RdnaGlobal, CompareToExecKeepsEveryPassingLaneOfBothWaves) {
+  // v1 = wave lane, v4 = thread * 4, v2 = 7, s20 = 40; lanes below 40 store.
+  program_ = {0xd7650001, 0x000100c1, 0xd7660001, 0x000202c1, 0x34080082};
+  Mov(2, 7);
+  program_.push_back(0xb0140028);
+  for (bool sdwa : {false, true}) {
+    program_.resize(8);
+    if (sdwa)
+      // v_cmp_gt_u32_sdwa s12, s20, v1; s_and_saveexec_b64 s[12:13], s[12:13]
+      program_.insert(program_.end(),
+                      {0x7d8802f9, 0x06868c14, 0xbe8c240c});
+    else
+      program_.push_back(0x7da80214);
+    Global(0x1c, 4, 2, 2);
+    auto& dest = PageForDispatch();
+    Run(0, reinterpret_cast<u64>(dest.data()), 128);
+    for (u32 lane = 0; lane < 128; ++lane)
+      EXPECT_EQ(dest[lane], lane % 64 < 40 ? 7u : 0xa5a5a5a5)
+          << "sdwa=" << sdwa << " lane=" << lane;
   }
 }
 
