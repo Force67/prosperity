@@ -33,6 +33,8 @@ u32 ComputeCodeDwords(const u32* code) {
 #include <cstdlib>
 #include <cstring>
 
+#include <unistd.h>
+
 #include "base/algorithm.h"
 #include "base/containers/array.h"
 #include "base/containers/hash_map.h"
@@ -58,6 +60,8 @@ u32 ComputeCodeDwords(const u32* code) {
 
 namespace {
 DELTA_OPTION(bool, kDualLanes, "DELTA_GPU_DUAL_LANES", true);
+// Directory to write each compute shader's guest code to, as cs_<addr>.bin.
+DELTA_OPTION(const char*, kCsCodeDump, "DELTA_GPU_CS_CODE_DUMP", nullptr);
 DELTA_OPTION(bool, kCsDirect, "DELTA_GPU_CS_DIRECT", false);
 DELTA_OPTION(bool, kCsScratch, "DELTA_GPU_CS_SCRATCH", true);
 DELTA_OPTION(u32,
@@ -1128,6 +1132,15 @@ gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
         inst.raw[0] = 0xbf800000;
       }
 
+  if (const char* dir = kCsCodeDump) {
+    const base::String path = base::Format("{}/cs_{:x}.bin", dir,
+                                           reinterpret_cast<u64>(cs_code));
+    if (::access(path.c_str(), F_OK) != 0)
+      if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(cs_code, 4, code_dwords, f);
+        std::fclose(f);
+      }
+  }
   Translator t;
   t.vgpr_alloc = vgprs;
   SetComputeAddress(reinterpret_cast<u64>(cs_code));
