@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "base/atomic.h"
 #include "base/containers/deque.h"
 #include "base/containers/hash_map.h"
 #include "base/containers/map.h"
@@ -189,6 +190,15 @@ Finalized RunFinalize(const base::Vector<u32>& spv, u64 key) {
   return f;
 }
 
+Finalized CachedOrFinalize(const base::Vector<u32>& spv, u64 key) {
+  Finalized f;
+  if (ReadEntry(key, &f.spv))
+    f.valid = true;
+  else
+    f = RunFinalize(spv, key);
+  return f;
+}
+
 // A Finalize result several threads may wait on.
 class Job {
  public:
@@ -220,6 +230,9 @@ class Job {
     }
     finished_.NotifyAll();
   }
+  // Whoever claims the job first computes it: a pool worker, or a caller
+  // that needs the result before the queue ahead of it drains.
+  bool Claim() { return !claimed_.exchange(true); }
   const Finalized& Get() {
     base::UniqueLock<base::Mutex> lock(mutex_);
     finished_.Wait(lock, [this] { return done_; });
@@ -229,6 +242,7 @@ class Job {
  private:
   base::Mutex mutex_;
   base::ConditionVariable finished_;
+  base::Atomic<bool> claimed_{false};
   bool done_ = false;
   bool publishing_ = false;
   base::Vector<Then> thens_;
@@ -250,6 +264,8 @@ class FinalizePool {
     JobRef job = base::MakeShared<Job>();
     pending_.emplace(key, job);
     queue_.push_back([this, job, spv, key] {
+      if (!job->Claim())
+        return;
       job->Set(RunFinalize(spv, key));
       if (!CacheDir().empty()) {
         base::LockGuard<base::Mutex> lock(mutex_);
@@ -270,12 +286,9 @@ class FinalizePool {
       job = base::MakeShared<Job>();
       pending_.emplace(key, job);
       queue_.push_back([this, job, spv, key] {
-        Finalized f;
-        if (ReadEntry(key, &f.spv))
-          f.valid = true;
-        else
-          f = RunFinalize(spv, key);
-        job->Set(base::move(f));
+        if (!job->Claim())
+          return;
+        job->Set(CachedOrFinalize(spv, key));
         if (!CacheDir().empty()) {
           base::LockGuard<base::Mutex> lock(mutex_);
           pending_.erase(key);
@@ -421,6 +434,8 @@ bool Finalize(const base::Vector<u32>& spv,
   if (Pool().Take(key, &job)) {
     g_stats.spv_miss_n++;
     const u64 t0 = NowNs();
+    if (job->Claim())
+      job->Set(CachedOrFinalize(spv, key));
     const Finalized& f = job->Get();
     g_stats.ns_spv_opt += NowNs() - t0;
     if (!f.valid && err)
