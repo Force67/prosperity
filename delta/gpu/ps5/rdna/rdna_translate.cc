@@ -4916,6 +4916,12 @@ Recompiled Recompile(const GfxShaderInputs& in) {
       std::fwrite(vs.data(), 4, vs.size(), f);
       std::fclose(f);
     }
+    std::snprintf(path, sizeof(path), "%s/vs_%lx_final.spv", dir,
+                  (unsigned long)reinterpret_cast<uintptr_t>(vs_code));
+    if (FILE* f = std::fopen(path, "wb")) {
+      std::fwrite(vs_spirv.data(), 4, vs_spirv.size(), f);
+      std::fclose(f);
+    }
     std::snprintf(path, sizeof(path), "%s/ps_%lx.spv", dir,
                   (unsigned long)reinterpret_cast<uintptr_t>(ps_code));
     if (FILE* f = std::fopen(path, "wb")) {
