@@ -36,6 +36,7 @@ struct ComputeShaderState {
   bool wave32 = false;
   const u32* user_data = nullptr;
   u32 scratch_lane_bytes = 0;
+  u32 vgprs = 256;
 };
 
 // `formats` holds `binding << 16 | T# dword1 bits 20..29` for staged images

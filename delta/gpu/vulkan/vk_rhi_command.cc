@@ -182,6 +182,7 @@ VkDescriptorPool VulkanDevice::TakeDescriptorPool() {
   VkDescriptorPool pool = VK_NULL_HANDLE;
   if (vkCreateDescriptorPool(native.device, &pi, nullptr, &pool) != VK_SUCCESS)
     return VK_NULL_HANDLE;
+  TraceUntrackedVram("descriptor pool", 0);
   static base::Atomic<u32> created{0};
   const u32 n = created.fetch_add(1) + 1;
   if (!(n & (n - 1)))

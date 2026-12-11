@@ -2068,22 +2068,9 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
         StoreSdwaResult(t, vdst, sd, previous);
         break;
       }
-      if (op >= 0x42 && op <= 0x44) {
-        const auto reg_at = [&](u32 base) {
-          const Id idx =
-              t.m.Emit(spv::Op::OpIAdd, t.t_u, {t.U32(base), t.Sg(124)});
-          return t.m.AccessChain(
-              t.p_priv_u, t.vgpr,
-              {t.m.ExtInst(t.t_u, GLSLstd450UMin, {idx, t.U32(255)})});
-        };
-        if (op == 0x42)
-          t.StorePrivate(reg_at(vdst), t.SrcRaw(src0, lit));
-        else if (op == 0x43)
-          t.SetVg(vdst, t.m.Load(t.t_u, reg_at(raw0 & 0xFF)));
-        else
-          t.StorePrivate(reg_at(vdst), t.m.Load(t.t_u, reg_at(raw0 & 0xFF)));
+      if (gpu::gcn::EmitMovrel(t, inst.pc, op, vdst,
+                               op == 0x42 ? src0 : raw0, lit))
         break;
-      }
       if (IsF16Unary(op)) {
         t.SetVg(vdst, PackLowHalf(t, F16Unary(t, op, UnpackLowHalf(
                                                        t, RdnaF16Bits(t, src0, lit)))));
@@ -4934,6 +4921,15 @@ Recompiled Recompile(const GfxShaderInputs& in) {
       std::fclose(f);
     }
   }
+  if (gpu::kPipelineStats || gpu::kVramTrace)
+    BASE_LOGI("pipestats", "{} {:#x} -> {:016x}, ps {:#x} -> {:016x}",
+              ngg ? "mesh" : "vs",
+              (unsigned long)reinterpret_cast<uintptr_t>(vs_code),
+              (unsigned long long)hash::Fnv1a64(vs_spirv.data(),
+                                                vs_spirv.size() * 4),
+              (unsigned long)reinterpret_cast<uintptr_t>(ps_code),
+              (unsigned long long)hash::Fnv1a64(fs_spirv.data(),
+                                                fs_spirv.size() * 4));
   if (ngg)
     r.mesh_spirv = base::move(vs_spirv);
   else

@@ -20,6 +20,8 @@ struct VulkanOptions {
   bool unified_layouts = false;
   // Log the driver's statistics (registers, spills) for compute pipelines.
   bool pipeline_stats = false;
+  // Log what grows this process's VRAM (NVML) outside its own allocations.
+  bool vram_trace = false;
   const char* pipeline_cache_path = nullptr;
   void (*on_message)(const char*,
                      const char*,

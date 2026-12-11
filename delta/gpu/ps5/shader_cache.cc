@@ -87,6 +87,7 @@ struct ComputeKey {
   base::Vector<u32> formats;
   u64 calls = 0;
   u32 scratch_lane_bytes = 0;
+  u32 vgprs = 256;
 
   bool operator==(const ComputeKey& other) const = default;
 };
@@ -110,6 +111,7 @@ struct ComputeKeyHash {
       MixHash(h, f);
     MixHash(h, key.calls);
     MixHash(h, key.scratch_lane_bytes);
+    MixHash(h, key.vgprs);
     return static_cast<size_t>(h);
   }
 };
@@ -283,7 +285,8 @@ ComputeKey ComputeKeyOf(const ComputeShaderState& state,
           plan_only,
           formats,
           calls,
-          state.scratch_lane_bytes};
+          state.scratch_lane_bytes,
+          state.vgprs};
 }
 
 gcn::RecompiledCs RecompileComputeState(const ComputeShaderState& state,
@@ -308,7 +311,8 @@ gcn::RecompiledCs RecompileComputeState(const ComputeShaderState& state,
        .plan_only = plan_only,
        .formats = formats,
        .user_data = state.user_data,
-       .scratch_lane_bytes = state.scratch_lane_bytes});
+       .scratch_lane_bytes = state.scratch_lane_bytes,
+       .vgprs = state.vgprs});
 }
 
 base::HashMap<ComputeKey, gcn::RecompiledCs, ComputeKeyHash>& ComputeCache() {

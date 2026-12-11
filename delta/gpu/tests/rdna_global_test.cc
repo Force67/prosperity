@@ -38,7 +38,7 @@ class RdnaGlobal : public testing::Test {
   }
   using Page = base::Array<u32, 16384>;
   Page& PageForDispatch() {
-    alignas(65536) static base::Array<Page, 32> pages{};
+    alignas(65536) static base::Array<Page, 64> pages{};
     static u32 next = 0;
     gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(pages.data()), sizeof(pages));
     auto& page = pages.at(next++);
@@ -95,6 +95,7 @@ class RdnaGlobal : public testing::Test {
     regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_X] = threads;
     regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Y] = 1;
     regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Z] = 1;
+    regs[gpu::ps5::mmCOMPUTE_PGM_RSRC1] = 0x3f;
     regs[gpu::ps5::mmCOMPUTE_PGM_RSRC2] =
         (user_sgprs_ << 1) | (tgid_enable_ << 7) | (lds_size_ << 15);
     for (u32 axis = 0; axis < 3; ++axis)
@@ -168,6 +169,47 @@ TEST_F(RdnaGlobal, MadAndMacScaleOutputBeforeClamping) {
   Run(0, reinterpret_cast<u64>(dest.data()));
   for (u32 i = 0; i < 8; ++i)
     EXPECT_EQ(dest[i], i % 4 == 3 ? 0x3f400000u : 0x3f800000u) << i;
+}
+
+TEST_F(RdnaGlobal, MovrelsAndMovreldSeeRegistersWrittenDirectly) {
+  auto& dest = PageForDispatch();
+  user_sgprs_ = 5;
+  user_data_[4] = 2;
+  for (u32 r = 10; r < 13; ++r)
+    Mov(r, 100 + r);
+  for (u32 r = 20; r < 23; ++r)
+    Mov(r, 7);
+  program_.push_back(0xbefc0304);  // s_mov_b32 m0, s4
+  program_.push_back(0x7e08870a);  // v_movrels_b32 v4, v[10 + m0]
+  program_.push_back(0x7e28850b);  // v_movreld_b32 v[20 + m0], v11
+  Mov(0, 0);
+  Global(0x1c, 0, 4, 2);
+  Global(0x1c, 0, 20, 2, 4);
+  Global(0x1c, 0, 22, 2, 8);
+  Run(0, reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], 112u);
+  EXPECT_EQ(dest[1], 7u);
+  EXPECT_EQ(dest[2], 111u);
+}
+
+// Enough unknown-M0 sites that they index the VGPR array instead of selects.
+TEST_F(RdnaGlobal, ManyMovrelsIndexTheVgprArray) {
+  auto& dest = PageForDispatch();
+  user_sgprs_ = 5;
+  user_data_[4] = 2;
+  for (u32 r = 0; r < 4; ++r)
+    Mov(r + 10, 100 + r);
+  Mov(22, 7);
+  program_.push_back(0xbefc0304);  // s_mov_b32 m0, s4
+  for (u32 i = 0; i < 80; ++i)
+    program_.push_back(0x7e08870a);  // v_movrels_b32 v4, v[10 + m0]
+  program_.push_back(0x7e28850b);    // v_movreld_b32 v[20 + m0], v11
+  Mov(0, 0);
+  Global(0x1c, 0, 4, 2);
+  Global(0x1c, 0, 22, 2, 4);
+  Run(0, reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], 102u);
+  EXPECT_EQ(dest[1], 101u);
 }
 
 TEST_F(RdnaGlobal, TypedComputeLoadDecodesRdnaFormat) {

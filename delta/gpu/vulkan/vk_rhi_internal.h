@@ -358,6 +358,9 @@ class VulkanDevice final : public rhi::Device {
   VkDescriptorPool TakeDescriptorPool();
   void ReturnDescriptorPools(base::Vector<VkDescriptorPool>& pools);
   void LogPipelineStats(VkPipeline pipeline, u64 code_hash, u64 code_words);
+  void TraceUntrackedVram(const char* what, u64 detail);
+  bool vram_trace_ = false;
+  u64 untracked_seen_ = 0;
   // Whether memory of `memory_type` counts as VRAM, given the limits refused
   // VRAM for it.
   bool CountsAsVram(u32 memory_type, bool refused) const;

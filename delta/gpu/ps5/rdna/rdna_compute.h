@@ -31,6 +31,7 @@ struct CsShaderInputs {
   base::Vector<u32> formats;
   const u32* user_data = nullptr;
   u32 scratch_lane_bytes = 0;
+  u32 vgprs = 256;
 };
 
 gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in);

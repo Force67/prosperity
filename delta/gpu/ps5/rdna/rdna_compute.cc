@@ -864,7 +864,7 @@ bool TranslateCs(const Program& program,
         t.m.Load(t.m.TypeVec(t.t_u, 3), builtins.group_id);
   if (t.dual) {
     const u32 nx = base::Max(num_thread_x, 1u), ny = base::Max(num_thread_y, 1u);
-    const Id arr_vg = t.m.TypeArray(t.t_u, 256);
+    const Id arr_vg = t.VgprArrayType();
     t.other_vgpr =
         t.m.Variable(t.m.TypePointer(spv::StorageClass::Private, arr_vg),
                      spv::StorageClass::Private, t.m.ConstNull(arr_vg));
@@ -1103,7 +1103,7 @@ gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
   const auto& [cs_code, num_thread_x, num_thread_y, num_thread_z, user_sgpr,
                tgid_enable, lds_dwords, trap_present, wave32, native_mask,
                uint_mask, runtime_mask, plan_only, formats, user_data,
-               scratch_lane_bytes] =
+               scratch_lane_bytes, vgprs] =
       in;
   RecompiledCs r;
   const u32 code_dwords = ComputeCodeDwords(cs_code);
@@ -1129,6 +1129,7 @@ gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
       }
 
   Translator t;
+  t.vgpr_alloc = vgprs;
   SetComputeAddress(reinterpret_cast<u64>(cs_code));
   RecompiledCs tmp;
   gpu::gcn::ResetUnsupported();
@@ -1154,7 +1155,7 @@ gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
   }
   if (tmp.spirv.empty())
     return r;
-  if (gpu::kPipelineStats)
+  if (gpu::kPipelineStats || gpu::kVramTrace)
     BASE_LOGI("pipestats", "cs {:p} -> {:016x} {} words",
               static_cast<const void*>(cs_code),
               (unsigned long long)hash::Fnv1a64(tmp.spirv.data(),

@@ -85,12 +85,12 @@ void OpenNvml(const u8 (&uuid)[VK_UUID_SIZE]) {
 }
 
 // This process's VRAM per NVML, refreshed at most every 250 ms; 0 without it.
-u64 NvmlProcessUsage() {
+u64 NvmlProcessUsage(bool fresh = false) {
   if (!g_nvml.device)
     return 0;
   base::LockGuard<base::Mutex> lock(g_nvml.mutex);
   const u64 now = gpu::NowNs();
-  if (g_nvml.at_ns && now - g_nvml.at_ns < 250'000'000)
+  if (!fresh && g_nvml.at_ns && now - g_nvml.at_ns < 250'000'000)
     return g_nvml.used;
   g_nvml.at_ns = now;
   const unsigned pid = static_cast<unsigned>(::getpid());
@@ -1213,6 +1213,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
     caps_.conditional = cmd_begin_conditional && cmd_end_conditional;
   }
   caps_.memory_export = get_memory_fd != nullptr;
+  vram_trace_ = options.vram_trace;
   // Without the extension, an exported dma-buf is mapped over the address
   // instead (Mesa drivers; NVIDIA's exports cannot be mapped).
   bool dma_buf_buffers = false;
@@ -2400,6 +2401,7 @@ rhi::Pipeline* VulkanDevice::CreateGraphicsPipeline(
     BASE_LOGI("gpuvk", "graphics pipeline failed: {}", (int)r);
     return nullptr;
   }
+  TraceUntrackedVram("graphics pipeline", 0);
   last_pipeline_build_ns_ = NowNs();
   SaveAfterSlowBuild(started);
   if (desc.name)
@@ -2445,6 +2447,7 @@ rhi::Pipeline* VulkanDevice::CreateComputePipeline(
     BASE_LOGI("gpuvk", "compute pipeline failed: {}", (int)r);
     return nullptr;
   }
+  TraceUntrackedVram("compute pipeline", desc.code.count);
   if (get_executable_statistics)
     LogPipelineStats(pipeline->pipeline,
                      hash::Fnv1a64(desc.code.words, desc.code.count * 4),
@@ -2851,6 +2854,20 @@ bool VulkanDevice::VramFits(u64 bytes) const {
   return !fits_budget_ || used + bytes + limits_.vram_headroom <= fits_budget_;
 }
 
+void VulkanDevice::TraceUntrackedVram(const char* what, u64 detail) {
+  if (!vram_trace_)
+    return;
+  const u64 used = NvmlProcessUsage(true), held = VramHeld();
+  const u64 untracked = used > held ? used - held : 0;
+  if (untracked < untracked_seen_ + (32ull << 20)) {
+    untracked_seen_ = base::Max(untracked_seen_, untracked);
+    return;
+  }
+  BASE_LOGI("vramtrace", "untracked {} MiB (+{} MiB) after {} {:#x}",
+            untracked >> 20, (untracked - untracked_seen_) >> 20, what, detail);
+  untracked_seen_ = untracked;
+}
+
 void VulkanDevice::LogPipelineStats(VkPipeline pipeline,
                                     u64 code_hash,
                                     u64 code_words) {
@@ -2901,6 +2918,12 @@ void VulkanDevice::NoteLocalMemory(const rhi::ShaderCode& code) {
     return;
   const char* largest = "";
   const u64 bytes = PrivateArrayBytes(code, &largest);
+  if (vram_trace_ && bytes >= 1024)
+    BASE_LOGI("vramtrace",
+              "module {:016x} ({} words): {} bytes of private arrays per "
+              "invocation, largest '{}'",
+              (unsigned long long)hash::Fnv1a64(code.words, code.count * 4),
+              (unsigned long long)code.count, bytes, largest);
   base::LockGuard<base::Mutex> lock(local_mutex_);
   if (bytes <= local_bytes_)
     return;
@@ -2932,6 +2955,7 @@ bool VulkanDevice::IsVram(u32 memory_type) const {
 
 u64 VulkanDevice::Submit(rhi::CommandList* const* lists, u32 count) {
   DELTA_ZONE("vk.submit");
+  TraceUntrackedVram("submit", count);
   base::Vector<VkCommandBuffer> cmds(count);
   for (u32 i = 0; i < count; i++)
     cmds[i] = static_cast<VulkanCommandList*>(lists[i])->cmd;

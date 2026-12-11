@@ -127,6 +127,8 @@ void EmitVopc64(Translator& t,
   EmitVopc(t, op, t.F32(0.f), t.F32(0.f), a.lo, b.lo, dst, a.hi, b.hi);
 }
 
+}  // namespace
+
 // v_movrels/v_movreld/v_movrelsd (VOP1 numbering): VGPRs indexed by M0.
 bool EmitMovrel(Translator& t,
                 u32 pc,
@@ -157,7 +159,6 @@ bool EmitMovrel(Translator& t,
     t.SetVgRel(vdst, v);
   return true;
 }
-}  // namespace
 
 void ResetUnsupported() {
   g_had_unsupported = false;

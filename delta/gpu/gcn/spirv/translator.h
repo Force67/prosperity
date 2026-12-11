@@ -80,22 +80,28 @@ inline u32 RelativeVgprFloor(
   return lo;
 }
 
+// Lowers M0-relative moves with an unknown M0 to select chains over
+// [lowest base, vgprs), unless the chains would exceed `max_selects` in total;
+// those stay indexed accesses into the VGPR array.
 inline void BoundMovrels(const Program& program,
-                         base::HashMap<u32, base::Vector<u32>>& known) {
-  u32 lo = 256;
+                         base::HashMap<u32, base::Vector<u32>>& known,
+                         u32 vgprs,
+                         u32 max_selects) {
+  u32 lo = 256, sites = 0;
   for (const Inst& inst : program) {
     u32 op, vdst, src0;
     if (!MovrelFields(inst, op, vdst, src0) || known.count(inst.pc))
       continue;
+    sites++;
     if (op != 0x43)
       lo = base::Min(lo, vdst);
     if (op != 0x42 && src0 >= 256)
       lo = base::Min(lo, src0 - 256);
   }
-  if (lo == 256)
+  if (lo == 256 || sites * (vgprs - base::Min(lo, vgprs)) > max_selects)
     return;
   base::Vector<u32> values;
-  for (u32 v = 0; lo + v < 256; v++)
+  for (u32 v = 0; v == 0 || lo + v < vgprs; v++)
     values.push_back(v);
   for (const Inst& inst : program) {
     u32 op, vdst, src0;
@@ -110,6 +116,8 @@ struct Translator {
   Id t_v2 = 0, t_v3 = 0, t_v4 = 0;
   Id p_priv_u = 0, sgpr = 0, vgpr = 0;
   u32 vgpr_dyn_lo = 0;
+  // VGPRs the hardware allocates to the wave; M0-relative moves stay below.
+  u32 vgpr_alloc = 256;
   Id vgpr_regs[256] = {};
   base::HashMap<u32, base::Vector<u32>> movrel_m0;
   bool predicate_vector = false;
@@ -188,7 +196,7 @@ struct Translator {
   void InitTypes(const Program* program = nullptr,
                  const Program* second = nullptr) {
     if (program && !second)
-      BoundMovrels(*program, movrel_m0);
+      BoundMovrels(*program, movrel_m0, vgpr_alloc, kMovrelSelects);
     vgpr_dyn_lo = program ? RelativeVgprFloor(*program, movrel_m0) : 0u;
     if (second)
       vgpr_dyn_lo = base::Min(vgpr_dyn_lo, RelativeVgprFloor(*second));
@@ -202,7 +210,7 @@ struct Translator {
     t_v3 = m.TypeVec(t_f, 3);
     t_v4 = m.TypeVec(t_f, 4);
     p_priv_u = m.TypePointer(spv::StorageClass::Private, t_u);
-    const Id arr_sg = m.TypeArray(t_u, 136), arr_vg = m.TypeArray(t_u, 256);
+    const Id arr_sg = m.TypeArray(t_u, 136), arr_vg = VgprArrayType();
     sgpr = m.Variable(m.TypePointer(spv::StorageClass::Private, arr_sg),
                       spv::StorageClass::Private, m.ConstNull(arr_sg));
     vgpr = m.Variable(m.TypePointer(spv::StorageClass::Private, arr_vg),
@@ -521,9 +529,17 @@ struct Translator {
     exec_memo = {};
     StoreUncached(SgDynPtr(index), v);
   }
+  // The VGPR array holds the registers M0-relative moves can reach,
+  // [vgpr_dyn_lo, vgpr_alloc); the ones below are separate variables.
+  u32 VgprArrayLen() const {
+    return base::Max(vgpr_alloc, vgpr_dyn_lo + 1) - vgpr_dyn_lo;
+  }
+  Id VgprArrayType() { return m.TypeArray(t_u, VgprArrayLen()); }
   Id VgPtr(u32 i) {
     if (i >= vgpr_dyn_lo || i >= 256)
-      return m.AccessChain(p_priv_u, vgpr, {U32(i)});
+      return m.AccessChain(
+          p_priv_u, vgpr,
+          {U32(base::Min(i - base::Min(i, vgpr_dyn_lo), VgprArrayLen() - 1))});
     if (!vgpr_regs[i])
       vgpr_regs[i] =
           m.Variable(p_priv_u, spv::StorageClass::Private, m.ConstNull(t_u));
@@ -580,8 +596,10 @@ struct Translator {
       StoreUncached(VgPtr(i), v);
   }
   Id VgRelPtr(u32 i) {
-    return m.AccessChain(p_priv_u, vgpr,
-                         {UMin(Add(U32(i), Sg(124)), U32(255))});
+    return m.AccessChain(
+        p_priv_u, vgpr,
+        {UMin(Add(U32(i - base::Min(i, vgpr_dyn_lo)), Sg(124)),
+              U32(VgprArrayLen() - 1))});
   }
   void SetVgRel(u32 i, Id v) {
     const Id ptr = VgRelPtr(i);
@@ -1167,6 +1185,13 @@ void EmitSop1(Translator& t, const Inst& inst);
 void EmitSop2(Translator& t, const Inst& inst);
 void EmitSopc(Translator& t, const Inst& inst);
 void EmitSopk(Translator& t, const Inst& inst);
+// v_movrels/v_movreld/v_movrelsd (VOP1 numbering): VGPRs indexed by M0.
+bool EmitMovrel(Translator& t,
+                u32 pc,
+                u32 op,
+                u32 vdst,
+                u32 src0,
+                u32 literal);
 void EmitVop1(Translator& t,
               u32 op,
               u32 vdst,

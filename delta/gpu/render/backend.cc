@@ -61,6 +61,7 @@ base::UniquePointer<rhi::Device> CreateBackendDevice(
       vo.checkpoints = options.checkpoints;
       vo.unified_layouts = kVkUnifiedLayouts;
       vo.pipeline_stats = gpu::kPipelineStats;
+      vo.vram_trace = gpu::kVramTrace;
       vo.pipeline_cache_path = cache.empty() ? nullptr : cache.c_str();
       return vk::CreateVulkanDevice(vo);
     }

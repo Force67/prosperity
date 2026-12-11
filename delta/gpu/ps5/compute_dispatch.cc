@@ -216,6 +216,11 @@ u32 ScratchLaneBytes(u32 tmpring, bool wave32) {
   return ((tmpring >> 12) & 0x1FFF) * 1024 / (wave32 ? 32 : 64);
 }
 
+// COMPUTE_PGM_RSRC1.VGPRS, in granules of 8 (wave32) or 4 (wave64).
+u32 AllocatedVgprs(u32 rsrc1, bool wave32) {
+  return base::Min(((rsrc1 & 0x3F) + 1) * (wave32 ? 8u : 4u), 256u);
+}
+
 const u32* ResolveUniformImageTable(
     const gcn::CsResource& resource,
     const base::HashMap<u32, rdna::BufferResource>& resolved,
@@ -405,7 +410,8 @@ void PrefetchComputeDispatch(const Regs& regs, u32 initiator) {
       .wave32 = wave32,
       .user_data = regs.At(mmCOMPUTE_USER_DATA_0),
       .scratch_lane_bytes =
-          ScratchLaneBytes(regs[mmCOMPUTE_TMPRING_SIZE], wave32)};
+          ScratchLaneBytes(regs[mmCOMPUTE_TMPRING_SIZE], wave32),
+      .vgprs = AllocatedVgprs(regs[mmCOMPUTE_PGM_RSRC1], wave32)};
   // Descriptors are read as the CPU left them: a GPU-written one may pick a
   // variant the dispatch does not use, which only wastes a build.
   const auto flush = gcn::g_flush_guest_range;
@@ -513,6 +519,9 @@ void DispatchCompute(render::Renderer& renderer,
                                   .user_data = regs.At(mmCOMPUTE_USER_DATA_0),
                                   .scratch_lane_bytes = ScratchLaneBytes(
                                       regs[mmCOMPUTE_TMPRING_SIZE],
+                                      (initiator & (1u << 15)) != 0),
+                                  .vgprs = AllocatedVgprs(
+                                      regs[mmCOMPUTE_PGM_RSRC1],
                                       (initiator & (1u << 15)) != 0)};
   const u32* ud = shader.user_data;
   const u32 ud_dwords = base::Min(user_sgpr, 16u);
