@@ -1132,9 +1132,10 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
     g_cs_stats.NoteWriteback("declined/", why);
     return false;
   };
-  if (!e.buf || e.imported || (base & 3))
-    return decline("shape");
   const bool retile = e.image_staging && !e.truth;
+  // A buffer V# may start at any byte; only the tiled path needs dwords.
+  if (!e.buf || e.imported || (retile && (base & 3)))
+    return decline("shape");
   gcn::TextureLayout32 tiled, linear;
   const TileTable* table = nullptr;
   if (retile) {
@@ -1162,7 +1163,7 @@ bool GpuWriteBack(u64 base, CsRange& e, bool* kept) {
   const u64 staged_bytes = retile ? linear.size & ~u64(3) : n & ~u64(3);
   const bool shadowed = e.shadow && e.staged_stamp &&
                         e.shadow_stamp == e.staged_stamp &&
-                        e.shadow_bytes >= staged_bytes;
+                        e.shadow_bytes >= staged_bytes && !(base & 3);
   if (!shadowed) {
     static base::HashSet<u64> logged;
     if (base >= 0x80000000000ull && logged.size() < 64 &&
