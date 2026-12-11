@@ -51,6 +51,7 @@ u32 g_max_gfx_buffers = kMinGfxBuffers;
 u32 g_push_budget = kGfxPushBytes;
 
 u32 g_host_subgroup = kGcnWave;
+bool g_host_subgroup_fixed = false;
 bool g_host_float64 = false;
 
 }  // namespace
@@ -114,6 +115,14 @@ u32 HostSubgroupSize() {
 
 void SetHostSubgroupSize(u32 lanes) {
   g_host_subgroup = lanes ? lanes : kGcnWave;
+}
+
+bool HostSubgroupFixed() {
+  return g_host_subgroup_fixed;
+}
+
+void SetHostSubgroupFixed(bool fixed) {
+  g_host_subgroup_fixed = fixed;
 }
 
 bool HostFloat64() {

@@ -113,10 +113,12 @@ bool CreateUploadRings() {
   gpu::gcn::SetMaxGfxBuffers(g_ring.sbo_count);
   gpu::gcn::SetPushBudget(caps.max_push_constant_bytes);
   gpu::gcn::SetHostSubgroupSize(caps.subgroup_size);
+  gpu::gcn::SetHostSubgroupFixed(caps.subgroup_size_fixed);
   gpu::gcn::SetHostFloat64(caps.shader_float64);
   gpu::gcn::SetHostInt64Atomics(caps.buffer_int64_atomics);
   gpu::gcn::SetHostImageInt64Atomics(caps.image_int64_atomics);
-  BASE_LOGI("gpuvk", "subgroup: {} lanes{}", caps.subgroup_size,
+  BASE_LOGI("gpuvk", "subgroup: {} lanes{}{}", caps.subgroup_size,
+            caps.subgroup_size_fixed ? ", fixed" : "",
             gpu::gcn::WaveSplitsAcrossSubgroups()
                 ? " (a GCN wave spans several)"
                 : "");

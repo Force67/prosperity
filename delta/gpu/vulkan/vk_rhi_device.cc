@@ -1259,6 +1259,12 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
       caps_.subgroup_size >= size_control.minSubgroupSize &&
       caps_.subgroup_size <= size_control.maxSubgroupSize)
     pinned_subgroup_stages_ = size_control.requiredSubgroupSizeStages;
+  const VkShaderStageFlags lockstep =
+      VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_MESH_BIT_EXT;
+  caps_.subgroup_size_fixed =
+      (size_control.minSubgroupSize == caps_.subgroup_size &&
+       size_control.maxSubgroupSize == caps_.subgroup_size) ||
+      (pinned_subgroup_stages_ & lockstep) == lockstep;
   caps_.max_dynamic_uniform_buffers = lim.maxDescriptorSetUniformBuffersDynamic;
   caps_.max_dynamic_storage_buffers = lim.maxDescriptorSetStorageBuffersDynamic;
   caps_.max_storage_buffers_per_stage = lim.maxPerStageDescriptorStorageBuffers;

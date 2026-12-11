@@ -597,6 +597,8 @@ struct Caps {
   double timestamp_period_ns = 1.0;
   u32 timestamp_bits = 64;
   u32 subgroup_size = 32;
+  // Compute and mesh shaders always run subgroup_size lanes per subgroup.
+  bool subgroup_size_fixed = false;
   // Shaders may declare the Float64 capability.
   bool shader_float64 = false;
   u32 max_dynamic_uniform_buffers = 8;

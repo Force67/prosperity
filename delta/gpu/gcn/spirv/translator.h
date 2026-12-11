@@ -339,7 +339,12 @@ struct Translator {
     if (full_wave_masks) {
       WavePublish(value);
       Barrier();
-      const Id lo = WaveFetch(U32(0)), hi = WaveFetch(U32(32));
+      // A wave of 32 lanes or fewer has no upper half to fetch.
+      const Id upper = Add(wave_base, U32(32));
+      const Id lo = WaveFetch(U32(0));
+      const Id hi = SelectB(
+          Ult(upper, U32(xchg_lanes)),
+          m.Load(t_u, XchgAt(UMin(upper, U32(xchg_lanes - 1)))), U32(0));
       Barrier();
       SetSg(sgpr, lo);
       if (wave_size != 32)
@@ -362,7 +367,8 @@ struct Translator {
   }
   Id MaskOf(Id cond) {
     // A 32-lane host subgroup is one half of the guest wave.
-    if (full_wave_masks && kWaveBallot && HostSubgroupSize() == 32)
+    if (full_wave_masks && kWaveBallot && HostSubgroupSize() == 32 &&
+        HostSubgroupFixed())
       return BallotLow(cond);
     if (full_wave_masks) {
       const Id half = XchgAt(Add(wave_base, And(WaveLane(), U32(32))));

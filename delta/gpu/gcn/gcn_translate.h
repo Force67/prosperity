@@ -89,6 +89,9 @@ void SetPushBudget(u32 bytes);
 constexpr u32 kGcnWave = 64;
 u32 HostSubgroupSize();
 void SetHostSubgroupSize(u32 lanes);
+// Compute and mesh subgroups are exactly HostSubgroupSize() lanes.
+bool HostSubgroupFixed();
+void SetHostSubgroupFixed(bool fixed);
 // The device runs Int64 atomics on buffers; otherwise the 64-bit buffer
 // atomics serialise under a GDS lock. Assumed until a device says otherwise.
 bool HostInt64Atomics();
