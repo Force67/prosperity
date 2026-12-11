@@ -743,9 +743,10 @@ void VulkanCommandList::ResetTimestamps(rhi::TimestampPool* pool,
 void VulkanCommandList::WriteTimestamp(rhi::TimestampPool* pool,
                                        u32 index,
                                        bool start) {
-  vkCmdWriteTimestamp(cmd,
-                      start ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-                            : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+  // Both ends wait for the work recorded before them, so a span is the work
+  // between its stamps and not whatever was still in flight at its start.
+  (void)start;
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                       static_cast<VulkanTimestampPool*>(pool)->pool, index);
 }
 
