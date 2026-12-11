@@ -241,10 +241,26 @@ rhi::Buffer* AcquireView(u64 bytes,
       stale = &s;
   }
   *fresh = true;
-  if (stale)
+  if (stale) {
     g_cs_stats.truth_view_stale++;
-  else
+  } else {
     g_cs_stats.truth_view_new++;
+    static u32 logged = 0;
+    if (CsSyncReporting() && logged < 400) {
+      logged++;
+      base::String others;
+      for (const auto& s : g_cs.scratch)
+        if (s.view_base == base)
+          base::FormatTo(others, " [off={:#x} table={} cap={:#x} seq={}]",
+                         s.view_off, static_cast<const void*>(s.view_table),
+                         s.cap, s.view_seq);
+      BASE_LOGI("csview",
+                "f{} new view base={:#x} off={:#x} table={} bytes={:#x} seq={} "
+                "scratch={} same-base:{}",
+                (int)g_frame.num, base, off, static_cast<const void*>(table),
+                bytes, seq, g_cs.scratch.size(), others.c_str());
+    }
+  }
   // The same view of older bytes is dead: its buffer takes the new view.
   // Otherwise a title rewriting an image every frame would leave one dead
   // view a frame holding scratch until the pool's cap.

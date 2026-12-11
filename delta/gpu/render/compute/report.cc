@@ -85,6 +85,24 @@ void CsSyncReport(double frames) {
       g_cs_stats.truth_view_stale / frames, g_cs_stats.truth_view_new / frames,
       g_cs.scratch_bytes / 1e6);
   {
+    // Scratch and image views: in VRAM or, once the budget is spent, system
+    // memory every dispatch using them reads across PCIe.
+    u64 vram = 0, sys = 0;
+    u32 sys_n = 0;
+    for (const auto& s : g_cs.scratch) {
+      if (!s.buf)
+        continue;
+      if (s.buf->in_vram()) {
+        vram += s.cap;
+      } else {
+        sys += s.cap;
+        sys_n++;
+      }
+    }
+    BASE_LOGI("csscratch", "scratch/views: vram {:.0f}MB, sysmem {:.0f}MB in {}",
+              vram / 1e6, sys / 1e6, sys_n);
+  }
+  {
     base::String why;
     base::FormatTo(why, "writebacks/frame ({:.1f}MB):",
                    g_cs_stats.wb_why_bytes / frames / 1e6);
