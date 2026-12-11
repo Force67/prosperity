@@ -1892,13 +1892,13 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
   }
   u64 voff = g_ring.vb_offset, ioff = aligned_ioff;
 
-  if (d.recomp->direct_reads) {
-    // Direct reads see guest memory and the mirror, not a compute range's
-    // private copy: publish those first.
-    if (kDirectReadFlush && !FlushCsWrites(renderer, "direct-read"))
-      return Decline(kNoRecomp);
+  // Direct reads see guest memory and the mirror, not a compute range's
+  // private copy: publish those first.
+  if (kDirectReadFlush && (d.recomp->direct_reads || d.recomp->direct) &&
+      !FlushCsWrites(renderer, "direct-read"))
+    return Decline(kNoRecomp);
+  if (d.recomp->direct_reads || (kDirectReadFlush && d.recomp->direct))
     PrepareDirectGuestRead();
-  }
 
   if (d.rt_array_base) {
     static base::HashMap<u64, int> written_frame;
