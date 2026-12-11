@@ -59,3 +59,23 @@ Replace the shadow copy with one bit per dword of the range buffer.
   total, textures and render targets fit in VRAM at a headroom that stays
   under the watchdog, fps rises, no Xid and no clobber crash in 3 runs.
 - Dead Cells PS5 and Isaac PS5: no visual change and fps within 5%.
+
+## Review (pi, blind) and what it changes
+The bitmask is a bigger change than the Decision above says:
+- The word merge reads shadow values and rewrites the shadow (and the result
+  buffer for unmarked dwords); a mask needs its own gather/scatter publish
+  kernel with a per-word clear, bound at offset 0 with bit = biased index / 32.
+- Retile and truth ranges publish through a detiled value shadow; a dword mask
+  cannot be tiled. They keep the value shadow.
+- FLAT window stores, folds, the expand fill and `OpImageWrite` reach range
+  buffers without marking. Today they land through the value difference; with
+  a mask they would be lost. Their spans need publishing (the reported windows,
+  a shifted copy of a fold's bits), not "the whole range".
+- `GpuWriteBackSpan` and owned-block mirror writes publish part of a dirty
+  range, so the mask cannot be cleared whole; the mask joins the batch hazard
+  tracking.
+- 64 KiB rounding: ranges under ~2 MB save nothing unless masks share a slab.
+- `CaptureMirrorShadows` is a second, per-dispatch value copy not counted in the
+  memstat shadow figure.
+Interim, before this lands: clean ranges unused for a few frames release their
+shadow and re-stage on their next write (`DELTA_GPU_CS_SHADOW_IDLE_FRAMES`).
