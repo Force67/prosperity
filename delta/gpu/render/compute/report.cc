@@ -35,9 +35,11 @@ void CsSyncReport(double frames) {
       return a.second.ns > b.second.ns;
     });
     for (size_t i = 0; i < base::Min<size_t>(8, times.size()); ++i)
-      BASE_LOGI("cstime", "CS {:#x} {:.2f}ms/f x{:.1f}", times[i].first,
-                times[i].second.ns / frames / 1e6,
-                double(times[i].second.count) / frames);
+      BASE_LOGI("cstime", "CS {:#x} {:.2f}ms/f x{:.1f} groups {}x{}x{}",
+                times[i].first, times[i].second.ns / frames / 1e6,
+                double(times[i].second.count) / frames,
+                times[i].second.groups[0], times[i].second.groups[1],
+                times[i].second.groups[2]);
     g_cs_stats.gpu_times.clear();
   }
   u64 total = 0;

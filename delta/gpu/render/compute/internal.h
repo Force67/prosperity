@@ -426,6 +426,7 @@ struct BatchedDispatch {
 struct CsGpuTime {
   double ns = 0;
   u64 count = 0;
+  u32 groups[3] = {};
 };
 
 extern base::Option<u32> kCsHeavyUs;

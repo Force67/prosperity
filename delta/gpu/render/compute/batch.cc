@@ -133,6 +133,8 @@ void CsBatchFinalize(CsBatch& b) {
         auto& time = g_cs_stats.gpu_times[b.log[i].cs_addr];
         time.ns += elapsed_ns(i);
         ++time.count;
+        for (u32 k = 0; k < 3; k++)
+          time.groups[k] = b.log[i].groups[k];
         if (!b.in_frame)
           g_cs_stats.dispatch_gpu_ns += elapsed_ns(i);
       }
