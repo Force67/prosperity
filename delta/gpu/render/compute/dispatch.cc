@@ -33,6 +33,15 @@
 #include "hash/fnv.h"
 #include "profile/profile.h"
 
+namespace {
+DELTA_OPTION(bool,
+             kRefusedBindsImport,
+             "DELTA_GPU_REFUSED_BINDS_IMPORT",
+             true,
+             "A compute buffer the mirror refuses (VRAM spent) binds guest "
+             "memory in place instead of a staged copy (ADR 0004)");
+}  // namespace
+
 namespace gpu::render {
 
 bool CsDeclined(const ComputeInfo& ci, const char* why) {
@@ -885,6 +894,10 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     if (!bypass_buf[i] && !mirror_res[i]) {
       g_cs.mirror_refused++;
       g_cs.mirror_refused_bytes += span;
+      // One copy per guest byte: guest memory bound in place, not staged.
+      if (kRefusedBindsImport)
+        bypass_buf[i] = MirrorBypass(renderer, ci.res[i].base, span,
+                                     &bypass_off[i], true);
     }
   }
   for (u32 i = 0; i < ci.num_res; i++) {

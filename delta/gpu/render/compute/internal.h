@@ -638,7 +638,13 @@ bool MirrorCopyIn(Renderer& renderer, u64 base, u64 bytes);
 // On unified memory, a dispatch binds guest memory itself for a resource
 // when the mirror holds nothing newer for it: no copy in, and what it writes
 // lands in place. MirrorBypassWritten then accounts for that write.
-rhi::Buffer* MirrorBypass(Renderer& renderer, u64 base, u64 bytes, u64* offset);
+// `refused`: the mirror could not take the range (VRAM spent), so a discrete
+// GPU binds guest memory in place too rather than staging a copy of it.
+rhi::Buffer* MirrorBypass(Renderer& renderer,
+                          u64 base,
+                          u64 bytes,
+                          u64* offset,
+                          bool refused = false);
 void MirrorBypassWritten(u64 base, u64 bytes);
 bool MirrorCopyInGuest(u64 base, u64 bytes);
 bool GpuWriteBack(u64 base, CsRange& e, bool* kept);

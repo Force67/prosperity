@@ -761,8 +761,9 @@ bool MirrorCopyIn(Renderer& renderer, u64 base, u64 bytes) {
 rhi::Buffer* MirrorBypass(Renderer& renderer,
                           u64 base,
                           u64 bytes,
-                          u64* offset) {
-  if (SplitsMemory())
+                          u64* offset,
+                          bool refused) {
+  if (SplitsMemory() && !refused)
     return nullptr;
   if (CsRangeDirtyOverlapping(base, bytes) &&
       !FlushCsWritesForGpu(renderer, base, bytes, "mirror"))
