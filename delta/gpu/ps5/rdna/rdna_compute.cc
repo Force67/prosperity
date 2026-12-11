@@ -76,8 +76,12 @@ DELTA_OPTION(const char*,
 namespace gpu::rdna {
 namespace {
 
-// Per lane at least: kernels reach past the size COMPUTE_TMPRING_SIZE reads as.
+// Kernels reach past the size COMPUTE_TMPRING_SIZE reads as, so a lane gets
+// four times that, at least kMinScratchDwords; without a stated size,
+// kScratchDwords. The largest array of any pipeline sets the VRAM the driver
+// reserves for all of them (~120k lanes x bytes), so the margin is not free.
 constexpr u32 kScratchDwords = 4096;
+constexpr u32 kMinScratchDwords = 1024;
 constexpr u32 kMaxScratchDwords = 16384;
 
 using gpu::gcn::CsResource;
@@ -815,7 +819,9 @@ bool TranslateCs(const Program& program,
     if (kCsScratchBytes)
       scratch_lane_bytes = kCsScratchBytes;
     sc.scratch_dwords =
-        base::Max((scratch_lane_bytes + 3) / 4, kScratchDwords);
+        scratch_lane_bytes
+            ? base::Max((scratch_lane_bytes + 3) / 4 * 4, kMinScratchDwords)
+            : kScratchDwords;
     static int logged = 0;
     if (logged++ < 16) {
       BASE_LOGI("rdnacs", "scratch {} bytes per lane stated, {} given",
