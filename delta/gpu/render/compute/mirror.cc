@@ -137,6 +137,32 @@ bool MirrorEligible(const ComputeInfo::Res& r, u64 bytes) {
          MirrorCovers(r.base, bytes) && !(r.base & 3) && Mirror();
 }
 
+const char* StagedWhy(const ComputeInfo::Res& r) {
+  const u64 bytes = r.guest_size ? r.guest_size : r.size;
+  const u64 span = base::Max<u64>(bytes, (r.size + 3) & ~u64(3));
+  if (r.zero_fill)
+    return "zero-fill";
+  if (r.image_staging)
+    return "image";
+  if (!kMirror || !Mirror())
+    return "no-mirror";
+  if (!MirrorCovers(r.base, span))
+    return "outside-mirror";
+  if (r.base & 3)
+    return "unaligned";
+  if (CsRangeDirtyOverlapping(r.base, span))
+    return "dirty-range";
+  for (u64 block = r.base & ~(kMirrorBlock - 1); block < r.base + span;
+       block += kMirrorBlock)
+    if (MirrorOwned(block))
+      return "owned-block";
+  if (MirrorHoldsNewest(r.base, span))
+    return "mirror-newest";
+  if (SplitsMemory())
+    return "split-memory";
+  return "import-failed";
+}
+
 bool MirrorCopy(u64 base,
                 u64 bytes,
                 bool to_guest,

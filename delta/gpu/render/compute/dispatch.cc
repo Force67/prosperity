@@ -912,6 +912,11 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
                 (int)ci.res[i].shader_writes, (int)mirror_res[i],
                 (int)(bypass_buf[i] != nullptr), (int)ci.res[i].image_staging);
   }
+  if (MemStatReporting())
+    for (u32 i = 0; i < ci.num_res; i++)
+      if (!bypass_buf[i] && !mirror_res[i])
+        g_cs.staged_why[StagedWhy(ci.res[i])] +=
+            ci.res[i].guest_size ? ci.res[i].guest_size : ci.res[i].size;
   for (u32 i = 0; i < ci.num_res; i++) {
     sz[i] = ci.res[i].size ? ((ci.res[i].size + 3) & ~u64(3)) : 4;
     if (bypass_buf[i]) {

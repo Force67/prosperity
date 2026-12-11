@@ -354,6 +354,10 @@ bool DescribeCsRangeCovering(u64 addr, char* out, size_t out_size) {
 
 DELTA_OPTION(bool, kMemStat, "DELTA_GPU_MEMSTAT", false);
 
+bool MemStatReporting() {
+  return kMemStat;
+}
+
 void ReportGpuMemory() {
   if (!kMemStat)
     return;
@@ -444,6 +448,12 @@ void ReportGpuMemory() {
             g_cs.free_bytes / kMb, g_cs.mirror_refused,
             g_cs.mirror_refused_bytes / kMb,
             g_rts.size(), rt / kMb, rt_parked / kMb, depth / kMb);
+  base::String staged;
+  for (const auto& [why, bytes] : g_cs.staged_why)
+    base::FormatTo(staged, " {}={:.0f}", why, bytes / kMb);
+  g_cs.staged_why.clear();
+  BASE_LOGI("memstat", "f{} buffer bindings staged as ranges (MB):{}",
+            g_frame.num, staged.c_str());
   // The largest ranges, to tell what holds the bytes when ranges pile up.
   const CsRange* top[6] = {};
   u64 top_base[6] = {};

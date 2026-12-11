@@ -696,6 +696,9 @@ void MirrorWriteBack(u64 base,
 
 u64 MirrorRevision(u64 base, u64 bytes);
 bool MirrorHoldsNewest(u64 base, u64 bytes);
+// Why a buffer binding is staged as a range rather than bound in place.
+const char* StagedWhy(const ComputeInfo::Res& r);
+bool MemStatReporting();
 
 bool MirrorSupplyBuffer(u64 base, u64 bytes, rhi::Buffer* dst, u64 dst_off);
 
@@ -737,6 +740,9 @@ struct ComputeState {
   base::Vector<CsFreeBuffer> free_list;
   u64 free_bytes = 0;
   u64 mirror_refused = 0, mirror_refused_bytes = 0;
+  // Bytes of buffer bindings staged as ranges, by why neither the mirror nor
+  // guest memory in place could be bound (reset at each memstat report).
+  base::HashMap<const char*, u64> staged_why;
   bool failed = false;
   base::Vector<BridgeFloatImage> bridge_float_images;
   base::HashSet<u64> rt_unbridgeable;
