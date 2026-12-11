@@ -24,5 +24,8 @@ DELTA_OPTION_INLINE(bool, kCsWriteMask, "DELTA_GPU_CS_WRITE_MASK", true);
 // A wave64 split over 32-lane host subgroups builds its lane masks with a
 // subgroup ballot per half instead of a shared-memory OR.
 DELTA_OPTION_INLINE(bool, kWaveBallot, "DELTA_GPU_WAVE_BALLOT", true);
+// Log the driver's statistics (registers, spills) for each compute pipeline,
+// and which guest shader each translated module came from.
+DELTA_OPTION_INLINE(bool, kPipelineStats, "DELTA_GPU_PIPELINE_STATS", false);
 
 }  // namespace gpu

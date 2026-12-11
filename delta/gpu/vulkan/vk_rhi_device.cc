@@ -964,6 +964,16 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
       g_unified_layouts = true;
     }
   }
+  VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+  const bool pipeline_stats =
+      options.pipeline_stats &&
+      want_ext(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+  if (pipeline_stats) {
+    executable.pipelineExecutableInfo = VK_TRUE;
+    executable.pNext = f13.pNext;
+    f13.pNext = &executable;
+  }
   VkPhysicalDeviceFaultFeaturesEXT fault{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
   if (want_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
@@ -1108,6 +1118,14 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   if (caps_.memory_export)
     get_memory_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
         vkGetDeviceProcAddr(dev, "vkGetMemoryFdKHR"));
+  if (pipeline_stats) {
+    get_executable_properties =
+        reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+            vkGetDeviceProcAddr(dev, "vkGetPipelineExecutablePropertiesKHR"));
+    get_executable_statistics =
+        reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+            vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR"));
+  }
   if (caps_.conditional) {
     cmd_begin_conditional =
         reinterpret_cast<PFN_vkCmdBeginConditionalRenderingEXT>(
@@ -2331,6 +2349,8 @@ rhi::Pipeline* VulkanDevice::CreateComputePipeline(
   ci.layout = layout->layout;
   if (desc.dispatch_base)
     ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+  if (get_executable_statistics)
+    ci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
   auto pipeline = base::MakeUnique<VulkanPipeline>();
   pipeline->layout = layout;
   pipeline->bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
@@ -2346,6 +2366,10 @@ rhi::Pipeline* VulkanDevice::CreateComputePipeline(
     BASE_LOGI("gpuvk", "compute pipeline failed: {}", (int)r);
     return nullptr;
   }
+  if (get_executable_statistics)
+    LogPipelineStats(pipeline->pipeline,
+                     hash::Fnv1a64(desc.code.words, desc.code.count * 4),
+                     desc.code.count);
   last_pipeline_build_ns_ = NowNs();
   SaveAfterSlowBuild(started);
   if (desc.name)
@@ -2744,6 +2768,51 @@ bool VulkanDevice::VramFits(u64 bytes) const {
                        ? fits_used_ + held - fits_held_
                        : 0;
   return !fits_budget_ || used + bytes + limits_.vram_headroom <= fits_budget_;
+}
+
+void VulkanDevice::LogPipelineStats(VkPipeline pipeline,
+                                    u64 code_hash,
+                                    u64 code_words) {
+  VkPipelineInfoKHR info{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+  info.pipeline = pipeline;
+  VkPipelineExecutablePropertiesKHR props{
+      VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR};
+  u32 n = 1;
+  if (get_executable_properties(native.device, &info, &n, &props) < 0 || !n)
+    return;
+  VkPipelineExecutableInfoKHR exe{
+      VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+  exe.pipeline = pipeline;
+  u32 count = 0;
+  get_executable_statistics(native.device, &exe, &count, nullptr);
+  base::Vector<VkPipelineExecutableStatisticKHR> stats(count);
+  for (auto& s : stats)
+    s = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR};
+  if (get_executable_statistics(native.device, &exe, &count, stats.data()) < 0)
+    return;
+  base::String line;
+  for (u32 i = 0; i < count; i++) {
+    const auto& s = stats[i];
+    switch (s.format) {
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+        base::FormatTo(line, " {}={}", s.name, (u32)s.value.b32);
+        break;
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+        base::FormatTo(line, " {}={}", s.name, (long long)s.value.i64);
+        break;
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+        base::FormatTo(line, " {}={}", s.name,
+                       (unsigned long long)s.value.u64);
+        break;
+      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+        base::FormatTo(line, " {}={:.2f}", s.name, s.value.f64);
+        break;
+      default:
+        break;
+    }
+  }
+  BASE_LOGI("pipestats", "compute {:016x} {} words:{}", (unsigned long long)code_hash,
+            (unsigned long long)code_words, line.c_str());
 }
 
 void VulkanDevice::NoteLocalMemory(const rhi::ShaderCode& code) {

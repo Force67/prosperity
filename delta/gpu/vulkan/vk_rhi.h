@@ -18,6 +18,8 @@ struct VulkanOptions {
   bool sync_validation = false;
   bool checkpoints = false;
   bool unified_layouts = false;
+  // Log the driver's statistics (registers, spills) for compute pipelines.
+  bool pipeline_stats = false;
   const char* pipeline_cache_path = nullptr;
   void (*on_message)(const char*,
                      const char*,

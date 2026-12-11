@@ -354,6 +354,7 @@ class VulkanDevice final : public rhi::Device {
   // pipeline has (NVIDIA local memory: bytes x every resident thread), outside
   // the memory budget it reports. Counts that reservation as ours.
   void NoteLocalMemory(const rhi::ShaderCode& code);
+  void LogPipelineStats(VkPipeline pipeline, u64 code_hash, u64 code_words);
   // Whether memory of `memory_type` counts as VRAM, given the limits refused
   // VRAM for it.
   bool CountsAsVram(u32 memory_type, bool refused) const;
@@ -390,6 +391,8 @@ class VulkanDevice final : public rhi::Device {
   PFN_vkCmdEndRenderingKHR cmd_end_rendering = nullptr;
   PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set = nullptr;
   PFN_vkGetMemoryFdKHR get_memory_fd = nullptr;
+  PFN_vkGetPipelineExecutablePropertiesKHR get_executable_properties = nullptr;
+  PFN_vkGetPipelineExecutableStatisticsKHR get_executable_statistics = nullptr;
   PFN_vkCmdBeginConditionalRenderingEXT cmd_begin_conditional = nullptr;
   PFN_vkCmdEndConditionalRenderingEXT cmd_end_conditional = nullptr;
   PFN_vkCmdDrawMeshTasksEXT cmd_draw_mesh_tasks = nullptr;

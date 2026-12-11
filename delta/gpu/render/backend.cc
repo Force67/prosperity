@@ -6,6 +6,7 @@
 #include "gpu/render/renderer.h"
 
 #include "gpu/vulkan/vk_rhi.h"
+#include "gpu/gcn/translate_options.h"
 #include "options/options.h"
 #if DELTA_GPU_OPENGL
 #include "gpu/opengl/gl_rhi.h"
@@ -59,6 +60,7 @@ base::UniquePointer<rhi::Device> CreateBackendDevice(
       vo.sync_validation = options.sync_validation;
       vo.checkpoints = options.checkpoints;
       vo.unified_layouts = kVkUnifiedLayouts;
+      vo.pipeline_stats = gpu::kPipelineStats;
       vo.pipeline_cache_path = cache.empty() ? nullptr : cache.c_str();
       return vk::CreateVulkanDevice(vo);
     }

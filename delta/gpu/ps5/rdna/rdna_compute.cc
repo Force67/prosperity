@@ -53,6 +53,7 @@ u32 ComputeCodeDwords(const u32* code) {
 #include "gpu/ps5/rdna/rdna_inline.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
 #include "gpu/gcn/translate_options.h"
+#include "hash/fnv.h"
 #include "options/options.h"
 
 namespace {
@@ -1147,11 +1148,21 @@ gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
   }
   if (tmp.spirv.empty())
     return r;
+  if (gpu::kPipelineStats)
+    BASE_LOGI("pipestats", "cs {:p} -> {:016x} {} words",
+              static_cast<const void*>(cs_code),
+              (unsigned long long)hash::Fnv1a64(tmp.spirv.data(),
+                                                tmp.spirv.size() * 4),
+              tmp.spirv.size());
   if (const char* dir = kSpvDump) {
     char path[512];
-    std::snprintf(path, sizeof(path), "%s/cs_%lx%s.spv", dir,
+    // Variants of one shader (prefetch, native images, formats) differ in
+    // content; the hash keeps each and matches DELTA_GPU_PIPELINE_STATS.
+    std::snprintf(path, sizeof(path), "%s/cs_%lx%s_%016llx.spv", dir,
                   (unsigned long)reinterpret_cast<uintptr_t>(cs_code),
-                  t.dual ? "_dual" : "");
+                  t.dual ? "_dual" : "",
+                  (unsigned long long)hash::Fnv1a64(tmp.spirv.data(),
+                                                    tmp.spirv.size() * 4));
     if (FILE* f = std::fopen(path, "wb")) {
       std::fwrite(tmp.spirv.data(), 4, tmp.spirv.size(), f);
       std::fclose(f);
