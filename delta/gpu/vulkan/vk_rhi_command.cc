@@ -234,7 +234,8 @@ void VulkanCommandList::ProfileBegin(u32 cat) {
   if (!profile_tag_ || !prof_pool_ || span_open_ || spans_ >= kProfSpans)
     return;
   span_cat_[spans_] = static_cast<u8>(cat);
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, prof_pool_,
+  // Waits for earlier work, so a span is not charged for what was in flight.
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof_pool_,
                       2 + 2 * spans_);
   span_open_ = true;
 }
