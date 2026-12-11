@@ -3667,12 +3667,25 @@ bool TranslateMesh(Program es_program,
   t.m.OpenBlock(initialized);
   t.Barrier();
 
-  const bool probing =
-      gpu::gcn::g_mesh_probe && kMeshProbeShader &&
-      (kMeshProbeShader == reinterpret_cast<u64>(es_code) ||
-       kMeshProbeShader == reinterpret_cast<u64>(cfg.gs_code));
-  const u32 probe_half =
-      kMeshProbeShader == reinterpret_cast<u64>(cfg.gs_code) ? 1 : 0;
+  // An address, or a code hash (the capture's guest_hash): shaders load at a
+  // different address from run to run.
+  const auto names = [](const u32* code) {
+    if (!code)
+      return false;
+    if (kMeshProbeShader == reinterpret_cast<u64>(code))
+      return true;
+    u64 h = 1469598103934665603ull;
+    for (u32 i = 0; i < 8192; i++) {
+      h = hash::Fnv1a64Mix(h, code[i]);
+      if (code[i] == 0xBF810000u)
+        break;
+    }
+    return kMeshProbeShader == h;
+  };
+  const bool probe_gs = kMeshProbeShader && names(cfg.gs_code);
+  const bool probing = gpu::gcn::g_mesh_probe && kMeshProbeShader &&
+                       (names(es_code) || probe_gs);
+  const u32 probe_half = probe_gs ? 1 : 0;
   Id probe_var = 0, probe_root[2] = {};
   if (probing) {
     t.m.PhysicalStorageBuffers();
