@@ -852,6 +852,9 @@ bool TranslateCs(const Program& program,
   sc.main_fn = main_fn;
   gpu::gcn::SeedCsUserData(t, pc_var, builtins.group_id, user_sgpr,
                            tgid_enable);
+  if (gpu::gcn::g_lane_probe)
+    t.lane_probe_group =
+        t.m.Load(t.m.TypeVec(t.t_u, 3), builtins.group_id);
   if (t.dual) {
     const u32 nx = base::Max(num_thread_x, 1u), ny = base::Max(num_thread_y, 1u);
     const Id arr_vg = t.m.TypeArray(t.t_u, 256);

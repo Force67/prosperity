@@ -437,6 +437,8 @@ struct Translator {
   u32 wave_size = 64;
   Id wave_base = 0;
   Id xchg_var = 0;
+  // Workgroup id (uvec3) the lane probe records next to the VGPRs.
+  Id lane_probe_group = 0;
   u32 xchg_lanes = 0;
   Id xchg_index = 0;
   bool uniform_here = false;

@@ -1830,11 +1830,16 @@ void AppendLaneProbe(Translator& t, u32 first) {
   t.m.SelectionMerge(stored);
   t.m.BranchConditional(has_room, store, stored);
   t.m.OpenBlock(store);
-  for (u32 i = 0; i < 8; i++)
+  // Words 6 and 7 are the workgroup's x and y when the module has them.
+  for (u32 i = 0; i < 8; i++) {
+    const Id value = t.lane_probe_group && i >= 6
+                         ? t.m.CompositeExtract(t.t_u, t.lane_probe_group, i - 6)
+                         : t.Vg(first + i);
     t.m.EmitVoid(
         spv::Op::OpStore,
         {at(t.Add(t.U32(32), t.Add(t.Mul(slot, t.U32(32)), t.U32(i * 4)))),
-         t.Vg(first + i), static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
+         value, static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
+  }
   t.m.Branch(stored);
   t.m.OpenBlock(stored);
   t.m.Branch(done);

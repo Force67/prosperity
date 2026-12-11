@@ -38,7 +38,13 @@ DELTA_OPTION(bool,
              "DELTA_GPU_LANE_PROBE",
              false,
              "Log 8 VGPRs of every lane that reaches DELTA_GPU_CSVGPR_PC in "
-             "DELTA_GPU_CSVGPR_CS (from VGPR DELTA_GPU_CSVGPR)");
+             "DELTA_GPU_CSVGPR_CS (from VGPR DELTA_GPU_CSVGPR); words 6 and 7 "
+             "are the workgroup x and y");
+DELTA_OPTION(float,
+             kLaneProbeAfter,
+             "DELTA_GPU_LANE_PROBE_AFTER",
+             0.f,
+             "Seconds after the first probe readback before lanes are logged");
 
 constexpr u64 kBlocks = kDirectBlocks;
 constexpr u64 kFlatBlocks = gcn::kDirectFlatBlocks;
@@ -865,7 +871,10 @@ void SyncGuestDirect() {
     auto* probe = reinterpret_cast<volatile u32*>(g_direct.probe->mapped());
     const u32 lanes = probe[0];
     static u32 logged = 0;
-    if (lanes && logged < 2048) {
+    static const u64 start = base::TickClock::NowNs();
+    const bool late = double(base::TickClock::NowNs() - start) / 1e9 >=
+                      double(kLaneProbeAfter.get());
+    if (lanes && late && logged < 2048) {
       const u32 n = base::Min(lanes, gcn::kLaneProbeSlots);
       BASE_LOGI("laneprobe", "{} lanes", lanes);
       for (u32 i = 0; i < n && logged < 2048; i++, logged++) {
