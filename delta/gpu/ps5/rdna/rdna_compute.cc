@@ -779,7 +779,7 @@ bool TranslateCs(const Program& program,
                       base::Max(num_thread_z, 1u);
   // Two lanes per invocation instead of lock-stepping every wave of the
   // workgroup; GDS counters still want the lock-step exchange.
-  t.dual = kDualLanes && sc.wave_lockstep && threads > 64 &&
+  t.dual = kDualLanes && sc.wave_lockstep &&
            r.gds_binding < 0;
   if (t.dual) {
     sc.wave_lockstep = false;
