@@ -480,6 +480,9 @@ struct CsStats {
   base::Map<base::String, base::Pair<u64, u64>> reader_waits, reader_wbs,
       host_waits;
   base::HashMap<u64, CsGpuTime> gpu_times;
+  // GPU time of whole out-of-frame batches (copies and staging included) and
+  // of the dispatches inside them.
+  u64 batch_gpu_ns, batch_gpu_n, dispatch_gpu_ns;
   u64 in_hash_ns, in_detile_ns, in_rt_ns, in_copy_ns;
   u64 in_hash_n, in_rt_n, in_frame_bridge_n, in_wt_skips;
   u64 in_hash_bytes, wb_hash_bytes, wb_hash_ns;

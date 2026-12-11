@@ -212,6 +212,11 @@ void CsSyncReport(double frames) {
       g_cs_stats.submit_why[2] / frames, g_cs_stats.submit_why[3] / frames,
       g_cs_stats.submit_why[4] / frames, g_cs_stats.submit_why[5] / frames);
   BASE_LOGI("cssync", "{}", syncs.c_str());
+  BASE_LOGI("csgpu",
+            "out-of-frame batches: {:.1f}/frame, {:.1f} ms/frame GPU, of it "
+            "{:.1f} ms in dispatches",
+            g_cs_stats.batch_gpu_n / frames, g_cs_stats.batch_gpu_ns / frames / 1e6,
+            g_cs_stats.dispatch_gpu_ns / frames / 1e6);
   g_cs_stats = {};
 }
 

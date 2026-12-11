@@ -23,6 +23,9 @@
 #include "guest/session.h"
 #include "profile/profile.h"
 
+// Batch span timestamps; dispatch spans use the slots below, two each.
+constexpr u32 kBatchStampFirst = 256;
+
 namespace gpu::render::cs {
 
 
@@ -55,7 +58,7 @@ bool CsBatchInit() {
     constexpr bool kTimeline = false;
 #endif
     if ((kCsSyncReport || kTimeline) && Device().caps().timestamps)
-      b.timestamps = Device().CreateTimestampPool(256);
+      b.timestamps = Device().CreateTimestampPool(kBatchStampFirst + 2);
   }
   g_cs.list = g_cs.batches[0].list;
   return true;
@@ -130,7 +133,19 @@ void CsBatchFinalize(CsBatch& b) {
         auto& time = g_cs_stats.gpu_times[b.log[i].cs_addr];
         time.ns += elapsed_ns(i);
         ++time.count;
+        if (!b.in_frame)
+          g_cs_stats.dispatch_gpu_ns += elapsed_ns(i);
       }
+    }
+  }
+  if (b.timestamps && !b.in_frame && CsSyncReporting()) {
+    u64 span[2] = {};
+    if (Device().ReadTimestamps(b.timestamps, kBatchStampFirst, 2, span)) {
+      const rhi::Caps& caps = Device().caps();
+      const u64 mask = UINT64_MAX >> (64 - caps.timestamp_bits);
+      g_cs_stats.batch_gpu_ns +=
+          u64(((span[1] - span[0]) & mask) * caps.timestamp_period_ns);
+      g_cs_stats.batch_gpu_n++;
     }
   }
   g_cs.batch_done = base::Max(g_cs.batch_done, b.id);
@@ -198,15 +213,18 @@ void CsBatchBeginImpl() {
     EndRegion();
     g_cs.list = g_frame.list;
     if (g_cs.timestamps)
-      g_cs.list->ResetTimestamps(g_cs.timestamps, 0, 256);
+      g_cs.list->ResetTimestamps(g_cs.timestamps, 0, kBatchStampFirst);
     g_cs.list->Barrier(kAccessAll, kAccessAll);
     g_cs.batch_open = true;
     return;
   }
   g_cs.list = b.list;
   g_cs.list->Begin();
-  if (g_cs.timestamps)
-    g_cs.list->ResetTimestamps(g_cs.timestamps, 0, 256);
+  if (g_cs.timestamps) {
+    g_cs.list->ResetTimestamps(g_cs.timestamps, 0, kBatchStampFirst + 2);
+    if (CsSyncReporting())
+      g_cs.list->WriteTimestamp(g_cs.timestamps, kBatchStampFirst, true);
+  }
   if (Device().caps().debug_labels) {
     char label[48];
     std::snprintf(label, sizeof(label), "cs batch (frame %llu)",
@@ -259,6 +277,8 @@ bool CsBatchSubmit() {
     }
     b.submission = g_frame.slots[g_frame.slot_idx].submission;
   } else {
+    if (b.timestamps && CsSyncReporting())
+      g_cs.list->WriteTimestamp(b.timestamps, kBatchStampFirst + 1, false);
     g_cs.list->End();
     MirrorProtectBegin(g_cs.list);
     b.submission = Device().Submit(g_cs.list);
