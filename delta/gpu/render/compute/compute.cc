@@ -520,7 +520,35 @@ u64 TrimCleanCsRanges(const TrimRequest& request) {
   return released;
 }
 
+// Write-back snapshots of ranges that match guest memory: the next dispatch
+// that writes such a range takes a fresh one first, so an idle range does not
+// need to hold a second copy of itself.
+u64 TrimIdleShadows(const TrimRequest& request) {
+  const int idle_frames =
+      static_cast<int>(base::Max<u32>(request.min_idle_frames, 3));
+  base::Vector<base::Pair<int, u64>> idle;
+  for (const auto& [base, r] : g_cs.ranges)
+    if (r.shadow && r.shadow->in_vram() != request.spilled && !r.gpu_dirty &&
+        !r.truth && !r.image_staging && !r.rt_sourced && !r.pending_batch &&
+        !CsFrameReferenced(r) && r.last_used_frame + idle_frames <= g_frame.num)
+      idle.push_back({r.last_used_frame, base});
+  base::Sort(idle.begin(), idle.end(),
+             [](const auto& a, const auto& b) { return a.first < b.first; });
+  u64 released = 0;
+  for (const auto& [frame, base] : idle) {
+    if (released >= request.bytes)
+      break;
+    CsRange& r = g_cs.ranges.find(base)->second;
+    released += r.shadow->desc().size;
+    g_cs.frame_retired.push_back(r.shadow);
+    r.shadow = nullptr;
+    r.shadow_bytes = r.shadow_stamp = 0;
+  }
+  return released;
+}
+
 const VramTrimmer g_trim_free_list(Pool::kCompute, 0, TrimCsFreeList);
+const VramTrimmer g_trim_idle_shadows(Pool::kMirror, 30, TrimIdleShadows);
 const VramTrimmer g_trim_clean_ranges(Pool::kCompute, 40, TrimCleanCsRanges);
 
 }  // namespace
