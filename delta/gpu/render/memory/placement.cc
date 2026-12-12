@@ -318,6 +318,12 @@ void TrimToBudget() {
     g_promote_quiet = kTrimBackoffFrames;
   TrimRequest request =
       PlanTrim(limits, used, budget, held, spilled, pending);
+  // Past the whole budget with nothing idle for the usual frames: at a few
+  // frames a minute the next allocation would push the GPU over, so what has
+  // been idle two frames goes.
+  static bool starved = false;
+  if (request.hard && starved && budget && used > budget)
+    request.min_idle_frames = 2;
   bool swap = false;
   if (!request.bytes) {
     if (!SplitsMemory() || g_promote_quiet || pending)
@@ -375,6 +381,7 @@ void TrimToBudget() {
   }
   line[at < int(sizeof(line)) ? at : sizeof(line) - 1] = 0;
   g_trimmed[slot] = released;
+  starved = request.hard && !released;
   if (!released)
     g_trim_backoff = kTrimBackoffFrames;
   static u32 logged = 0;
