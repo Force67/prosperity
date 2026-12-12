@@ -12,6 +12,7 @@
 #include "gpu/ps5/compute_dispatch.h"
 #include "gpu/ps5/guest_address.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
+#include "gpu/ps5/rdna/rdna_resource.h"
 #include "gpu/render/compute/compute.h"
 #include "gpu/render/frame.h"
 #include "gpu/render/image/tiling.h"
@@ -1431,6 +1432,65 @@ TEST(RdnaComputeImage, GatherOffsetAndCompareUseFourDepthTaps) {
           << "compare " << func << " tap " << i;
     }
   }
+}
+
+TEST(RdnaComputeImageConversion, OnlyRawBlockViewsAllowTwoExtraMipLevels) {
+  u32 desc[8] = {0x04729400, 0xc4b00008, 0x000fc00f, 0x90580fac,
+                 0,          0x00700080, 0,          0};
+  EXPECT_FALSE(gpu::rdna::DecodeTImage(desc).valid);
+  EXPECT_TRUE(gpu::rdna::DecodeTImage(desc, false, true).valid);
+  desc[1] = 0xc3800008;  // RGBA8
+  EXPECT_FALSE(gpu::rdna::DecodeTImage(desc, false, true).valid);
+  desc[1] = 0xc4b00008;
+  desc[3] = 0x90590fac;
+  desc[5] = 0x00700090;
+  EXPECT_FALSE(gpu::rdna::DecodeTImage(desc, false, true).valid);
+}
+
+TEST(RdnaComputeImageConversion, CopiesFinalMipOfRawBlockView) {
+  auto& renderer = gpu::render::DefaultRenderer();
+  if (!gpu::render::Init(renderer))
+    GTEST_SKIP() << "A Vulkan device is required";
+  alignas(65536) static base::Array<u8, 131072> input{}, output{};
+  alignas(256) static base::Array<u32, 4096> code{};
+  gpu::gcn::TextureLayout32 blocks;
+  ASSERT_TRUE(gpu::gcn::BuildTextureLayout32(blocks, 64, 64, 64, 1, 9, 0x105,
+                                             false, 16));
+  ASSERT_LE(blocks.size, input.size());
+  const base::Array<u32, 4> block{0xdeadbeef, 5, 0x80000000, 0xffffffff};
+  ASSERT_TRUE(gpu::gcn::RetileTextureMip32(block.data(), input.data(), blocks,
+                                           8, 0));
+  gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(input.data()), input.size());
+  gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(output.data()), output.size());
+  const u32 shader[] = {0x7e040288, 0xf0041f08, 0x00000400,
+                        0xf0241f08, 0x00020400, 0xbf810000};
+  base::Copy(shader, shader + base::ArraySize(shader), code.begin());
+  gpu::rdna::NextProgramGeneration();
+  gpu::ps5::Regs regs;
+  const u64 pc = reinterpret_cast<u64>(code.data());
+  regs[gpu::ps5::mmCOMPUTE_PGM_LO] = pc >> 8;
+  regs[gpu::ps5::mmCOMPUTE_PGM_HI] = pc >> 40;
+  regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_X] = 1;
+  regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Y] = 1;
+  regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Z] = 1;
+  regs[gpu::ps5::mmCOMPUTE_PGM_RSRC2] = 16 << 1;
+  for (u32 view = 0; view < 2; ++view) {
+    const u32 ud = gpu::ps5::mmCOMPUTE_USER_DATA_0 + view * 8;
+    const u64 address =
+        reinterpret_cast<u64>(view ? output.data() : input.data());
+    regs[ud] = address >> 8;
+    regs[ud + 1] = ((address >> 40) & 255) | 0xc4b00000;
+    regs[ud + 2] = 0x000fc00f;
+    regs[ud + 3] = 0x90580fac;
+    regs[ud + 5] = 0x00700080;
+  }
+  const u32 dispatch[] = {1, 1, 1, 1};
+  gpu::ps5::DispatchCompute(renderer, regs, dispatch, 4);
+  ASSERT_TRUE(FlushCsWritesLanded(renderer));
+  base::Array<u32, 4> result{};
+  ASSERT_TRUE(gpu::gcn::DetileTextureMip32(output.data(), result.data(), blocks,
+                                           8, 0));
+  EXPECT_EQ(result, block);
 }
 
 TEST(RdnaComputeImageConversion, SrgbReadAndUnormMipWriteShareStorage) {

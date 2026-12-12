@@ -1519,7 +1519,7 @@ bool PlausibleVBuffer(const VBuffer& v) {
          v.num_records <= 0x100000;
 }
 
-TImage DecodeTImage(const u32* d, bool r128) {
+TImage DecodeTImage(const u32* d, bool r128, bool allow_block_view) {
   TImage t;
   const u32 descriptor_dwords = r128 ? 4 : 8;
   t.null_descriptor =
@@ -1592,6 +1592,10 @@ TImage DecodeTImage(const u32* d, bool r128) {
   u32 max_levels = 1;
   for (u32 extent = base::Max(t.width, t.height); extent > 1; extent >>= 1)
     max_levels++;
+  // Raw BC copies address 4x4 blocks but keep the pixel mip chain.
+  if (allow_block_view && (t.type == 9 || t.type == 13) && t.nfmt == 4 &&
+      (t.dfmt == 11 || t.dfmt == 14) && t.mip_levels <= max_levels + 2)
+    max_levels += 2;
   const bool valid_mips = t.base_mip <= last_level && last_level < max_levels &&
                           t.base_mip + t.view_mips <= t.mip_levels;
   const bool valid_word4 = r128 || !(d[4] & 0xe000c000u);

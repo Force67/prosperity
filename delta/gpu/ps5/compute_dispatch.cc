@@ -89,7 +89,8 @@ ResourceRange ResolveImageResource(u64 cs_addr,
       view[3] = (view[3] & ~0xf0000u) | (base_mip << 16);
     descriptor = view.data();
   }
-  const gcn::TImage t = rdna::DecodeTImage(descriptor);
+  const gcn::TImage t =
+      rdna::DecodeTImage(descriptor, false, /*allow_block_view=*/true);
   const bool r8 = t.dfmt == 1 && (t.nfmt == 0 || t.nfmt == 4);
   const bool rgba8 =
       t.dfmt == 10 && (t.nfmt == 0 || t.nfmt == 4 || t.nfmt == 5 ||

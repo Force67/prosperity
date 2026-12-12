@@ -220,7 +220,8 @@ ScalarReplayPlan PlanScalarReplay(const Program& program, bool wave32 = false);
 
 gpu::gcn::MimgBindingPlan RdnaPlanMimg(const Program& program);
 
-gpu::gcn::TImage DecodeTImage(const u32* dwords, bool r128 = false);
+gpu::gcn::TImage DecodeTImage(const u32* dwords, bool r128 = false,
+                             bool allow_block_view = false);
 
 struct VBuffer {
   u64 base = 0;
