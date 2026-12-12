@@ -21,6 +21,12 @@
 
 namespace {
 DELTA_OPTION(bool, kVkUnifiedLayouts, "DELTA_VK_UNIFIED_LAYOUTS", false);
+DELTA_OPTION(bool,
+             kVkFullBarriers,
+             "DELTA_VK_FULL_BARRIERS",
+             false,
+             "Every pipeline barrier waits for all commands and all memory: "
+             "tells a missing dependency from other GPU hangs");
 }  // namespace
 
 namespace gpu::render {
@@ -61,6 +67,7 @@ base::UniquePointer<rhi::Device> CreateBackendDevice(
       vo.sync_validation = options.sync_validation;
       vo.checkpoints = options.checkpoints;
       vo.unified_layouts = kVkUnifiedLayouts;
+      vo.full_barriers = kVkFullBarriers;
       vo.pipeline_stats = gpu::kPipelineStats;
       vo.vram_trace = gpu::kVramTrace;
       vo.describe_checkpoint = DescribeCheckpoint;

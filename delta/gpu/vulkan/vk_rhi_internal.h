@@ -398,6 +398,7 @@ class VulkanDevice final : public rhi::Device {
   u32 FindSystemMemoryType(u32 bits, VkMemoryPropertyFlags want) const;
   void NoteVramExhausted(const char* name, u64 bytes) const;
   VkPipelineStageFlags ShaderStages() const { return shader_stages_; }
+  bool full_barriers_ = false;
 
   NativeDevice native;
   VkCommandPool command_pool = VK_NULL_HANDLE;

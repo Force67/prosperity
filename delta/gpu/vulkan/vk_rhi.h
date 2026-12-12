@@ -18,6 +18,8 @@ struct VulkanOptions {
   bool sync_validation = false;
   bool checkpoints = false;
   bool unified_layouts = false;
+  // Every barrier covers all commands and all memory (diagnostic).
+  bool full_barriers = false;
   // Log the driver's statistics (registers, spills) for compute pipelines.
   bool pipeline_stats = false;
   // Log what grows this process's VRAM (NVML) outside its own allocations.

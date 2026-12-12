@@ -4691,12 +4691,18 @@ void EmitCfg(Translator& t, const Program& program, StageContext& sc) {
     t.m.SelectionMerge(selected);
     t.m.BranchConditional(is_leader, leader, selected);
     t.m.OpenBlock(leader);
-    const Id first = t.m.Load(t.t_u, t.XchgAt(t.U32(0)));
+    // A barrier waits only for the waves still running: a wave that has
+    // ended does not hold the others back.
+    Id lowest = t.U32(kExit);
+    for (u32 wave = 0; wave < t.xchg_lanes; wave += 64)
+      lowest = t.UMin(lowest, t.m.Load(t.t_u, t.XchgAt(t.U32(wave))));
     Id all_equal = t.True(), pending = t.U32(kExit);
     for (u32 wave = 0; wave < t.xchg_lanes; wave += 64) {
       const Id pc = t.m.Load(t.t_u, t.XchgAt(t.U32(wave)));
-      all_equal = t.m.Emit(spv::Op::OpLogicalAnd, t.t_bool,
-                           {all_equal, t.Eq(pc, first)});
+      all_equal = t.m.Emit(
+          spv::Op::OpLogicalAnd, t.t_bool,
+          {all_equal, t.m.Emit(spv::Op::OpLogicalOr, t.t_bool,
+                               {t.Eq(pc, lowest), t.Eq(pc, t.U32(kExit))})});
       Id runnable = t.Ult(pc, t.U32(kExit));
       for (const Inst& inst : program) {
         if (inst.enc == Enc::kSopp && inst.opcode == 0x0a)
@@ -4708,7 +4714,7 @@ void EmitCfg(Translator& t, const Program& program, StageContext& sc) {
       pending = t.SelectB(runnable, t.UMin(pending, pc), pending);
     }
     const Id choice = t.XchgAt(t.U32(2 * t.xchg_lanes));
-    t.m.Store(choice, t.SelectB(all_equal, first, pending));
+    t.m.Store(choice, t.SelectB(all_equal, lowest, pending));
     t.m.Branch(selected);
     t.m.OpenBlock(selected);
     t.Barrier();

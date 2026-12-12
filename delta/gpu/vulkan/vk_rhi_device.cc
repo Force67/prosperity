@@ -1233,6 +1233,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   }
   caps_.memory_export = get_memory_fd != nullptr;
   vram_trace_ = options.vram_trace;
+  full_barriers_ = options.full_barriers;
   describe_checkpoint_ = options.describe_checkpoint;
   // Without the extension, an exported dma-buf is mapped over the address
   // instead (Mesa drivers; NVIDIA's exports cannot be mapped).
