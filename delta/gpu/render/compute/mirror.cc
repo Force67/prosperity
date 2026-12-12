@@ -1993,6 +1993,60 @@ DELTA_OPTION(bool, kIndirectZeroBase, "DELTA_GPU_INDIRECT_ZERO_BASE", true);
 // vertexOffset and firstInstance into VertexIndex and InstanceIndex, so a
 // shader indexing by instance id would read another element. Draw from a
 // copy of the arguments with those fields zeroed.
+DELTA_OPTION(bool,
+             kIndirectDrawGuard,
+             "DELTA_GPU_INDIRECT_DRAW_GUARD",
+             true,
+             "Skip an indirect draw whose GPU-read vertex or instance counts "
+             "are out of range instead of letting it run for minutes");
+
+struct DrawArgsGuard {
+  rhi::BindGroupLayout* set = nullptr;
+  rhi::PipelineLayout* layout = nullptr;
+  rhi::Pipeline* pipeline = nullptr;
+  bool tried = false;
+} g_draw_guard;
+const guest::SessionReset reset_draw_guard([] { g_draw_guard = {}; });
+
+// The guest's counts reach the GPU unchecked; a garbage count makes one draw
+// run for minutes with the shader cores idle. Zero its instance count.
+bool GuardDrawArgs(rhi::CommandList* list, u64 slot) {
+  auto& g = g_draw_guard;
+  if (!g.tried) {
+    g.tried = true;
+    const auto code = gcn::BuildDrawArgsGuardShader();
+    rhi::BindGroupLayoutDesc desc;
+    desc.bindings = {{0, rhi::BindingType::kStorageBuffer, rhi::kStageCompute}};
+    desc.push = true;
+    g.set = Device().CreateBindGroupLayout(desc);
+    rhi::PipelineLayoutDesc layout;
+    layout.groups = {g.set};
+    layout.push_constant_bytes = 16;
+    layout.push_constant_stages = rhi::kStageCompute;
+    g.layout = g.set ? Device().CreatePipelineLayout(layout) : nullptr;
+    rhi::ComputePipelineDesc pipeline;
+    pipeline.layout = g.layout;
+    pipeline.code = rhi::Code(code);
+    g.pipeline = g.layout && !code.empty()
+                     ? Device().CreateComputePipeline(pipeline)
+                     : nullptr;
+  }
+  if (!g.pipeline)
+    return false;
+  rhi::BindingWrite write;
+  write.buffer = g_cs.indirect_ring;
+  write.range = g_cs.indirect_ring->desc().size;
+  const u32 params[] = {u32(slot / 4), 1u << 26, 1u << 20, 1u << 28};
+  list->Barrier(rhi::kAccessCopyWrite,
+                rhi::kAccessComputeRead | rhi::kAccessComputeWrite);
+  list->SetPipeline(g.pipeline);
+  list->PushBindGroup(0, g.set, &write, 1);
+  list->SetPushConstants(0, sizeof(params), params);
+  list->Dispatch(1, 1, 1);
+  list->Barrier(rhi::kAccessComputeWrite, rhi::kAccessIndirectRead);
+  return true;
+}
+
 rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
                                rhi::Buffer* args,
                                u64 args_offset,
@@ -2000,7 +2054,9 @@ rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
                                bool vertex_attrs,
                                u64* offset) {
   const bool offset_only = gcn::g_draw_parameters && vertex_attrs;
-  if (!kIndirectZeroBase || (gcn::g_draw_parameters && !offset_only))
+  const bool zero =
+      kIndirectZeroBase && (!gcn::g_draw_parameters || offset_only);
+  if (!zero && !kIndirectDrawGuard)
     return args;
   u64 slot;
   if (!IndirectRingSlot(&slot))
@@ -2009,9 +2065,11 @@ rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
   list->Barrier(rhi::kAccessAllWrite, rhi::kAccessCopyRead);
   list->CopyBuffer(g_cs.indirect_ring, slot, args, args_offset, bytes);
   list->Barrier(rhi::kAccessCopyWrite, rhi::kAccessCopyWrite);
-  list->FillBuffer(g_cs.indirect_ring, slot + (indexed ? 12 : 8),
-                   offset_only ? 4 : 8, 0);
-  list->Barrier(rhi::kAccessCopyWrite, rhi::kAccessIndirectRead);
+  if (zero)
+    list->FillBuffer(g_cs.indirect_ring, slot + (indexed ? 12 : 8),
+                     offset_only ? 4 : 8, 0);
+  if (!kIndirectDrawGuard || !GuardDrawArgs(list, slot))
+    list->Barrier(rhi::kAccessCopyWrite, rhi::kAccessIndirectRead);
   *offset = slot;
   return g_cs.indirect_ring;
 }

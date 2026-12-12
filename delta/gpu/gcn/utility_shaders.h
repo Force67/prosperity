@@ -22,6 +22,9 @@ base::Vector<u32> BuildImageTilingShader();
 
 base::Vector<u32> BuildMeshIndirectShader();
 base::Vector<u32> BuildDispatchArgsShader();
+// Zeroes the instance count of an indirect draw whose vertex/index count,
+// instance count or their product exceeds the push-constant limits.
+base::Vector<u32> BuildDrawArgsGuardShader();
 
 enum class IndexConversionMode { kDirect, kIndirect, kIndirectStrided };
 constexpr u32 kIndexConversionGroups = 2048;

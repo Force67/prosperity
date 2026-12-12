@@ -150,4 +150,62 @@ base::Vector<u32> BuildDispatchArgsShader() {
   return result;
 }
 
+base::Vector<u32> BuildDrawArgsGuardShader() {
+  using namespace spirv;
+  using spv::Op;
+  using spv::StorageClass;
+  Module m;
+  const Id u = m.TypeInt(), b = m.TypeBool();
+  const Id array = m.TypeRuntimeArray(u);
+  m.Decorate(array, spv::Decoration::ArrayStride, {4});
+  const Id block = m.TypeStruct({array});
+  m.Decorate(block, spv::Decoration::Block);
+  m.MemberDecorate(block, 0, spv::Decoration::Offset, {0});
+  const Id args = m.Variable(m.TypePointer(StorageClass::StorageBuffer, block),
+                             StorageClass::StorageBuffer);
+  m.Decorate(args, spv::Decoration::DescriptorSet, {0});
+  m.Decorate(args, spv::Decoration::Binding, {0});
+  const Id params = m.TypeStruct({u, u, u, u});
+  m.Decorate(params, spv::Decoration::Block);
+  for (u32 i = 0; i < 4; ++i)
+    m.MemberDecorate(params, i, spv::Decoration::Offset, {i * 4});
+  const Id push = m.Variable(m.TypePointer(StorageClass::PushConstant, params),
+                             StorageClass::PushConstant);
+  const Id fn = m.BeginFunction(m.TypeVoid(), m.TypeFunction(m.TypeVoid()));
+  const auto c = [&](u32 v) { return m.ConstU32(v); };
+  const auto param = [&](u32 i) {
+    return m.Load(u, m.AccessChain(m.TypePointer(StorageClass::PushConstant, u),
+                                   push, {c(i)}));
+  };
+  const auto at = [&](Id index) {
+    return m.AccessChain(m.TypePointer(StorageClass::StorageBuffer, u), args,
+                         {c(0), index});
+  };
+  const Id first = param(0);
+  const Id count = m.Load(u, at(first));
+  const Id instance_at = m.Emit(Op::OpIAdd, u, {first, c(1)});
+  const Id instances = m.Load(u, at(instance_at));
+  const Id divisor = m.Emit(
+      Op::OpSelect, u, {m.Emit(Op::OpIEqual, b, {instances, c(0)}), c(1),
+                        instances});
+  Id valid = m.Emit(Op::OpULessThanEqual, b, {count, param(1)});
+  valid = m.Emit(Op::OpLogicalAnd, b,
+                 {valid, m.Emit(Op::OpULessThanEqual, b, {instances, param(2)})});
+  valid = m.Emit(
+      Op::OpLogicalAnd, b,
+      {valid, m.Emit(Op::OpULessThanEqual, b,
+                     {count, m.Emit(Op::OpUDiv, u, {param(3), divisor})})});
+  m.Store(at(instance_at),
+          m.Emit(Op::OpSelect, u, {valid, instances, c(0)}));
+  m.ReturnVoid();
+  m.EndFunction();
+  m.EntryPoint(spv::ExecutionModel::GLCompute, fn, "main", {});
+  m.ExecMode(fn, spv::ExecutionMode::LocalSize, {1, 1, 1});
+  base::Vector<u32> result;
+  base::String error;
+  if (!Finalize(m.Assemble(), &result, &error))
+    BASE_LOGE("gpu", "draw argument guard shader: {}", error.c_str());
+  return result;
+}
+
 }  // namespace gpu::gcn
