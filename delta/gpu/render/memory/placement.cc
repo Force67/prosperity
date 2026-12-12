@@ -34,6 +34,13 @@ DELTA_OPTION(u32,
              "buffers and images go to system memory. 0 for an eighth of "
              "VRAM, 1 to 5 GiB");
 
+DELTA_OPTION(u32,
+             kSpillCapMb,
+             "DELTA_GPU_SPILL_CAP_MB",
+             8192,
+             "The most system RAM resources meant for VRAM may hold; past it "
+             "the ones idle a few frames are released. 0 for no cap");
+
 constexpr double kMiB = 1024.0 * 1024.0;
 
 struct Trimmer {
@@ -230,12 +237,52 @@ bool TakePromotion(u64 bytes) {
   return true;
 }
 
+namespace {
+
+// The driver enforces no budget on system RAM, so spilled resources can grow
+// until the host runs out. Past the cap the idle ones go.
+void TrimSpilledToCap(rhi::Device& device) {
+  static u64 trimmed[kTrimWindow];
+  static u32 tick = 0;
+  const u32 slot = tick++ % kTrimWindow;
+  trimmed[slot] = 0;
+  u64 held = 0;
+  for (u32 i = 0; i < static_cast<u32>(Pool::kCount); i++)
+    held += device.SpilledHeld(i);
+  for (u64 bytes : trimmed)
+    held -= base::Min(held, bytes);
+  const u64 cap = u64(kSpillCapMb) << 20;
+  if (!cap || held <= cap)
+    return;
+  TrimRequest request;
+  request.min_idle_frames = 3;
+  request.hard = true;
+  request.spilled = true;
+  const u64 need = held - cap;
+  const TrimmerList& trimmers = Trimmers();
+  u64 released = 0;
+  for (u32 i = 0; i < trimmers.count && released < need; i++) {
+    request.bytes = need - released;
+    released += trimmers.list[i].trim(request);
+  }
+  trimmed[slot] = released;
+  static u32 logged = 0;
+  if (logged++ < 32 || logged % 256 == 0)
+    BASE_LOGI("gpumem",
+              "{:.0f} MiB in system RAM past the {} MiB cap: released "
+              "{:.0f} MiB idle 3+ frames",
+              need / kMiB, u32(kSpillCapMb), released / kMiB);
+}
+
+}  // namespace
+
 void TrimToBudget() {
   rhi::Device& device = Device();
   g_promote_room.store(0);
   g_promote_left.store(0);
   if (!device.caps().memory_accounting)
     return;
+  TrimSpilledToCap(device);
   const u32 slot = g_trim_tick++ % kTrimWindow;
   g_trimmed[slot] = 0;
   u64 pending = 0;
