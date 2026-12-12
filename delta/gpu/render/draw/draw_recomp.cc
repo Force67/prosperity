@@ -737,6 +737,16 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
               d.prim_type, d.index_data ? d.index_count : d.vertex_count);
   bool indexed = d.index_data != nullptr;
   u32 draw_count = indexed ? d.index_count : d.vertex_count;
+  // No real frame draws this many elements; such a count is garbage and would
+  // keep the GPU in one draw for minutes.
+  if (!d.indirect_args &&
+      u64(draw_count) * base::Max(d.instance_count, 1u) > (u64(1) << 28)) {
+    static int shown = 0;
+    if (shown++ < 8)
+      BASE_LOGW("draw", "skipped a draw of {} elements x {} instances",
+                draw_count, d.instance_count);
+    return Decline(kNoRecomp);
+  }
   if (kDrawTrace && draw_count >= 300) {
     static int n = 0;
     if (n++ < 40)
