@@ -81,7 +81,7 @@ bool PrepareDispatchArgs(rhi::CommandList* list,
                         base::Max(divisor[2], 1u),
                         1u << 24,
                         0xffffu,
-                        1u << 24};
+                        1u << 20};
   list->Barrier(rhi::kAccessAllWrite,
                 rhi::kAccessComputeRead | rhi::kAccessComputeWrite);
   list->SetPipeline(d.pipeline);

@@ -904,6 +904,9 @@ void PublishPacket(void (*handle)(const u32*, u32),
 
 constexpr u32 kMaxIndirectGroupsX = 1u << 24;
 constexpr u32 kMaxIndirectGroupsYZ = 0xFFFF;
+// No real frame launches a million workgroups in one dispatch; more means the
+// arguments were never produced, and running them stalls the queue.
+constexpr u64 kMaxIndirectGroups = 1u << 20;
 
 void HandleDispatchIndirect(render::Renderer& renderer,
                             const u32* body,
@@ -927,7 +930,7 @@ void HandleDispatchIndirect(render::Renderer& renderer,
   const auto impossible = [a] {
     return a[0] > kMaxIndirectGroupsX || a[1] > kMaxIndirectGroupsYZ ||
            a[2] > kMaxIndirectGroupsYZ ||
-           u64{a[0]} * a[1] * a[2] > kMaxIndirectGroupsX;
+           u64{a[0]} * a[1] * a[2] > kMaxIndirectGroups;
   };
   bool settled = render::GuestBytesSettled(args, 12);
   if (!settled && (kSettleIndirect || impossible()) &&
@@ -953,7 +956,7 @@ void HandleDispatchIndirect(render::Renderer& renderer,
   const u32 groups[4] = {a[0], a[1], a[2], count >= 2 ? body[count - 1] : 5};
   if (groups[0] > kMaxIndirectGroupsX || groups[1] > kMaxIndirectGroupsYZ ||
       groups[2] > kMaxIndirectGroupsYZ ||
-      u64{groups[0]} * groups[1] * groups[2] > kMaxIndirectGroupsX) {
+      u64{groups[0]} * groups[1] * groups[2] > kMaxIndirectGroups) {
     static u32 reported = 0;
     if (reported++ < 16)
       BASE_LOGW("agc",
