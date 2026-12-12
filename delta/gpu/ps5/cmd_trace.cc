@@ -29,7 +29,6 @@
 #include "gpu/ps4/pm4.h"
 #include "gpu/ps5/guest_address.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
-#include "gpu/gcn/spirv/translator.h"
 #include "hash/fnv.h"
 #include "gpu/gcn/translate_options.h"
 
@@ -584,13 +583,13 @@ void TraceRecompileDone(bool ok) {
     BASE_LOGI("agc", "DL recompile done ok={}", ok);
 }
 
-void TraceRecompileFailed(u64 vs_addr, u64 ps_addr) {
+void TraceRecompileFailed(u64 vs_addr, u64 ps_addr, const char* reason) {
   static base::HashSet<u64> reported;
   static const guest::SessionReset reset_reported(
       [] { guest::ResetResource(reported); });
   if (reported.size() < 256 && reported.insert(vs_addr ^ (ps_addr << 1)).second) {
     BASE_LOGI("agc", "recompile FAILED vs={:#x} ps={:#x}, draw dropped: {}",
-              vs_addr, ps_addr, gpu::gcn::UnsupportedOps().c_str());
+              vs_addr, ps_addr, reason);
     if (kGpuDrawcensus) {
       WriteShaderFile(vs_addr);
       WriteShaderFile(ps_addr);
@@ -975,13 +974,16 @@ void TraceCsUnsupported(u64 cs_addr,
   if (reported.insert(cs_addr).second && CsReport())
     BASE_LOGI("csgpu",
               "unsupported CS @{:#x} groups=[{} {} {}] tg=[{} {} {}] usgpr={} "
-              "-- binding zero-filled",
+              "-- dispatch skipped",
               cs_addr, groups[0], groups[1], groups[2], threads[0], threads[1],
               threads[2], user_sgpr);
 }
 
 void TraceCsUnresolved(u64 cs_addr, const gcn::CsResource& res, u32 ud_dwords) {
-  if (CsReport())
+  static base::HashSet<u64> reported;
+  static const guest::SessionReset reset_reported(
+      [] { guest::ResetResource(reported); });
+  if (reported.size() < 256 && reported.insert(cs_addr).second)
     BASE_LOGI(
         "csgpu",
         "CS @{:#x} bind={} kind={} s{} pc={:#x} has no resolved descriptor "

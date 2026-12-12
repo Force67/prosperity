@@ -12,6 +12,7 @@
 
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/spirv/spv_post.h"
+#include "gpu/gcn/spirv/translator.h"
 #include "gpu/gpu_perf.h"
 #include "gpu/ps5/cmd_trace.h"
 #include "gpu/ps5/rdna/rdna_compute.h"
@@ -251,7 +252,8 @@ const gcn::Recompiled& GetGraphicsShader(const GraphicsShaderState& state) {
           .first->second;
   TraceRecompileDone(rc.ok);
   if (!rc.ok)
-    TraceRecompileFailed(state.vs_addr, state.ps_addr);
+    TraceRecompileFailed(state.vs_addr, state.ps_addr,
+                         gcn::UnsupportedOps().c_str());
   return rc;
 }
 

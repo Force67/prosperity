@@ -79,7 +79,7 @@ void TraceRenderTarget(const Regs& regs,
 
 void TraceRecompile(u64 vs_addr, u64 ps_addr, u32 ps_input_ena);
 void TraceRecompileDone(bool ok);
-void TraceRecompileFailed(u64 vs_addr, u64 ps_addr);
+void TraceRecompileFailed(u64 vs_addr, u64 ps_addr, const char* reason);
 
 void TraceAttrPlan(size_t attrs,
                    u32 vs_user_sgprs,
