@@ -22,6 +22,8 @@
 #include "gpu/tests/rhi_conformance_spv.h"
 #include "memory_debug/memory_debug.h"
 
+extern "C" void prosperity_gpu_end_of_pipe() {}
+
 namespace {
 
 using namespace gpu::rhi;
@@ -183,7 +185,7 @@ class RhiConformance : public ::testing::TestWithParam<Backend> {
 };
 
 #if defined(DELTA_MEMORY_DEBUG)
-TEST_P(RhiConformance, MemoryBucketsBalanceResourcesAndRetainImageBacking) {
+TEST_P(RhiConformance, MemoryBucketsReleaseEmptyImageBlocks) {
   if (GetParam() != Backend::kVulkan)
     GTEST_SKIP() << "Allocation buckets currently cover Vulkan";
   using memory_debug::Bucket;
@@ -219,7 +221,7 @@ TEST_P(RhiConformance, MemoryBucketsBalanceResourcesAndRetainImageBacking) {
   EXPECT_EQ(freed.buckets[index(Bucket::kUpload)].backing,
             before.buckets[index(Bucket::kUpload)].backing);
   EXPECT_EQ(freed.buckets[index(Bucket::kImagePool)].backing,
-            allocated.buckets[index(Bucket::kImagePool)].backing);
+            before.buckets[index(Bucket::kImagePool)].backing);
 }
 #endif
 
@@ -228,6 +230,7 @@ TEST_P(RhiConformance, PoolUsageBalancesResources) {
     GTEST_SKIP() << "pool counts currently cover Vulkan";
   constexpr u8 kPool = 3;
   const MemoryUsage before = device_->PoolUsage(kPool);
+  const MemoryUsage pool_zero = device_->PoolUsage(0);
   const u64 held = device_->VramHeld();
   TextureDesc td;
   td.format = Format::kRGBA8Unorm;
@@ -246,7 +249,10 @@ TEST_P(RhiConformance, PoolUsageBalancesResources) {
   const u64 grown =
       allocated.vram + allocated.system - before.vram - before.system;
   EXPECT_GE(grown, bd.size + u64(kW) * kH * 4);
-  EXPECT_EQ(device_->VramHeld() - held, allocated.vram - before.vram);
+  // Vulkan charges the free space in image blocks to pool zero.
+  EXPECT_EQ(device_->VramHeld() - held, allocated.vram - before.vram +
+                                            device_->PoolUsage(0).vram -
+                                            pool_zero.vram);
   device_->Destroy(buffer);
   device_->Destroy(texture);
   const MemoryUsage freed = device_->PoolUsage(kPool);
