@@ -695,8 +695,54 @@ void ResolveComputeTexture(const DrawInfo::DrawTex& t,
   *state = rhi::TextureState::kShaderRead;
 }
 
+DELTA_OPTION(const char*,
+             kCsResLog,
+             "DELTA_GPU_CS_RES_LOG",
+             nullptr,
+             "<cs addr hex>:<binding>: log the first 4 and dwords 75..76 of "
+             "that binding's guest bytes (after settling pending GPU writes) "
+             "at each dispatch of the shader, with the range's dirty state");
+
+void LogWatchedResource(Renderer& renderer, const ComputeInfo& ci) {
+  static u64 cs = 0;
+  static u32 binding = ~0u;
+  static bool parsed = false;
+  if (!parsed) {
+    parsed = true;
+    const char* spec = kCsResLog;
+    char* end = nullptr;
+    cs = std::strtoull(spec, &end, 16);
+    if (end && *end == ':')
+      binding = static_cast<u32>(std::strtoul(end + 1, nullptr, 0));
+  }
+  if (ci.cs_addr != cs)
+    return;
+  static int shown = 0;
+  for (u32 i = 0; i < ci.num_res; i++) {
+    const auto& r = ci.res[i];
+    if (r.binding != binding || shown >= 20000)
+      continue;
+    const u64 bytes = base::Min<u64>(r.size, 0x140);
+    const auto it = g_cs.ranges.find(r.base);
+    const bool dirty = it != g_cs.ranges.end() && it->second.gpu_dirty;
+    if (!FlushCsWritesRange(renderer, r.base, bytes, "res-log") ||
+        !gpu::IsReadableRange(r.base, bytes))
+      continue;
+    const u32* w = reinterpret_cast<const u32*>(r.base);
+    shown++;
+    BASE_LOGI("csres",
+              "cs {:#x} groups={}x{}x{} b{} {:#x}+{:#x} dirty={} "
+              "[{:#x} {:#x} {:#x} {:#x}] [75]={:#x} [76]={:#x}",
+              ci.cs_addr, ci.groups[0], ci.groups[1], ci.groups[2], binding,
+              r.base, r.size, (int)dirty, w[0], w[1], w[2], w[3],
+              bytes > 0x130 ? w[75] : 0, bytes > 0x134 ? w[76] : 0);
+  }
+}
+
 bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
   rhi::write_journal::SetContext(g_frame.num, ci.cs_addr);
+  if (kCsResLog)
+    LogWatchedResource(renderer, ci);
   DELTA_ZONE("gpu.cs_dispatch");
   BumpTextureEpoch();
   WidenMipChains(ci);
