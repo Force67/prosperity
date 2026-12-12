@@ -750,9 +750,10 @@ bool GatherDrawBuffer(u64 base,
     frame = g_frame.num;
     latest.clear();
     const u64 have = arena.buffer ? arena.buffer->desc().size : 0;
-    if (arena.wanted > have && have < kArenaCap) {
+    const u64 wanted = base::Max(arena.wanted, padded_bytes);
+    if (wanted > have && have < kArenaCap) {
       u64 size = kArenaMin;
-      while (size < arena.wanted && size < kArenaCap)
+      while (size < wanted && size < kArenaCap)
         size *= 2;
       if (arena.buffer)
         Device().Destroy(arena.buffer);
