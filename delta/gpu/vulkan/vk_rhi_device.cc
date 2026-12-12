@@ -1044,6 +1044,8 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   }
   VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+  // Capturing statistics makes the driver compile pipelines again instead of
+  // taking them from its cache, seconds each for large shaders.
   const bool pipeline_stats =
       options.pipeline_stats &&
       want_ext(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
@@ -2384,14 +2386,18 @@ rhi::Pipeline* VulkanDevice::CreateGraphicsPipeline(
   pi.pColorBlendState = &cb;
   pi.pDynamicState = &dy;
   pi.layout = layout->layout;
+  if (get_executable_statistics)
+    pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
   auto pipeline = base::MakeUnique<VulkanPipeline>();
   pipeline->layout = layout;
   pipeline->bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
   VkResult r = VK_ERROR_UNKNOWN;
   const u64 started = NowNs();
+  u64 vram_before = 0;
   if (ok) {
     ScopeNs t(&g_stats.ns_pipe_build);
     const PipeTraceScope trace("graphics");
+    vram_before = vram_trace_ ? NvmlProcessUsage(true) : 0;
     r = vkCreateGraphicsPipelines(dev, native.pipeline_cache, 1, &pi, nullptr,
                                   &pipeline->pipeline);
     g_stats.pipe_build_n++;
@@ -2402,7 +2408,16 @@ rhi::Pipeline* VulkanDevice::CreateGraphicsPipeline(
     BASE_LOGI("gpuvk", "graphics pipeline failed: {}", (int)r);
     return nullptr;
   }
-  TraceUntrackedVram("graphics pipeline", 0);
+  if (vram_trace_) {
+    const u64 id = hash::Fnv1a64(desc.vertex.words, desc.vertex.count * 4);
+    const char* what = desc.mesh ? "mesh pipeline" : "graphics pipeline";
+    TraceVramGrowth(what, vram_before, id);
+    TraceUntrackedVram(what, id);
+  }
+  if (get_executable_statistics)
+    ReadPipelineStats(pipeline->pipeline,
+                     hash::Fnv1a64(desc.vertex.words, desc.vertex.count * 4),
+                     desc.vertex.count);
   last_pipeline_build_ns_ = NowNs();
   SaveAfterSlowBuild(started);
   if (desc.name)
@@ -2438,8 +2453,10 @@ rhi::Pipeline* VulkanDevice::CreateComputePipeline(
   pipeline->bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
   const u64 started = NowNs();
   VkResult r;
+  u64 vram_before = 0;
   {
     const PipeTraceScope trace("compute");
+    vram_before = vram_trace_ ? NvmlProcessUsage(true) : 0;
     r = vkCreateComputePipelines(native.device, native.pipeline_cache, 1, &ci,
                                  nullptr, &pipeline->pipeline);
   }
@@ -2448,9 +2465,11 @@ rhi::Pipeline* VulkanDevice::CreateComputePipeline(
     BASE_LOGI("gpuvk", "compute pipeline failed: {}", (int)r);
     return nullptr;
   }
+  TraceVramGrowth("compute pipeline", vram_before,
+                  hash::Fnv1a64(desc.code.words, desc.code.count * 4));
   TraceUntrackedVram("compute pipeline", desc.code.count);
   if (get_executable_statistics)
-    LogPipelineStats(pipeline->pipeline,
+    ReadPipelineStats(pipeline->pipeline,
                      hash::Fnv1a64(desc.code.words, desc.code.count * 4),
                      desc.code.count);
   last_pipeline_build_ns_ = NowNs();
@@ -2855,6 +2874,15 @@ bool VulkanDevice::VramFits(u64 bytes) const {
   return !fits_budget_ || used + bytes + limits_.vram_headroom <= fits_budget_;
 }
 
+void VulkanDevice::TraceVramGrowth(const char* what, u64 before, u64 id) {
+  if (!vram_trace_)
+    return;
+  const u64 after = NvmlProcessUsage(true);
+  if (after >= before + (16ull << 20))
+    BASE_LOGI("vramtrace", "{} {:016x} grew process VRAM by {} MiB", what,
+              (unsigned long long)id, (after - before) >> 20);
+}
+
 void VulkanDevice::TraceUntrackedVram(const char* what, u64 detail) {
   if (!vram_trace_)
     return;
@@ -2869,49 +2897,62 @@ void VulkanDevice::TraceUntrackedVram(const char* what, u64 detail) {
   untracked_seen_ = untracked;
 }
 
-void VulkanDevice::LogPipelineStats(VkPipeline pipeline,
+void VulkanDevice::ReadPipelineStats(VkPipeline pipeline,
                                     u64 code_hash,
                                     u64 code_words) {
   VkPipelineInfoKHR info{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
   info.pipeline = pipeline;
-  VkPipelineExecutablePropertiesKHR props{
-      VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR};
-  u32 n = 1;
-  if (get_executable_properties(native.device, &info, &n, &props) < 0 || !n)
+  VkPipelineExecutablePropertiesKHR props[4];
+  for (auto& p : props)
+    p = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR};
+  u32 n = 4;
+  if (get_executable_properties(native.device, &info, &n, props) < 0)
     return;
-  VkPipelineExecutableInfoKHR exe{
-      VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
-  exe.pipeline = pipeline;
-  u32 count = 0;
-  get_executable_statistics(native.device, &exe, &count, nullptr);
-  base::Vector<VkPipelineExecutableStatisticKHR> stats(count);
-  for (auto& s : stats)
-    s = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR};
-  if (get_executable_statistics(native.device, &exe, &count, stats.data()) < 0)
-    return;
-  base::String line;
-  for (u32 i = 0; i < count; i++) {
-    const auto& s = stats[i];
-    switch (s.format) {
-      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
-        base::FormatTo(line, " {}={}", s.name, (u32)s.value.b32);
-        break;
-      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
-        base::FormatTo(line, " {}={}", s.name, (long long)s.value.i64);
-        break;
-      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
-        base::FormatTo(line, " {}={}", s.name,
-                       (unsigned long long)s.value.u64);
-        break;
-      case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
-        base::FormatTo(line, " {}={:.2f}", s.name, s.value.f64);
-        break;
-      default:
-        break;
+  u64 local = 0;
+  for (u32 e = 0; e < n; e++) {
+    VkPipelineExecutableInfoKHR exe{
+        VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+    exe.pipeline = pipeline;
+    exe.executableIndex = e;
+    u32 count = 0;
+    get_executable_statistics(native.device, &exe, &count, nullptr);
+    base::Vector<VkPipelineExecutableStatisticKHR> stats(count);
+    for (auto& s : stats)
+      s = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR};
+    if (get_executable_statistics(native.device, &exe, &count, stats.data()) <
+        0)
+      continue;
+    for (const auto& s : stats)
+      if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR &&
+          !std::strcmp(s.name, "Local Memory Size"))
+        // The driver sets bit 36; the low word is the bytes per thread.
+        local = base::Max<u64>(local, s.value.u64 & 0xFFFFFFFF);
+    base::String line;
+    for (u32 i = 0; i < count; i++) {
+      const auto& s = stats[i];
+      switch (s.format) {
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+          base::FormatTo(line, " {}={}", s.name, (u32)s.value.b32);
+          break;
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+          base::FormatTo(line, " {}={}", s.name, (long long)s.value.i64);
+          break;
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+          base::FormatTo(line, " {}={}", s.name,
+                         (unsigned long long)s.value.u64);
+          break;
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+          base::FormatTo(line, " {}={:.2f}", s.name, s.value.f64);
+          break;
+        default:
+          break;
+      }
     }
+    BASE_LOGI("pipestats", "{} {:016x} {} words:{}", props[e].name,
+              (unsigned long long)code_hash, (unsigned long long)code_words,
+              line.c_str());
   }
-  BASE_LOGI("pipestats", "compute {:016x} {} words:{}", (unsigned long long)code_hash,
-            (unsigned long long)code_words, line.c_str());
+  ChargeLocalMemory(local, "spills and arrays");
 }
 
 void VulkanDevice::NoteLocalMemory(const rhi::ShaderCode& code) {
@@ -2925,15 +2966,21 @@ void VulkanDevice::NoteLocalMemory(const rhi::ShaderCode& code) {
               "invocation, largest '{}'",
               (unsigned long long)hash::Fnv1a64(code.words, code.count * 4),
               (unsigned long long)code.count, bytes, largest);
+  ChargeLocalMemory(bytes, largest);
+}
+
+void VulkanDevice::ChargeLocalMemory(u64 bytes, const char* what) {
+  if (!resident_threads_)
+    return;
   base::LockGuard<base::Mutex> lock(local_mutex_);
   if (bytes <= local_bytes_)
     return;
   local_bytes_ = bytes;
   ChargeTo(local_charge_, true, bytes * resident_threads_);
   BASE_LOGI("gpuvk",
-            "shader with {} bytes of private arrays per invocation (largest "
-            "'{}'): the driver reserves ~{} MiB of VRAM for it",
-            bytes, largest, (bytes * resident_threads_) >> 20);
+            "shader with {} bytes of local memory per invocation ({}): the "
+            "driver reserves ~{} MiB of VRAM for it",
+            bytes, what, (bytes * resident_threads_) >> 20);
 }
 
 void VulkanDevice::ChargeTo(rhi::MemoryCharge& charge, bool vram, u64 bytes) {

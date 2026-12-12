@@ -357,8 +357,15 @@ class VulkanDevice final : public rhi::Device {
   // Transient descriptor pools shared by every command list.
   VkDescriptorPool TakeDescriptorPool();
   void ReturnDescriptorPools(base::Vector<VkDescriptorPool>& pools);
-  void LogPipelineStats(VkPipeline pipeline, u64 code_hash, u64 code_words);
+  // Logs the pipeline's statistics and charges its local memory (register
+  // spills included) as the driver reports it.
+  void ReadPipelineStats(VkPipeline pipeline, u64 code_hash, u64 code_words);
+  // The driver reserves the largest local memory of any pipeline for every
+  // resident thread.
+  void ChargeLocalMemory(u64 bytes, const char* what);
   void TraceUntrackedVram(const char* what, u64 detail);
+  // Logs what one call grew this process's VRAM by, with DELTA_GPU_VRAM_TRACE.
+  void TraceVramGrowth(const char* what, u64 before, u64 id);
   void (*describe_checkpoint_)(u64 marker) = nullptr;
   bool vram_trace_ = false;
   u64 untracked_seen_ = 0;

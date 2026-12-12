@@ -4930,6 +4930,13 @@ Recompiled Recompile(const GfxShaderInputs& in) {
               (unsigned long)reinterpret_cast<uintptr_t>(ps_code),
               (unsigned long long)hash::Fnv1a64(fs_spirv.data(),
                                                 fs_spirv.size() * 4));
+  if (ngg && (gpu::kPipelineStats || gpu::kVramTrace))
+    BASE_LOGI("pipestats",
+              "mesh {:#x}: {} threads, {} vertices, {} primitives, {} "
+              "params, {} shared bytes",
+              (unsigned long)reinterpret_cast<uintptr_t>(vs_code),
+              r.mesh_threads, r.mesh_vertices, r.mesh_primitives,
+              r.num_params, r.mesh_shared_bytes);
   if (ngg)
     r.mesh_spirv = base::move(vs_spirv);
   else
