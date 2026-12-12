@@ -5,6 +5,7 @@
 
 #include "base/containers/array.h"
 #include "base/containers/vector.h"
+#include "base/option.h"
 #include "base/threading/thread.h"
 #include "gpu/ps4/pm4.h"
 #include "gpu/ps5/cmd_processor.h"
@@ -282,6 +283,31 @@ TEST(AgcQueue,
   EXPECT_EQ(g_dispatch_groups, (base::Vector<base::Array<u32, 3>>{{1, 1, 1}}));
   EXPECT_EQ(g_dispatch_arguments,
             (base::Vector<u64>{reinterpret_cast<u64>(args.data())}));
+}
+
+TEST(AgcQueue, SettledIndirectDispatchChecksCompletedCounts) {
+  base::OptionBase* settle = nullptr;
+  base::OptionBase::VisitAll([&](const base::OptionBase* option) {
+    if (std::strcmp(option->name(), "DELTA_GPU_SETTLE_INDIRECT") == 0)
+      settle = const_cast<base::OptionBase*>(option);
+  });
+  ASSERT_NE(settle, nullptr);
+  ASSERT_TRUE(settle->SetFromString("1"));
+  g_gpu_dispatch_args = true;
+  g_dispatch_groups.clear();
+  base::Array<u32, 3> args{};
+  Words w;
+  Packet(w, 0x16, {Lo(args.data()), Hi(args.data()), 5});
+  for (const auto& groups : {base::Array<u32, 3>{3, 2, 1},
+                             base::Array<u32, 3>{0, 0, 1}}) {
+    g_pending_address = reinterpret_cast<u64>(args.data());
+    g_pending_groups = groups;
+    EXPECT_EQ(Submit(w, 113), w.size());
+    EXPECT_EQ(g_pending_address, 0u);
+  }
+  g_gpu_dispatch_args = false;
+  settle->Reset();
+  EXPECT_EQ(g_dispatch_groups, (base::Vector<base::Array<u32, 3>>{{3, 2, 1}}));
 }
 
 TEST(AgcQueue, FailedArgumentWritebackDoesNotDispatchStaleDimensions) {

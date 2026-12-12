@@ -70,8 +70,8 @@ DELTA_OPTION(bool,
              kSettleIndirect,
              "DELTA_GPU_SETTLE_INDIRECT",
              false,
-             "Wait for pending GPU writes to indirect dispatch args and check "
-             "them on the CPU (the GPU conversion pass bounds them otherwise)");
+             "Read completed indirect dispatch counts on the CPU to reject "
+             "empty launches before compiling their pipelines");
 DELTA_OPTION(bool,
              kRingStallDump,
              "DELTA_AGC_RINGSTALL_DUMP",
@@ -933,7 +933,7 @@ void HandleDispatchIndirect(render::Renderer& renderer,
            u64{a[0]} * a[1] * a[2] > kMaxIndirectGroups;
   };
   bool settled = render::GuestBytesSettled(args, 12);
-  if (!settled && (kSettleIndirect || impossible()) &&
+  if (!settled && !kSettleIndirect && impossible() &&
       render::FlushCsWritesRange(renderer, args, 12, "indirect-cs"))
     settled = true;
   if (settled && impossible()) {
@@ -946,7 +946,8 @@ void HandleDispatchIndirect(render::Renderer& renderer,
                 a[2]);
     return;
   }
-  if (starts_at_zero && (render::CanDispatchIndirect(args) || !settled)) {
+  if (!kSettleIndirect && starts_at_zero &&
+      (render::CanDispatchIndirect(args) || !settled)) {
     const u32 placeholder[4] = {1, 1, 1, initiator};
     DispatchCompute(renderer, g_queue->regs, placeholder, 4, args);
     return;
@@ -1167,7 +1168,9 @@ void PrefetchWalk(Regs& regs, const u32* p, u32 words, u32 depth) {
         PrefetchDispatch(regs, count >= 4 ? body[3] : 5);
         break;
       case 0x16:
-        PrefetchDispatch(regs, count >= 2 ? body[count - 1] : 5);
+        // The CPU path can reject empty launches before compiling a pipeline.
+        if (!kSettleIndirect)
+          PrefetchDispatch(regs, count >= 2 ? body[count - 1] : 5);
         break;
       default:
         break;
