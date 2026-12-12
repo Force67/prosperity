@@ -1914,6 +1914,16 @@ void RdnaEmitInstBody(Translator& t, const Inst& inst, StageContext& sc) {
     gpu::gcn::WarnUnsupported("dpp8.rdna", inst.opcode, w, w1);
     return;
   }
+  if (inst.enc == Enc::kSop1 && inst.opcode == 0x04 && (w & 0xff) >= 235 &&
+      (w & 0xff) <= 238) {
+    // S_MOV_B64 of SHARED_BASE/LIMIT or PRIVATE_BASE/LIMIT. Use the GFX9+
+    // KFD apertures above the guest's 48-bit global address space.
+    const u32 field = (w & 0xff) - 235;
+    const u32 dst = (w >> 16) & 127;
+    t.SetSdst(dst, 0, t.U32((field & 1) ? ~0u : 0));
+    t.SetSdst(dst, 1, t.U32((1 + (field >> 1)) << 16));
+    return;
+  }
   if (!dpp_src0 && UsesUnsupportedRdnaSource(inst)) {
     gpu::gcn::WarnUnsupported("source.special.rdna", inst.opcode, w, w1);
     return;

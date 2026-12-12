@@ -263,6 +263,21 @@ TEST_F(RdnaGlobal, ManyMovrelsIndexTheVgprArray) {
   EXPECT_EQ(dest[1], 101u);
 }
 
+TEST_F(RdnaGlobal, SharedAndPrivateAperturesAreOutsideGlobalMemory) {
+  auto& dest = PageForDispatch();
+  Mov(0, 0);
+  for (u32 i = 0; i < 4; ++i) {
+    program_.push_back(0xbe840400 | (235 + i));
+    program_.insert(program_.end(), {0x7e020204, 0x7e040205});
+    Global(0x1d, 0, 1, 2, i * 8);
+  }
+  Run(0, reinterpret_cast<u64>(dest.data()));
+  for (u32 i = 0; i < 4; ++i) {
+    EXPECT_EQ(dest[2 * i], (i & 1) ? ~0u : 0);
+    EXPECT_EQ(dest[2 * i + 1], i < 2 ? 0x10000u : 0x20000u);
+  }
+}
+
 TEST_F(RdnaGlobal, EmptyInputBufferDoesNotDiscardOtherWrites) {
   auto& source = PageForDispatch();
   auto& dest = PageForDispatch();
