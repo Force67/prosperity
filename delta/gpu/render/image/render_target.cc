@@ -1006,16 +1006,27 @@ void NoteExpandedHtile(u64 base) {
 
 void ResolveHtileClear(DepthTarget& dt, u64 base, float depth_clear) {
   dt.htile_clear_pending = false;
+  const auto cleared = [](u32 word) {
+    const u32 zmask = word & 0xF;
+    return zmask == 0 || zmask == 13;
+  };
   u32 code = dt.htile_clear_code;
+  bool clear = cleared(code);
   if (!dt.htile_code_known) {
-    render::FlushCsWritesRange(render::DefaultRenderer(), dt.htile_base, 4,
-                               "htile");
-    if (!gpu::IsReadableRange(dt.htile_base, 4))
+    // Written by a shader (a HiZ re-summary, say): a clear only when every
+    // 8x8 tile's HTILE word says so, not just the first tile's.
+    const u64 bytes = u64((dt.w + 7) / 8) * ((dt.h + 7) / 8) *
+                      base::Max(1u, dt.layers) * 4;
+    render::FlushCsWritesRange(render::DefaultRenderer(), dt.htile_base,
+                               bytes, "htile");
+    if (!gpu::IsReadableRange(dt.htile_base, bytes))
       return;
-    std::memcpy(&code, reinterpret_cast<const void*>(dt.htile_base), 4);
+    const u32* words = reinterpret_cast<const u32*>(dt.htile_base);
+    code = words[0];
+    clear = true;
+    for (u64 i = 0; i < bytes / 4 && clear; i++)
+      clear = cleared(words[i]);
   }
-  const u32 zmask = code & 0xF;
-  const bool clear = zmask == 0 || zmask == 13;
   if (clear) {
     dt.clear_pending = true;
     dt.clear_value = depth_clear;
