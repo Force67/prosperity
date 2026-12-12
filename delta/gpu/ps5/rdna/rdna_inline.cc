@@ -145,12 +145,11 @@ class Inliner {
     }
     // A user-data register still holds its dispatch value at a block start
     // only if nothing earlier in program order, or inside a loop, wrote it.
-    // Inside a callee nothing is known to hold user data.
-    bool clobbered[128] = {};
+    // Calls share SGPRs with the caller, including all earlier clobbers.
     const auto clobber = [&](const Inst& inst) {
       for (const ScalarWrites::Range& range : PossibleScalarWrites(inst).range)
         for (u32 k = 0; k < range.count && range.first + k < 128; k++)
-          clobbered[range.first + k] = true;
+          clobbered_[range.first + k] = true;
     };
     for (const Inst& inst : fn)
       if (IsRelativeBranch(inst) && BranchTarget(inst) <= inst.pc)
@@ -160,7 +159,7 @@ class Inliner {
     u32 source[128];
     const auto reset = [&] {
       for (u32 s = 0; s < 128; s++)
-        source[s] = depth || clobbered[s] ? kNone : UserIndex(s);
+        source[s] = clobbered_[s] ? kNone : UserIndex(s);
     };
     reset();
 
@@ -191,12 +190,10 @@ class Inliner {
         out_->sources.push_back(hi);
         const u64 target = user_data_[lo] | u64{user_data_[hi]} << 32;
         detail_ = target;
+        clobber(inst);
         Program callee;
         if (!DecodeCallee(target, callee) || !Expand(callee, depth + 1))
           return false;
-        const u32 link = (inst.raw[0] >> 16) & 0x7f;
-        if (link + 1 < 128)
-          clobbered[link] = clobbered[link + 1] = true;
         reset();
         continue;
       }
@@ -261,6 +258,7 @@ class Inliner {
   }
 
   const u32* user_data_;
+  bool clobbered_[128] = {};
   u32 user_count_;
   u32 user_base_;
   bool Fail(const char* why) {
