@@ -1,4 +1,5 @@
 /* PS4Delta: checked guest-address reads and writes for runtime compute. */
+#include "base/algorithm.h"
 #include "base/containers/vector.h"
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/spirv/translator.h"
@@ -792,6 +793,10 @@ void CsGuestStoreMasked(Translator& t,
 }
 
 namespace {
+constexpr std::initializer_list<u32> kLinearFormats = {
+    5, 18, 20, 21, 27, 28, 60, 61, 62, 63, 69, 70, 75, 76};
+constexpr std::initializer_list<u32> kLinearTypes = {8, 9, 12, 13};
+
 struct LinearImage {
   Translator& t;
   u32 sgpr;
@@ -808,12 +813,22 @@ struct LinearImage {
 };
 }  // namespace
 
+bool CsLinearImageEligible(const u32* d) {
+  const u32 type = d[3] >> 28;
+  const auto contains = [](std::initializer_list<u32> values, u32 v) {
+    return base::Find(values.begin(), values.end(), v) != values.end();
+  };
+  return contains(kLinearFormats, (d[1] >> 20) & 511) &&
+         contains(kLinearTypes, type) && !(d[3] & 0x1fff000) &&
+         !(d[5] & 0xf0) && !(d[4] & 0xe000c000) &&
+         (type < 12 || ((d[4] >> 16) & 8191) <= (d[4] & 8191));
+}
+
 Id CsLinearImageEligible(Translator& t, const Inst& inst) {
   LinearImage im{t, ((inst.raw[1] >> 16) & 31) * 4};
   const Id format = im.Field(1, 20, 511), type = im.Field(3, 28, 15);
-  Id valid =
-      im.Any(format, {5, 18, 20, 21, 27, 28, 60, 61, 62, 63, 69, 70, 75, 76});
-  valid = t.LAnd(valid, im.Any(type, {8, 9, 12, 13}));
+  Id valid = im.Any(format, kLinearFormats);
+  valid = t.LAnd(valid, im.Any(type, kLinearTypes));
   valid = t.LAnd(valid, t.IsZero(im.Field(3, 12, 0x1fff)));
   valid = t.LAnd(valid, t.IsZero(im.Field(5, 4, 15)));
   valid = t.LAnd(valid, t.IsZero(t.And(t.Sg(im.sgpr + 4), t.U32(0xe000c000))));

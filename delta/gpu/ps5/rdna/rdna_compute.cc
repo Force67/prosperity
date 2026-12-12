@@ -472,7 +472,10 @@ bool PlanResources(const Program& program,
   for (u32 binding : image_candidates) {
     auto& image = r.resources[binding];
     image.base_mip_only = !staged_images.count(binding);
-    image.runtime_image = has_runtime && image.base_mip_only;
+    // Only linear images can use guest addresses. A pinned format means
+    // the dispatch has chosen the staged layout for this binding.
+    image.runtime_image =
+        has_runtime && image.base_mip_only && !sc.staged_formats.count(binding);
   }
   if (base::AnyOf(r.resources.begin(), r.resources.end(),
                   [](const CsResource& res) {
@@ -769,20 +772,19 @@ bool TranslateCs(const Program& program,
       r.resources.empty())
     return false;
   r.native_candidates = NativeImageCandidates(program, r, sc.cs_bind);
-  if (plan_only)
-    return true;
-  u64 native = native_mask & r.native_candidates;
   gpu::gcn::MimgBindingPlan image_plan;
-  if (native) {
+  if (r.native_candidates && (plan_only || native_mask)) {
     image_plan = RdnaPlanMimg(program);
     // Too many images to bind natively: every image goes through staging.
     if (image_plan.binding_srsrc.size() > StageContext::kMaxPsSamplers) {
       gpu::gcn::NoteApproximated("cs.sampler-count-staged",
                                  image_plan.binding_srsrc.size());
-      native = 0;
-      image_plan = {};
+      r.native_candidates = 0;
     }
   }
+  if (plan_only)
+    return true;
+  const u64 native = native_mask & r.native_candidates;
   if (native) {
     sc.mimg_plan = &image_plan;
     sc.tex_binding_base = gpu::gcn::kCsTexBindingBase;
@@ -794,7 +796,7 @@ bool TranslateCs(const Program& program,
     for (const Inst& inst : program) {
       const auto it = sc.cs_bind.find(inst.pc);
       if (inst.enc != Enc::kMimg || it == sc.cs_bind.end() ||
-          !((native >> it->second) & 1))
+          it->second >= 64 || !((native >> it->second) & 1))
         continue;
       sc.cs_native.insert(it->second);
       const u32 b = image_plan.binding_by_pc[inst.pc];

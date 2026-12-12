@@ -493,6 +493,26 @@ TEST(RdnaSpirv, ComputeKernelCanReachPast64KiB) {
   EXPECT_EQ(plan.resources[0].use_pc, tail);
 }
 
+TEST(RdnaSpirv, TooManyNativeImagesSelectsStagingDuringPlanning) {
+  alignas(256) static u32 code[16384];
+  u32 pc = 0;
+  for (u32 count : {1u, 129u}) {
+    while (pc < count * 4) {
+      code[pc++] = 0xf40c0501;  // s_load_dwordx8 s[20:27], s[2:3], offset
+      code[pc] = 0xfa000000 | (pc / 4) * 32;
+      ++pc;
+      code[pc++] = 0xf0000108;  // image_load v3, v[0:1], s[20:27]
+      code[pc++] = 0x00050300;
+    }
+    code[pc] = kEndPgm;
+    gpu::rdna::NextProgramGeneration();
+    const auto plan = gpu::rdna::RecompileCompute(
+        {.cs_code = code, .user_sgpr = 4, .plan_only = true});
+    ASSERT_TRUE(plan.ok);
+    EXPECT_EQ(plan.native_candidates != 0, count == 1);
+  }
+}
+
 TEST(RdnaSpirv, NoColorExportDoesNotSynthesizeWhiteOutput) {
   const u32 user_data[32] = {};
   const u32 vs[4096] = {kEndPgm};

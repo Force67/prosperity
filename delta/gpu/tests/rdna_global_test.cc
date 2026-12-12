@@ -10,6 +10,7 @@
 #include "base/containers/pair.h"
 #include "base/containers/vector.h"
 #include "base/math/value_bounds.h"
+#include "gpu/gcn/gcn_detile.h"
 #include "gpu/guest_memory.h"
 #include "gpu/ps5/compute_dispatch.h"
 #include "gpu/ps5/guest_address.h"
@@ -108,6 +109,39 @@ class RdnaGlobal : public testing::Test {
     ASSERT_TRUE(FlushCsWritesLanded(gpu::render::DefaultRenderer()));
   }
 };
+
+TEST_F(RdnaGlobal, TiledImageLoadWithGlobalStore) {
+  auto& dest = PageForDispatch();
+  auto& src = PageForDispatch();
+  gpu::gcn::TextureLayout32 layout;
+  ASSERT_TRUE(gpu::gcn::BuildTextureLayout32(layout, 64, 64, 64, 1, 1, 0x11b,
+                                             false, 4));
+  ASSERT_LE(layout.size, sizeof(src));
+  Page linear{};
+  constexpr u32 pixel = 7 * 64 + 13;
+  linear[pixel] = 0x3f123456;
+  ASSERT_TRUE(
+      gpu::gcn::RetileTextureMip32(linear.data(), src.data(), layout, 0, 0));
+  ASSERT_NE(src[pixel], linear[pixel]);
+
+  const u64 address = reinterpret_cast<u64>(src.data());
+  user_sgprs_ = 12;
+  user_data_[4] = address >> 8;
+  user_data_[5] = ((address >> 40) & 255) | (22 << 20) | (3u << 30);
+  user_data_[6] = (63 << 14) | 15;
+  user_data_[7] = 0x91b00204;
+  Mov(0, 13);
+  Mov(1, 7);
+  program_.insert(program_.end(), {0xf0000108, 0x00010300});  // image_load
+  // The same tiled data through a second binding with an explicit mip.
+  Mov(2, 0);
+  program_.insert(program_.end(), {0xbe840304, 0xf0040108, 0x00010400});
+  Mov(0, 0);
+  Global(0x1d, 0, 3, 2);
+  Run(address, reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], linear[pixel]);
+  EXPECT_EQ(dest[1], linear[pixel]);
+}
 
 TEST_F(RdnaGlobal, InactiveLaneCannotOverwriteSharedMemory) {
   auto& dest = PageForDispatch();

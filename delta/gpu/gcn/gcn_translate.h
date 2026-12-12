@@ -228,6 +228,8 @@ constexpr u32 kStagedPacked11 = 1u << 15;
 
 constexpr u32 kUnknownStoreExtent = ~0u;
 
+bool CsLinearImageEligible(const u32* descriptor);
+
 struct CsResource {
   u32 base_sgpr = 0;
   u32 use_pc = 0;

@@ -233,28 +233,31 @@ u32 AllocatedVgprs(u32 rsrc1, bool wave32) {
   return base::Min(((rsrc1 & 0x3F) + 1) * (wave32 ? 8u : 4u), 256u);
 }
 
-const u32* ResolveUniformImageTable(
+bool ResolveUniformImageTable(
     const gcn::CsResource& resource,
     const base::HashMap<u32, rdna::BufferResource>& resolved,
-    base::Array<u32, 8>& descriptor) {
+    rdna::BufferResource& image) {
   const auto table = resolved.find(resource.image_table_pc);
   if (table == resolved.end() || !table->second.descriptor_valid)
-    return nullptr;
+    return false;
   const auto buffer = rdna::DecodeVBuffer(table->second.descriptor);
-  if (buffer.stride != sizeof(descriptor) || !buffer.num_records ||
+  if (buffer.stride != sizeof(image.descriptor) || !buffer.num_records ||
       buffer.num_records > 2048)
-    return nullptr;
+    return false;
   const u64 size = static_cast<u64>(buffer.stride) * buffer.num_records;
   if (!gpu::IsReadableRangeCached(buffer.base, size))
-    return nullptr;
+    return false;
   if (gcn::g_flush_guest_range)
     gcn::g_flush_guest_range(buffer.base, size);
   const auto* first = reinterpret_cast<const u32*>(buffer.base);
   for (u32 record = 1; record < buffer.num_records; record++)
-    if (std::memcmp(first, first + record * 8, sizeof(descriptor)))
-      return nullptr;
-  std::memcpy(descriptor.data(), first, sizeof(descriptor));
-  return descriptor.data();
+    if (std::memcmp(first, first + record * 8, sizeof(image.descriptor)))
+      return false;
+  std::memcpy(image.descriptor, first, sizeof(image.descriptor));
+  image.descriptor_valid = true;
+  image.descriptor_dwords = 8;
+  image.base = rdna::DecodeTImage(image.descriptor).base;
+  return true;
 }
 
 }  // namespace
@@ -365,13 +368,27 @@ CsVariant ChooseVariant(const ComputeShaderState& shader,
   if (!plan.ok)
     return v;
   for (const gcn::CsResource& r : plan.resources) {
-    const auto it = v.resolved.find(r.use_pc);
-    if (r.kind == 1 && !r.runtime_image && r.binding < 0x10000 &&
-        !(r.binding < 64 && ((v.native >> r.binding) & 1)) &&
-        it != v.resolved.end() && it->second.descriptor_valid &&
-        it->second.descriptor_dwords >= 8)
-      v.formats.push_back(r.binding << 16 |
-                          ((it->second.descriptor[1] >> 20) & 0x3FF));
+    if (r.kind != 1 || r.binding >= 0x10000)
+      continue;
+    auto it = v.resolved.find(r.use_pc);
+    if (it == v.resolved.end() || !it->second.descriptor_valid ||
+        it->second.descriptor_dwords < 8) {
+      rdna::BufferResource image;
+      if (r.image_table_pc != ~0u &&
+          ResolveUniformImageTable(r, v.resolved, image)) {
+        v.resolved[r.use_pc] = image;
+        it = v.resolved.find(r.use_pc);
+      } else {
+        continue;
+      }
+    }
+    if (r.binding < 64 && ((v.native >> r.binding) & 1))
+      continue;
+    const u32* desc = it->second.descriptor;
+    if (r.runtime_image &&
+        (!rdna::DecodeTImage(desc).valid || gcn::CsLinearImageEligible(desc)))
+      continue;
+    v.formats.push_back(r.binding << 16 | ((desc[1] >> 20) & 0x3FF));
   }
   // A buffer V# the CPU replay could not resolve (one per workgroup, loaded
   // through a table) is read on the GPU instead of skipping the dispatch.
@@ -579,7 +596,7 @@ void DispatchCompute(render::Renderer& renderer,
     render::ComputeInfo::Tex& tex = ci.tex[ci.num_tex++];
     tex.binding = static_cast<u32>(rc.textures[i]);
     TexFromImage(images[i], tex.tex);
-    tex.tex.is_3d = (rc.textures_3d >> i) & 1;
+    tex.tex.is_3d = i < 64 && ((rc.textures_3d >> i) & 1);
   }
 
   ci.cs_addr = cs_addr;
@@ -654,7 +671,6 @@ void DispatchCompute(render::Renderer& renderer,
         sampled || r.direct ||
         (r.binding < 64 && ((runtime_mask >> r.binding) & 1));
     const u32* desc = nullptr;
-    base::Array<u32, 8> table_descriptor;
     if (unbound) {
     } else if (const auto it = resolved.find(r.use_pc);
                it != resolved.end() && it->second.descriptor_valid &&
@@ -666,9 +682,7 @@ void DispatchCompute(render::Renderer& renderer,
       // The guest map resolves shader-computed addresses and tracks stores
       // even when scalar replay cannot seed a buffer window.
       unbound = true;
-    } else if (r.image_table_pc == ~0u ||
-               !(desc =
-                     ResolveUniformImageTable(r, resolved, table_descriptor))) {
+    } else {
       TraceCsUnresolved(cs_addr, r, ud_dwords);
       return;
     }
