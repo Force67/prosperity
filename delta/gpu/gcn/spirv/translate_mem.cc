@@ -720,6 +720,11 @@ void WriteFormatted(Translator& t,
   t.m.OpenBlock(done);
 }
 
+Id FormattedEnd(Translator& t, const BufferFormat& f, Id byte_off, u32 i) {
+  return t.Add(byte_off,
+               t.SelectB(f.packed, t.U32(4), t.Mul(f.bytes, t.U32(i + 1))));
+}
+
 void StoreFormattedComponent(Translator& t,
                              StageContext& sc,
                              u32 binding,
@@ -728,6 +733,38 @@ void StoreFormattedComponent(Translator& t,
                              u32 i,
                              Id value) {
   const FormattedStore st = FormatStoreValue(t, f, byte_off, i, value);
+  if (sc.cs_runtime_resources.count(binding)) {
+    const Id wide = t.m.TypeInt(64, false);
+    const auto widen = [&](Id v) {
+      return t.m.Emit(spv::Op::OpUConvert, wide, {v});
+    };
+    const u32 sgpr = sc.cs_runtime_resources.at(binding).second;
+    const Id stride = t.And(t.Shr(t.Sg(sgpr + 1), t.U32(16)), t.U32(0x3fff));
+    const Id bytes =
+        t.m.Emit(spv::Op::OpIMul, wide,
+                 {widen(t.UMax(stride, t.U32(1))), widen(t.Sg(sgpr + 2))});
+    const Id end = FormattedEnd(t, f, byte_off, i);
+    const Id valid = t.LAnd(
+        t.Ult(byte_off, end),
+        t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool, {widen(end), bytes}));
+    const Id write = t.m.NewBlock(), done = t.m.NewBlock();
+    const Id keep = t.LAnd(st.keep, valid);
+    t.m.SelectionMerge(done);
+    t.m.BranchConditional(keep, write, done);
+    t.m.OpenBlock(write);
+    const Id mask =
+        t.SelectB(st.whole, t.U32(~0u),
+                  t.Shl(t.Sub(t.Shl(t.U32(1), st.bits), t.U32(1)), st.shift));
+    const Id address =
+        t.m.Emit(spv::Op::OpIAdd, wide,
+                 {CsGuestBase(t, sc, binding), widen(t.Shl(st.idx, t.U32(2)))});
+    CsGuestStoreMasked(t, sc, address,
+                       t.SelectB(st.whole, st.raw, t.Shl(st.raw, st.shift)),
+                       mask);
+    t.m.Branch(done);
+    t.m.OpenBlock(done);
+    return;
+  }
   if (!CsBindingValid(sc, binding))
     return;
   CsStoreInBounds(t, sc, binding, st.idx, [&] {
@@ -3290,7 +3327,7 @@ bool EmitDirectLoad(Translator& t, const Inst& inst, StageContext& sc) {
 
 void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
   const u32 w = inst.raw[0], w1 = inst.raw[1];
-  const u32 op = (w >> 18) & 0x7F, inst_offset = w & 0xFFF;
+  const u32 op = inst.opcode, inst_offset = w & 0xFFF;
   if (MubufCacheOp(op)) {
     EmitBufferCacheInvalidate(t);
     return;
@@ -3412,11 +3449,6 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
   const bool d16_format =
       t.rdna_sources && (op == 0x26 || op == 0x27 || (op >= 0x80 && op <= 0x87));
   if (d16_format) {
-    if (sc.cs_runtime_resources.count(binding)) {
-      WarnUnsupported("mubuf.runtime-d16", op, w, w1);
-      sc.cs_unsupported = true;
-      return;
-    }
     const BufferFormat f = DecodeBufferDescriptor(t, sc, t.Sg(srsrc + 3));
     const bool high = op == 0x26 || op == 0x27;
     const u32 count = high ? 1 : (op & 3) + 1;
@@ -3433,20 +3465,24 @@ void EmitCsMubuf(Translator& t, const Inst& inst, StageContext& sc) {
                        t.m.Bitcast(t.t_u, fv));
     };
     if (op == 0x26 || (op >= 0x80 && op <= 0x83)) {
-      const auto load_word = [&](Id idx) {
-        return CsSsboLoad(t, sc, binding, idx);
+      const auto load_half = [&](u32 i) {
+        const auto load_word = [&](Id idx) {
+          if (sc.cs_runtime_resources.count(binding))
+            return CsGuestLoad(t, sc, binding, idx,
+                               FormattedEnd(t, f, byte_off, i));
+          return CsSsboLoad(t, sc, binding, idx);
+        };
+        return to_half(FormattedComponentWith(t, f, load_word, byte_off, i));
       };
       for (u32 i = 0; i < count; i += 2) {
-        Id packed =
-            to_half(FormattedComponentWith(t, f, load_word, byte_off, i));
+        Id packed = load_half(i);
         if (i + 1 < count)
-          packed = t.Or(packed,
-                        t.Shl(to_half(FormattedComponentWith(
-                                  t, f, load_word, byte_off, i + 1)),
-                              t.U32(16)));
-        if (high)
+          packed = t.Or(packed, t.Shl(load_half(i + 1), t.U32(16)));
+        else if (high)
           packed = t.Or(t.And(t.Vg(vdata), t.U32(0xffff)),
                         t.Shl(packed, t.U32(16)));
+        else
+          packed = t.Or(t.And(t.Vg(vdata + i / 2), t.U32(0xffff0000)), packed);
         t.SetVg(vdata + i / 2, packed);
       }
     } else {
@@ -3584,30 +3620,6 @@ void EmitCsMtbuf(Translator& t, const Inst& inst, StageContext& sc) {
     const Id dword_idx = t.Shr(byte_off, t.U32(2));
     for (u32 i = 0; i < n; i++)
       CsSsboStore(t, sc, binding, t.Add(dword_idx, t.U32(i)), t.Vg(vdata + i));
-  } else if (sc.cs_runtime_resources.count(binding)) {
-    // Guest memory reached through the address map: whole dwords go through
-    // the checked store, partial ones through a masked compare-exchange.
-    const Id u64 = t.m.TypeInt(64, false);
-    for (u32 i = 0; i < n; i++) {
-      const FormattedStore st =
-          FormatStoreValue(t, f, byte_off, i, t.Vg(vdata + i));
-      const Id write = t.m.NewBlock(), done = t.m.NewBlock();
-      t.m.SelectionMerge(done);
-      t.m.BranchConditional(st.keep, write, done);
-      t.m.OpenBlock(write);
-      const Id mask = t.SelectB(
-          st.whole, t.U32(~0u),
-          t.Shl(t.Sub(t.Shl(t.U32(1), st.bits), t.U32(1)), st.shift));
-      const Id address = t.m.Emit(
-          spv::Op::OpIAdd, u64,
-          {CsGuestBase(t, sc, binding),
-           t.m.Emit(spv::Op::OpUConvert, u64, {t.Shl(st.idx, t.U32(2))})});
-      CsGuestStoreMasked(t, sc, address,
-                         t.SelectB(st.whole, st.raw, t.Shl(st.raw, st.shift)),
-                         mask);
-      t.m.Branch(done);
-      t.m.OpenBlock(done);
-    }
   } else {
     for (u32 i = 0; i < n; i++)
       StoreFormattedComponent(t, sc, binding, f, byte_off, i, t.Vg(vdata + i));

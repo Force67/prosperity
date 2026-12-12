@@ -278,6 +278,43 @@ TEST_F(RdnaGlobal, SharedAndPrivateAperturesAreOutsideGlobalMemory) {
   }
 }
 
+TEST_F(RdnaGlobal, RuntimeD16LoadsAndStoresPreserveOtherHalf) {
+  auto& page = PageForDispatch();
+  const u64 address = reinterpret_cast<u64>(page.data());
+  page[16] = 0x12345678;
+  page[17] = 0xaaaa9abc;
+  user_sgprs_ = 12;
+  for (u32 s : {4u, 8u}) {
+    const u64 base = address + (s == 4 ? 64 : 128);
+    user_data_[s] = base;
+    user_data_[s + 1] = (base >> 32) | (2u << 16);
+    user_data_[s + 2] = 3;
+    user_data_[s + 3] = 11 << 12 | 0x204;
+  }
+  Mov(0, 0);
+  Mov(1, 1);
+  Mov(2, 2);
+  Mov(4, 3);
+  program_.insert(program_.end(),
+                  {
+                      0xe0982000,
+                      0x80010302,  // buffer_load_format_d16_hi_x v3, v2
+                      0xe2002000,
+                      0x80010301,  // buffer_load_format_d16_x v3, v1
+                      0xe2102000,
+                      0x80020300,  // buffer_store_format_d16_x v3, v0
+                      0xe09c2000,
+                      0x80020302,  // buffer_store_format_d16_hi_x v3, v2
+                      0xe2102000,
+                      0x80020304,  // out of bounds
+                  });
+  Global(0x1c, 0, 3, 2);
+  Run(address, address);
+  EXPECT_EQ(page[0], 0x9abc1234);
+  EXPECT_EQ(page[32], 0xa5a51234);
+  EXPECT_EQ(page[33], 0xa5a59abc);
+}
+
 TEST_F(RdnaGlobal, EmptyInputBufferDoesNotDiscardOtherWrites) {
   auto& source = PageForDispatch();
   auto& dest = PageForDispatch();
