@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "base/containers/array.h"
+#include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gcn/spirv/spv_emit.h"
@@ -315,6 +316,16 @@ TEST(VkMirrorBinding, OwnedOutputStaysResidentAcrossDrawsAndCpuWrites) {
   EXPECT_NE(gpu::render::MirrorWritten(base + 2 * gpu::render::kMirrorBlock,
                                        2 * gpu::render::kMirrorBlock),
             nullptr);
+  if (caps.storage_offset_alignment > 4) {
+    gpu::render::ComputeInfo::Res view{};
+    view.base = base + 4;
+    view.binding = gpu::gcn::kCsBoundWords - 1;
+    EXPECT_TRUE(gpu::render::MirrorEligible(view, 16));
+    ++view.binding;
+    EXPECT_FALSE(gpu::render::MirrorEligible(view, 16));
+    view.base = base;
+    EXPECT_TRUE(gpu::render::MirrorEligible(view, 16));
+  }
   gpu::render::ComputeInfo ci;
   ci.cs_addr = reinterpret_cast<u64>(cs);
   ci.recomp = &compute;

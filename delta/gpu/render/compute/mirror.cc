@@ -14,6 +14,7 @@
 #include "base/containers/array.h"
 #include "base/logging.h"
 #include "base/math/value_bounds.h"
+#include "gpu/gcn/gcn_abi.h"
 #include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/utility_shaders.h"
 #include "gpu/guest_memory.h"
@@ -133,6 +134,11 @@ rhi::Buffer* MirrorImport(u64 address, u64* import_base) {
 }
 
 bool MirrorEligible(const ComputeInfo::Res& r, u64 bytes) {
+  // Later bindings have no push word for an alignment bias. Stage these
+  // views at offset zero instead of rejecting the whole dispatch.
+  if (r.binding >= gcn::kCsBoundWords &&
+      r.base % base::Max(Device().caps().storage_offset_alignment, 4u))
+    return false;
   return kMirror && !r.zero_fill && !r.image_staging && bytes &&
          MirrorCovers(r.base, bytes) && !(r.base & 3) && Mirror();
 }

@@ -379,13 +379,15 @@ void VulkanCommandList::PushBindGroup(u32 index,
                                       const rhi::BindingWrite* writes,
                                       u32 num_writes) {
   auto* l = static_cast<VulkanBindGroupLayout*>(layout);
-  constexpr u32 kMax = 160;
-  VkWriteDescriptorSet vk_writes[kMax];
-  VkDescriptorImageInfo images[kMax];
-  VkDescriptorBufferInfo buffers[kMax];
+  thread_local base::Vector<VkWriteDescriptorSet> vk_writes;
+  thread_local base::Vector<VkDescriptorImageInfo> images;
+  thread_local base::Vector<VkDescriptorBufferInfo> buffers;
+  vk_writes.resize(num_writes);
+  images.resize(num_writes);
+  buffers.resize(num_writes);
   u32 n = 0;
   const auto& bindings = l->desc().bindings;
-  for (u32 i = 0; i < num_writes && n < kMax; i++)
+  for (u32 i = 0; i < num_writes; i++)
     for (size_t b = 0; b < bindings.size(); b++)
       if (bindings[b].binding == writes[i].binding) {
         VkDescriptorType type = l->types[b];
@@ -400,7 +402,7 @@ void VulkanCommandList::PushBindGroup(u32 index,
   if (l->desc().push && device_.cmd_push_descriptor_set) {
     device_.cmd_push_descriptor_set(cmd, pipeline_->bind_point,
                                     pipeline_->layout->layout, index, n,
-                                    vk_writes);
+                                    vk_writes.data());
     return;
   }
   VkDevice dev = device_.native.device;
@@ -423,7 +425,7 @@ void VulkanCommandList::PushBindGroup(u32 index,
   }
   for (u32 i = 0; i < n; i++)
     vk_writes[i].dstSet = set;
-  vkUpdateDescriptorSets(dev, n, vk_writes, 0, nullptr);
+  vkUpdateDescriptorSets(dev, n, vk_writes.data(), 0, nullptr);
   vkCmdBindDescriptorSets(cmd, pipeline_->bind_point, pipeline_->layout->layout,
                           index, 1, &set, 0, nullptr);
 }

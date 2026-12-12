@@ -164,6 +164,18 @@ TEST_F(RdnaGlobal, GlobalStoreThroughFirstLaneAddressUsesGuestMap) {
   EXPECT_EQ(dest[0], 0x12345678u);
 }
 
+TEST_F(RdnaGlobal, GuestMapAfterMoreThan160BufferBindings) {
+  auto& src = PageForDispatch();
+  auto& dest = PageForDispatch();
+  src[0] = 0x11223344;
+  for (u32 i = 0; i < 170; ++i)
+    program_.insert(program_.end(), {0xbe880400, 0xf4000104, 0xfa000000});
+  program_.push_back(0x7e060204);
+  Global(0x1c, 0, 3, 2);
+  Run(reinterpret_cast<u64>(src.data()), reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], src[0]);
+}
+
 TEST_F(RdnaGlobal, IndirectCallsFromUserDataAreInlined) {
   auto& dest = PageForDispatch();
   // Adds 5 to v4, returning through a copy of the return address.
