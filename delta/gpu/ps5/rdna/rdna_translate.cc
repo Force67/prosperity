@@ -70,6 +70,13 @@ DELTA_OPTION(bool,
              "shader's GS_ALLOC_REQ counts (tells culled from unrasterised)");
 DELTA_OPTION(bool, kGpuPosunset, "DELTA_GPU_POSUNSET", false);
 DELTA_OPTION(bool, kLdsMark, "DELTA_GPU_LDSMARK", false);
+DELTA_OPTION(bool,
+             kStructuredWaves,
+             "DELTA_PS5_STRUCTURED_WAVES",
+             false,
+             "Emit multi-wave mesh shaders as structured control flow when "
+             "every barrier is outside branches and loops, instead of a "
+             "state machine the driver keeps every register live across");
 DELTA_OPTION(bool, kWaveMasks, "DELTA_PS5_WAVEMASK", true);
 DELTA_OPTION(bool, kGpuPsuv, "DELTA_GPU_PSUV", false);
 DELTA_OPTION(u32, kGpuPsuvAttr, "DELTA_GPU_PSUV_ATTR", 0);
@@ -4448,9 +4455,11 @@ class Structurizer {
       t_.m.Branch(body);
       t_.m.OpenBlock(body);
     }
+    t_.construct_depth++;
     const u32 next = EmitBlock(h, ~0u, loop);
     if (next != ~0u && ok_)
       Emit(next, ~0u, loop);
+    t_.construct_depth--;
     if (!dry_) {
       t_.m.OpenBlock(loop.cont);
       if (iter_var_) {
@@ -4487,7 +4496,9 @@ class Structurizer {
     for (u32 k = 0; k < exits.size(); k++) {
       if (!dry_)
         t_.m.OpenBlock(arms[k]);
+      t_.construct_depth++;
       const bool arm_joins = Emit(exits[k], merge, outer);
+      t_.construct_depth--;
       if (arm_joins && !dry_)
         t_.m.Branch(merge_label);
       joins |= arm_joins;
@@ -4540,12 +4551,14 @@ class Structurizer {
       t_.m.BranchConditional(cond, then_label, else_label);
       t_.m.OpenBlock(then_label);
     }
+    t_.construct_depth++;
     const bool then_joins = Emit(target, merge, loop);
     if (then_joins && !dry_)
       t_.m.Branch(merge_label);
     if (!dry_)
       t_.m.OpenBlock(else_label);
     const bool else_joins = Emit(fall, merge, loop);
+    t_.construct_depth--;
     if (else_joins && !dry_)
       t_.m.Branch(merge_label);
     if (!dry_)
@@ -4582,8 +4595,9 @@ void EmitCfg(Translator& t, const Program& program, StageContext& sc) {
   base::Vector<u32> starts = BlockStarts(program, max_pc);
   const bool scheduled = sc.is_mesh || sc.wave_lockstep;
   const bool one_wave = scheduled && t.xchg_lanes && t.xchg_lanes <= 64;
-  if ((!scheduled || one_wave) && kStructuredCfg) {
-    t.uniform_here = one_wave || (sc.is_cs && starts.size() == 1);
+  const bool waves = scheduled && !one_wave && t.structured_waves;
+  if ((!scheduled || one_wave || waves) && kStructuredCfg) {
+    t.uniform_here = one_wave || waves || (sc.is_cs && starts.size() == 1);
     t.block_active = 0;
     Structurizer structurizer(t, program, sc);
     const bool done = structurizer.Run();
@@ -4840,12 +4854,34 @@ Recompiled Recompile(const GfxShaderInputs& in) {
   const u32 ps_tex_count =
       ps_code ? static_cast<u32>(RdnaPlanMimg(ps_program).binding_srsrc.size())
               : 0;
-  const bool vertex_ok =
-      ngg ? TranslateMesh(vs_program, gs_program, vs_code, vs_user_data,
-                          vs_user_sgprs, *ngg, flat_attrs, ps_tex_count,
-                          gl_clip_space, r, tv)
-          : TranslateVs(vs_program, vs_user_data, flat_attrs, r, tv,
-                        gl_clip_space, vs_user_sgprs, ps_tex_count);
+  Translator retry;
+  Translator* vt = &tv;
+  bool vertex_ok;
+  if (ngg) {
+    const Recompiled before = r;
+    tv.structured_waves = kStructuredWaves;
+    vertex_ok = TranslateMesh(vs_program, gs_program, vs_code, vs_user_data,
+                              vs_user_sgprs, *ngg, flat_attrs, ps_tex_count,
+                              gl_clip_space, r, tv);
+    if (tv.barrier_in_construct) {
+      r = before;
+      g_baked.clear();
+      vt = &retry;
+      retry.rdna_sources = true;
+      retry.indirect_cbufs = r.indirect_cbufs;
+      gpu::gcn::ResetUnsupported();
+      g_stage_bufs = ResolveBuffers(vs_code, vs_user_data, vs_user_sgprs, 8,
+                                    4096, ngg->gs_user_data_addr);
+      g_stage_id = 0;
+      g_warned_store = false;
+      vertex_ok = TranslateMesh(vs_program, gs_program, vs_code, vs_user_data,
+                                vs_user_sgprs, *ngg, flat_attrs, ps_tex_count,
+                                gl_clip_space, r, retry);
+    }
+  } else {
+    vertex_ok = TranslateVs(vs_program, vs_user_data, flat_attrs, r, tv,
+                            gl_clip_space, vs_user_sgprs, ps_tex_count);
+  }
   if (!vertex_ok && !gpu::gcn::HadUnsupported())
     gpu::gcn::WarnUnsupported(ngg ? "mesh.declined" : "vs.declined", 0);
   if (!vertex_ok || gpu::gcn::HadUnsupported()) {
@@ -4882,7 +4918,7 @@ Recompiled Recompile(const GfxShaderInputs& in) {
     return r;
   }
 
-  const base::Vector<u32> vs = tv.m.Assemble();
+  const base::Vector<u32> vs = vt->m.Assemble();
   const base::Vector<u32> ps = tp.m.Assemble();
   const base::Vector<u32> gs =
       gpu::gcn::EmitRectListGeometry(r.num_params, flat_attrs);

@@ -451,6 +451,12 @@ struct Translator {
   Id xchg_index = 0;
   bool uniform_here = false;
   bool readfirstlane_uniform = false;
+  // Several waves in structured control flow: the waves can take different
+  // branches, so a barrier inside a branch or loop sets barrier_in_construct
+  // and the caller translates again as a state machine.
+  bool structured_waves = false;
+  bool barrier_in_construct = false;
+  u32 construct_depth = 0;
 
   bool CanExchange() const { return xchg_var && uniform_here; }
 
@@ -482,6 +488,8 @@ struct Translator {
   static constexpr u32 kBarrierLdsOnly = 0x108, kBarrierWithMemory = 0x948;
   u32 barrier_semantics = kBarrierLdsOnly;
   void Barrier() {
+    if (structured_waves && construct_depth)
+      barrier_in_construct = true;
     const u32 scope = static_cast<u32>(dual ? spv::Scope::Subgroup
                                             : spv::Scope::Workgroup);
     m.EmitVoid(spv::Op::OpControlBarrier,
