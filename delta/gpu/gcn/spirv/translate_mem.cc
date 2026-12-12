@@ -197,11 +197,7 @@ static Id CsSsbo64Ptr(Translator& t,
   const Id u64 = t.m.TypeInt(64, false);
   Id& var = sc.cs_ssbo64[binding];
   if (!var) {
-    const Id run = t.m.TypeRuntimeArray(u64);
-    t.m.Decorate(run, spv::Decoration::ArrayStride, {8});
-    const Id block = t.m.TypeStruct({run});
-    t.m.Decorate(block, spv::Decoration::Block);
-    t.m.MemberDecorate(block, 0, spv::Decoration::Offset, {0});
+    const Id block = t.EnsureRawBlockType(64);
     var = t.m.Variable(t.m.TypePointer(spv::StorageClass::StorageBuffer, block),
                        spv::StorageClass::StorageBuffer);
     t.m.Decorate(var, spv::Decoration::DescriptorSet, {0});
@@ -2409,11 +2405,7 @@ Id GfxSsbo64Ptr(Translator& t, u32 binding, Id qword) {
   const Id u64 = t.m.TypeInt(64, false);
   Id& var = t.gfx_buf64_vars[binding];
   if (!var) {
-    const Id run = t.m.TypeRuntimeArray(u64);
-    t.m.Decorate(run, spv::Decoration::ArrayStride, {8});
-    const Id block = t.m.TypeStruct({run});
-    t.m.Decorate(block, spv::Decoration::Block);
-    t.m.MemberDecorate(block, 0, spv::Decoration::Offset, {0});
+    const Id block = t.EnsureRawBlockType(64);
     var = t.m.Variable(t.m.TypePointer(spv::StorageClass::StorageBuffer, block),
                        spv::StorageClass::StorageBuffer);
     t.m.Decorate(var, spv::Decoration::DescriptorSet, {2});

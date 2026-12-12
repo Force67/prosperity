@@ -46,11 +46,7 @@ void DeclareGuestMemory(Translator& t,
                         u32 set) {
   t.m.PhysicalStorageBuffers();
   const Id wide = t.m.TypeInt(64, false);
-  const Id array = t.m.TypeRuntimeArray(wide);
-  t.m.Decorate(array, spv::Decoration::ArrayStride, {8});
-  const Id block = t.m.TypeStruct({array});
-  t.m.Decorate(block, spv::Decoration::Block);
-  t.m.MemberDecorate(block, 0, spv::Decoration::Offset, {0});
+  const Id block = t.EnsureRawBlockType(64);
   sc.cs_guest_table =
       t.m.Variable(t.m.TypePointer(spv::StorageClass::StorageBuffer, block),
                    spv::StorageClass::StorageBuffer);

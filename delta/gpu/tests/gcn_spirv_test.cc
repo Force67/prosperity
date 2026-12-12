@@ -6,6 +6,7 @@
 #include "base/containers/vector.h"
 #include "base/memory/move.h"
 #include "gpu/gcn/gcn_decode.h"
+#include "gpu/gcn/gcn_resource.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gcn/spirv/gcn_spirv.h"
 #include "gpu/ps5/rdna/rdna_compute.h"
@@ -221,6 +222,69 @@ TEST(RdnaSpirv, EndPgmOnlyIsANoOp) {
     EXPECT_TRUE(cs.resources.empty());
     EXPECT_TRUE(cs.spirv.empty());
   }
+}
+
+TEST(RdnaSpirv, GuestMapAndWideAtomicShareOneBufferLayout) {
+  alignas(256) static const u32 code[] = {
+      0xdc308000, 0x02040000,  // global_load_dword v2, v0, s[4:5]
+      0xe1480000, 0x80000200,  // buffer_atomic_add_x2 v[2:3], off, s[0:3], 0
+      kEndPgm};
+  gpu::rdna::NextProgramGeneration();
+  const auto cs = gpu::rdna::RecompileCompute({.cs_code = code, .user_sgpr = 6});
+  ASSERT_TRUE(cs.ok);
+  ASSERT_GE(cs.guest_memory_binding, 0);
+  size_t strides = 0;
+  for (size_t i = 5; i < cs.spirv.size();) {
+    const u32 count = cs.spirv[i] >> 16;
+    ASSERT_GT(count, 0u);
+    ASSERT_LE(i + count, cs.spirv.size());
+    // OpDecorate <array> ArrayStride 8
+    if ((cs.spirv[i] & 0xFFFF) == 71 && count == 4 &&
+        cs.spirv[i + 2] == 6 && cs.spirv[i + 3] == 8)
+      ++strides;
+    i += count;
+  }
+  EXPECT_EQ(strides, 1u);
+}
+
+TEST(RdnaSpirv, MeshFormatTableHasNoPushConstantStride) {
+  alignas(16384) static const u32 code[4096] = {
+      0xe00c2000, 0x80020000,  // buffer_load_format_xyzw from s[8:11]
+      0xf80008cf, 0x03020100,  // exp pos0
+      0xf8000941, 0x00000004,  // exp prim
+      0xbefc03ff, 0x00001003, 0xbf900009, kEndPgm};
+  const u64 table = gpu::gcn::g_direct_table;
+  gpu::gcn::g_direct_table = 0x1005460000;
+  gpu::rdna::NextProgramGeneration();
+  const u32 data[32]{};
+  const gpu::rdna::NggConfig cfg{code, 64, 3, 3, 1, 128, 0, false};
+  const auto shader = gpu::rdna::Recompile({.vs_code = code,
+                                            .vs_user_data = data,
+                                            .ps_user_data = data,
+                                            .ngg = &cfg});
+  gpu::gcn::g_direct_table = table;
+  ASSERT_TRUE(shader.ok);
+  const auto& spv = shader.mesh_spirv;
+  base::Vector<u32> arrays, strided;
+  bool private_array = false;
+  for (size_t i = 5; i < spv.size();) {
+    const u32 count = spv[i] >> 16;
+    ASSERT_GT(count, 0u);
+    ASSERT_LE(i + count, spv.size());
+    const u32 op = spv[i] & 0xffff;
+    if (op == 28 && count == 4)  // OpTypeArray
+      arrays.push_back(spv[i + 1]);
+    if (op == 71 && count == 4 && spv[i + 2] == 6)  // OpDecorate ArrayStride
+      strided.push_back(spv[i + 1]);
+    if (op == 32 && count == 4 && spv[i + 2] == 6) {  // OpTypePointer Private
+      for (u32 type : strided)
+        EXPECT_NE(spv[i + 3], type);
+      for (u32 type : arrays)
+        private_array |= spv[i + 3] == type;
+    }
+    i += count;
+  }
+  EXPECT_TRUE(private_array);
 }
 
 TEST(RdnaSpirv, ComputeKernelCanReachPast64KiB) {

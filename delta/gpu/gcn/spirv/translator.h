@@ -149,7 +149,7 @@ struct Translator {
   u32 user_data_slot = 0;
   Id cbuf_ring = 0, cbuf_offsets = 0;
   base::HashMap<u32, Id> cbuf_vars;
-  Id gfx_buf_type = 0;
+  Id raw_block32 = 0, raw_block64 = 0;
   Id lds_buf_var = 0;
   base::HashMap<u32, Id> gfx_buf_vars;
   // Graphics buffer bindings the shader writes, and their variables.
@@ -861,15 +861,16 @@ struct Translator {
     return lds_buf_var;
   }
 
-  Id EnsureRawBlockType() {
-    if (!gfx_buf_type) {
-      const Id run = m.TypeRuntimeArray(t_u);
-      m.Decorate(run, spv::Decoration::ArrayStride, {4});
-      gfx_buf_type = m.TypeStruct({run});
-      m.Decorate(gfx_buf_type, spv::Decoration::Block);
-      m.MemberDecorate(gfx_buf_type, 0, spv::Decoration::Offset, {0});
+  Id EnsureRawBlockType(u32 bits = 32) {
+    Id& block = bits == 64 ? raw_block64 : raw_block32;
+    if (!block) {
+      const Id run = m.TypeRuntimeArray(m.TypeInt(bits, false));
+      m.Decorate(run, spv::Decoration::ArrayStride, {bits / 8});
+      block = m.TypeStruct({run});
+      m.Decorate(block, spv::Decoration::Block);
+      m.MemberDecorate(block, 0, spv::Decoration::Offset, {0});
     }
-    return gfx_buf_type;
+    return block;
   }
 
   Id EnsureGfxBuffer(u32 binding) {

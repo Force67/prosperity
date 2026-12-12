@@ -45,12 +45,8 @@ bool TranslateDepthOnlyPs(Translator& t) {
 }
 
 void DeclareCsBuffers(Translator& t, StageContext& sc, RecompiledCs& r) {
-  const Id t_run = t.m.TypeRuntimeArray(t.t_u);
-  t.m.Decorate(t_run, spv::Decoration::ArrayStride, {4});
-  const Id t_buf = t.m.TypeStruct({t_run});
-  t.m.Decorate(t_buf, spv::Decoration::Block);
-  t.m.MemberDecorate(t_buf, 0, spv::Decoration::Offset, {0});
-  const Id p_buf = t.m.TypePointer(spv::StorageClass::StorageBuffer, t_buf);
+  const Id p_buf = t.m.TypePointer(spv::StorageClass::StorageBuffer,
+                                   t.EnsureRawBlockType());
   const auto declare = [&](u32 binding, const base::String& name) {
     const Id v = t.m.Variable(p_buf, spv::StorageClass::StorageBuffer);
     t.m.Decorate(v, spv::Decoration::DescriptorSet, {0});

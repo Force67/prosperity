@@ -3591,7 +3591,9 @@ bool TranslateMesh(Program es_program,
                                 spv::StorageClass::Input);
   t.m.Decorate(group, spv::Decoration::BuiltIn,
                {static_cast<u32>(spv::BuiltIn::WorkgroupId)});
-  const Id words = t.m.TypeArray(t.t_u, 32);
+  // ArrayStride belongs only to the push constants. The format lookup and
+  // LDS can also be uint[32], but cannot carry an explicit memory layout.
+  const Id words = t.m.TypeArrayUndecorated(t.t_u, 32);
   t.m.Decorate(words, spv::Decoration::ArrayStride, {4});
   const Id draw_type = t.m.TypeVec(t.t_u, 4);
   const Id push_type = t.m.TypeStruct({words, draw_type});
