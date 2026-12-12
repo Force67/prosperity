@@ -3001,6 +3001,15 @@ bool VulkanDevice::IsComplete(u64 submission) {
 
 bool VulkanDevice::Wait(u64 submission, u64 timeout_ns) {
   DELTA_ZONE("vk.wait");
+  if (submission > submitted_ && timeout_ns > 1'000'000'000ull) {
+    static base::Atomic<u32> shown{0};
+    if (shown.fetch_add(1) < 8)
+      BASE_LOGW("gpuvk",
+                "waiting for submission {} but only {} were submitted: "
+                "nothing will signal it",
+                (unsigned long long)submission,
+                (unsigned long long)submitted_);
+  }
   VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
   wi.semaphoreCount = 1;
   wi.pSemaphores = &timeline_;
