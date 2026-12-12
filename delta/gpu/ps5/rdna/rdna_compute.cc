@@ -300,6 +300,8 @@ bool PlanResources(const Program& program,
         if (!resource(inst.pc, smem.sbase, buffer ? 4 : 2, buffer ? 0 : 2,
                       false, static_cast<u32>(smem.offset) + n * 4))
           return false;
+        if (!buffer && smem.soffset != 125)
+          r.resources[bind[inst.pc]].dynamic_offset = true;
         break;
       }
       case Enc::kMubuf: {
@@ -424,9 +426,12 @@ bool PlanResources(const Program& program,
           gpu::gcn::WarnUnsupported("flat.cs.rdna", op, w, w1);
           return false;
         }
-        if (!resource(inst.pc, no_base ? 0 : saddr, 2, 2, store, 0, !store))
+        // A vector address has no scalar descriptor. Keep it separate
+        // from genuine loads and stores based on s[0:1].
+        if (!resource(inst.pc, no_base ? 125 : saddr, 2, 2, store, 0, !store))
           return false;
         r.resources[bind[inst.pc]].runtime_address = true;
+        r.resources[bind[inst.pc]].dynamic_offset = true;
         break;
       }
       default:

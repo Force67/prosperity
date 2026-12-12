@@ -455,6 +455,25 @@ TEST(RdnaSpirv, MeshFormatTableHasNoPushConstantStride) {
   EXPECT_TRUE(private_array);
 }
 
+TEST(RdnaSpirv, FixedScalarRangesStaySmallUnlessAnAccessIsDynamic) {
+  alignas(256) static const u32 code[] = {
+      0xf4000280, 0xfa00007c,  // s_load_dword s10, s[0:1], 0x7c
+      0xf4000301, 0xfa000008,  // s_load_dword s12, s[2:3], 8
+      0xf4000341, 0x08000000,  // s_load_dword s13, s[2:3], s4
+      0xdc708000, 0x00060a00,  // global_store_dword using s[6:7]
+      kEndPgm};
+  gpu::rdna::NextProgramGeneration();
+  const auto plan = gpu::rdna::RecompileCompute(
+      {.cs_code = code, .user_sgpr = 8, .plan_only = true});
+  ASSERT_TRUE(plan.ok);
+  ASSERT_EQ(plan.resources.size(), 3u);
+  EXPECT_TRUE(plan.resources[0].runtime_address);
+  EXPECT_EQ(plan.resources[0].min_bytes, 128u);
+  EXPECT_FALSE(plan.resources[0].dynamic_offset);
+  EXPECT_TRUE(plan.resources[1].dynamic_offset);
+  EXPECT_TRUE(plan.resources[2].dynamic_offset);
+}
+
 TEST(RdnaSpirv, ComputeKernelCanReachPast64KiB) {
   alignas(256) static u32 code[65536];
   constexpr u32 tail = 20000;

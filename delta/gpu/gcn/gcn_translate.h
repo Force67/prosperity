@@ -238,6 +238,7 @@ struct CsResource {
   u32 min_bytes = 0;
   u32 store_extent = 0;
   bool runtime_address = false;
+  bool dynamic_offset = false;
   bool runtime_image = false;
   // Read through the direct guest memory table; no descriptor is resolved.
   bool direct = false;

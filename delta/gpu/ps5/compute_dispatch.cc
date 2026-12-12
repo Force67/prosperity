@@ -61,6 +61,10 @@ constexpr u64 kMaxShaderBytes = 4096 * sizeof(u32);
 constexpr u64 kMaxResource = 256ull * 1024 * 1024;
 constexpr u64 kMaxImageStaging = 1024ull * 1024 * 1024;
 
+u64 MaxResourceBytes() {
+  return kCsAnyMem ? 2 * kMaxResource : kMaxResource;
+}
+
 struct ResourceRange {
   u64 base = 0;
   u64 size = 0;
@@ -173,6 +177,10 @@ ResourceRange ResolveBufferResource(const gcn::CsResource& res,
   if (res.kind == 2) {
     out.base = (static_cast<u64>(descriptor[1] & 0xFFFF) << 32) | descriptor[0];
     out.size = res.min_bytes;
+    // A fixed-offset scalar load has a known end even in a shader that
+    // uses the guest map for other accesses.
+    if (!res.dynamic_offset)
+      return out;
     constexpr u64 kMaxWindow = 64ull << 20;
     u64 region_base = 0, region_end = 0;
     if ((res.min_bytes >= 0x10000 || res.runtime_address) && out.base &&
@@ -364,20 +372,27 @@ CsVariant ChooseVariant(const ComputeShaderState& shader,
   // A buffer V# the CPU replay could not resolve (one per workgroup, loaded
   // through a table) is read on the GPU instead of skipping the dispatch.
   for (const gcn::CsResource& r : plan.resources) {
-    // An inline V# past the user data is built by the shader itself.
-    const bool inline_resolved =
-        r.inline_user_data && r.base_sgpr + 4 <= ud_dwords;
-    if (r.kind != 0 || r.runtime_address || inline_resolved ||
-        r.binding >= 64)
+    if (r.kind != 0 || r.runtime_address || r.binding >= 64)
       continue;
+    const u32* desc = nullptr;
     if (r.inline_user_data) {
-      v.runtime_mask |= 1ull << r.binding;
-      continue;
+      if (r.base_sgpr + 4 <= ud_dwords)
+        desc = &ud[r.base_sgpr];
+    } else if (const auto it = v.resolved.find(r.use_pc);
+               it != v.resolved.end() && it->second.descriptor_valid &&
+               it->second.descriptor_dwords >= 4) {
+      desc = it->second.descriptor;
     }
-    const auto it = v.resolved.find(r.use_pc);
-    if (it == v.resolved.end() || !it->second.descriptor_valid ||
-        it->second.descriptor_dwords < 4)
-      v.runtime_mask |= 1ull << r.binding;
+    // A V# may span a mapping boundary or exceed the host binding limit.
+    // Validate individual accesses through the guest map in either case.
+    if (desc) {
+      const auto range = ResolveBufferResource(r, desc);
+      if (!desc[2] || !range.base ||
+          (range.size <= MaxResourceBytes() &&
+           gpu::IsReadableRangeCached(range.base, range.size)))
+        continue;
+    }
+    v.runtime_mask |= 1ull << r.binding;
   }
   return v;
 }
@@ -599,6 +614,11 @@ void DispatchCompute(render::Renderer& renderer,
 
   if (rc.guest_memory_binding >= 0) {
     base::Vector<u64> bases;
+    const auto seed = [&](u64 address) {
+      u64 pool_base = 0, pool_end = 0;
+      if (GpuPoolRange(address, pool_base, pool_end))
+        ci.guest_memory_seeds.push_back(address);
+    };
     for (const auto& r : rc.resources) {
       if (!r.runtime_address && !r.runtime_image)
         continue;
@@ -610,24 +630,23 @@ void DispatchCompute(render::Renderer& renderer,
                 : ResolveBufferResource(r, it->second.descriptor).base;
         if (base)
           bases.push_back(base);
+        // A table-loaded V# may have no corresponding user-data pointer.
+        if (r.kind == 0 && r.binding < 64 && ((runtime_mask >> r.binding) & 1))
+          seed(base);
       }
     }
     ci.guest_memory = GuestMemoryRanges(bases);
     if (ci.guest_memory.empty())
       return;
-    for (u32 i = 0; i + 1 < ud_dwords; ++i) {
-      const u64 address = u64(ud[i]) | (u64(ud[i + 1]) << 32);
-      u64 pool_base = 0, pool_end = 0;
-      if (GpuPoolRange(address, pool_base, pool_end))
-        ci.guest_memory_seeds.push_back(address);
-    }
+    for (u32 i = 0; i + 1 < ud_dwords; ++i)
+      seed(u64(ud[i]) | (u64(ud[i + 1]) << 32));
   }
 
   for (const gcn::CsResource& r : rc.resources) {
     const u32 dwords = r.kind == 1 ? 8u : r.kind == 2 ? 2u : 4u;
     const bool sampled = r.binding < 64 && ((native >> r.binding) & 1);
     // Bound to nothing: the shader reaches it some other way.
-    const bool unbound =
+    bool unbound =
         sampled || r.direct ||
         (r.binding < 64 && ((runtime_mask >> r.binding) & 1));
     const u32* desc = nullptr;
@@ -639,6 +658,10 @@ void DispatchCompute(render::Renderer& renderer,
       desc = it->second.descriptor;
     } else if (r.inline_user_data && r.base_sgpr + dwords <= ud_dwords) {
       desc = &ud[r.base_sgpr];
+    } else if (r.runtime_address && rc.guest_memory_binding >= 0) {
+      // The guest map resolves shader-computed addresses and tracks stores
+      // even when scalar replay cannot seed a buffer window.
+      unbound = true;
     } else if (r.image_table_pc == ~0u ||
                !(desc =
                      ResolveUniformImageTable(r, resolved, table_descriptor))) {
@@ -650,7 +673,9 @@ void DispatchCompute(render::Renderer& renderer,
     if (unbound) {
       range.zero_fill = true;
       range.size = 16;
-    } else if (base::AllOf(desc, desc + dwords, [](u32 w) { return w == 0; })) {
+    } else if ((r.kind == 0 && !r.runtime_address &&
+                (!desc[2] || (!desc[0] && !(desc[1] & 0xffff)))) ||
+               base::AllOf(desc, desc + dwords, [](u32 w) { return w == 0; })) {
       range.zero_fill = true;
       range.size = base::Max<u64>(r.min_bytes, 16);
     } else if (r.kind == 1) {
@@ -662,7 +687,8 @@ void DispatchCompute(render::Renderer& renderer,
     } else {
       range = ResolveBufferResource(r, desc);
     }
-    if (r.runtime_address && range.base && !range.zero_fill) {
+    if (r.runtime_address && (r.kind != 2 || r.dynamic_offset) && range.base &&
+        !range.zero_fill) {
       u64 pool_base = 0, pool_end = 0;
       if (GpuPoolRange(range.base, pool_base, pool_end))
         range.size = base::Max<u64>(
@@ -698,7 +724,7 @@ void DispatchCompute(render::Renderer& renderer,
       if (lo)
         range.guest_size = lo * kGrain;
     }
-    const u64 max_resource = kCsAnyMem ? 2 * kMaxResource : kMaxResource;
+    const u64 max_resource = MaxResourceBytes();
     if (!range.zero_fill &&
         (range.size < r.min_bytes ||
          range.size > (range.image_staging ? kMaxImageStaging : max_resource) ||

@@ -125,6 +125,45 @@ TEST_F(RdnaGlobal, InactiveLaneCannotOverwriteSharedMemory) {
   EXPECT_EQ(dest[0], 17u);
 }
 
+TEST_F(RdnaGlobal, ScalarLoadFromFirstLaneAddressUsesGuestMap) {
+  auto& src = PageForDispatch();
+  auto& dest = PageForDispatch();
+  src[0] = 0x12345678;
+  program_ = {
+      0x7e020200, 0x7e040201,  // v_mov_b32 v1, s0; v_mov_b32 v2, s1
+      0x7e080501, 0x7e0a0502,  // v_readfirstlane_b32 s4, v1 and s5, v2
+      0xf4000182, 0xfa000000,  // s_load_dword s6, s[4:5], 0
+      0x7e060206,
+  };
+  Global(0x1c, 0, 3, 2);
+  Run(reinterpret_cast<u64>(src.data()), reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], src[0]);
+}
+
+TEST_F(RdnaGlobal, FlatStoreUsesVectorAddressAfterScalarClobber) {
+  auto& dest = PageForDispatch();
+  program_ = {
+      0x7e080202, 0x7e0a0203,  // v_mov_b32 v4, s2 and v5, s3
+      0xbe800480,              // s_mov_b64 s[0:1], 0
+      0x7e0602ff, 0x12345678,
+      0xdc700000, 0x007d0304,  // flat_store_dword v[4:5], v3
+  };
+  Run(0, reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], 0x12345678u);
+}
+
+TEST_F(RdnaGlobal, GlobalStoreThroughFirstLaneAddressUsesGuestMap) {
+  auto& dest = PageForDispatch();
+  program_ = {
+      0x7e020202, 0x7e040203,  // v_mov_b32 v1, s2 and v2, s3
+      0x7e080501, 0x7e0a0502,  // v_readfirstlane_b32 s4, v1 and s5, v2
+      0x7e0602ff, 0x12345678,
+  };
+  Global(0x1c, 0, 3, 4);
+  Run(0, reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], 0x12345678u);
+}
+
 TEST_F(RdnaGlobal, IndirectCallsFromUserDataAreInlined) {
   auto& dest = PageForDispatch();
   // Adds 5 to v4, returning through a copy of the return address.
@@ -210,6 +249,62 @@ TEST_F(RdnaGlobal, ManyMovrelsIndexTheVgprArray) {
   Run(0, reinterpret_cast<u64>(dest.data()));
   EXPECT_EQ(dest[0], 102u);
   EXPECT_EQ(dest[1], 101u);
+}
+
+TEST_F(RdnaGlobal, EmptyInputBufferDoesNotDiscardOtherWrites) {
+  auto& source = PageForDispatch();
+  auto& dest = PageForDispatch();
+  program_ = {
+      0xbe840400, 0xbe860380, 0xbe8703ff, 0x14004,  // zero records
+      0xbe880402, 0xbe8a0384, 0xbe8b03ff, 0x14004,
+      0xe0302000, 0x80010400,  // buffer_load_dword v4, v0, s[4:7]
+      0xe0702000, 0x80020400};
+  Run(reinterpret_cast<u64>(source.data()), reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], 0u);
+  EXPECT_EQ(source[0], 0xa5a5a5a5u);
+}
+
+TEST_F(RdnaGlobal, NullBufferWithStrideDoesNotDiscardOtherWrites) {
+  auto& dest = PageForDispatch();
+  program_ = {0xbe840380, 0xbe8503ff, 0x4000000,  0xbe8603a7, 0xbe8703ff,
+              0x16204,    0xbe880402, 0xbe8a0384, 0xbe8b03ff, 0x14004,
+              0xe0302000, 0x80010400,  // buffer_load_dword v4, v0, s[4:7]
+              0xe0702000, 0x80020400};
+  Run(0, reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], 0u);
+}
+
+TEST_F(RdnaGlobal, UnmappedInputDoesNotDiscardOtherWrites) {
+  auto& table = PageForDispatch();
+  auto& dest = PageForDispatch();
+  table[0] = 0xffffd400;
+  table[1] = 0x3f;
+  table[2] = 0x2f00;
+  table[3] = 0x14004;
+  program_ = {
+      0xf4080100, 0xfa000000,  // s_load_dwordx4 s[4:7], s[0:1], 0
+      0xbe880402, 0xbe8a0384, 0xbe8b03ff, 0x14004,
+      0xe0302000, 0x80010400,  // buffer_load_dword v4, v0, s[4:7]
+      0xe0702000, 0x80020400};
+  Run(reinterpret_cast<u64>(table.data()), reinterpret_cast<u64>(dest.data()));
+  EXPECT_EQ(dest[0], 0u);
+}
+
+TEST_F(RdnaGlobal, LargeBufferDescriptorWritesMappedPrefix) {
+  auto& table = PageForDispatch();
+  auto& dest = PageForDispatch();
+  const u64 address = reinterpret_cast<u64>(dest.data());
+  table[0] = address;
+  table[1] = (address >> 32) | 0x80000;
+  table[2] = 0x80003b38;
+  table[3] = 0x16204;
+  Mov(4, 0x12345678);
+  program_.insert(program_.end(),
+                  {0xf4080200, 0xfa000000,  // s_load_dwordx4 s[8:11], s[0:1], 0
+                   0xe0702000, 0x80020400});
+  Run(reinterpret_cast<u64>(table.data()), 0);
+  EXPECT_EQ(dest[0], 0x12345678u);
+  EXPECT_EQ(dest[1], 0xa5a5a5a5u);
 }
 
 TEST_F(RdnaGlobal, TypedComputeLoadDecodesRdnaFormat) {
