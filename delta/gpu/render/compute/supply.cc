@@ -817,7 +817,7 @@ bool CsResidentGeometryBuffer(u64 base,
                               u64 bytes,
                               rhi::Buffer** buffer,
                               u64* offset) {
-  if (!kCsVtxBridge)
+  if (!kCsVtxBridge || !ResolveGuestTableWrites(base, bytes))
     return false;
   u64 range_base = 0;
   CsRange* found = VertexSource(base, bytes, &range_base);
@@ -842,7 +842,7 @@ bool CsStorageBuffer(u64 base,
                      u64* offset,
                      u64 alignment,
                      u64 padded_bytes) {
-  if (!kCsBufBridge)
+  if (!kCsBufBridge || !ResolveGuestTableWrites(base, bytes))
     return false;
   u64 range_base = 0;
   CsRange* found = BufferSource(base, bytes, &range_base);

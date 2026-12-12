@@ -557,6 +557,22 @@ TEST_F(RdnaGlobal, InactiveLanesCannotStore) {
   EXPECT_EQ(dest[1], 0xa5a5a5a5);
 }
 
+TEST_F(RdnaGlobal, FlushRetiresPredictionsBeforeOverlappingWindowIsReused) {
+  alignas(65536) static base::Array<Page, 3> pages{};
+  const u64 base = reinterpret_cast<u64>(pages.data());
+  gpu::ps5::NoteGpuPool(base, sizeof(pages));
+  Mov(1, 0x44);
+  Global(0x18, 0, 1, 2);
+  // Train the writer on the first window, then move its destination twice.
+  for (u32 i = 0; i < 16; ++i)
+    Run(0, base);
+  pages[2][0] = 0;
+  Run(0, base + sizeof(Page));
+  pages[2][0] = 0xa5a5a5a5;
+  Run(0, base + 2 * sizeof(Page));
+  EXPECT_EQ(pages[2][0], 0xa5a5a544);
+}
+
 TEST_F(RdnaGlobal, AddressesBeyondTheOldSixtyFourMiBWindow) {
   alignas(65536) static base::Array<u32, (65 * 1024 * 1024) / 4> data{};
   constexpr u32 kOffset = 64 * 1024 * 1024 + 32;

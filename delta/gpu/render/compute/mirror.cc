@@ -1902,8 +1902,17 @@ bool GpuIndirectArgs(u64 args, u64 bytes) {
       (args & ~(kMirrorBlock - 1)) !=
           ((args + bytes - 1) & ~(kMirrorBlock - 1)))
     return false;
+  if (!ResolveGuestTableWrites(args, bytes) ||
+      CsRangeDirtyOverlapping(args, bytes))
+    return false;
   CollectGuestWrites();
   const u64 block = args & ~(kMirrorBlock - 1);
+  // A partial argument update can be pending without owning the block.
+  // Submit it before the frame copies the block back from guest memory.
+  if (g_cs.batch_open && !g_cs.batches[g_cs.batch_cur].in_frame &&
+      PendingGuestWriteBatch(block, kMirrorBlock) == g_cs.batch_id &&
+      !CsBatchSubmit())
+    return false;
   if (MirrorOwned(block))
     return !(OwnAt(block).state.load(base::memory_order_acquire) &
              kOwnPending) ||

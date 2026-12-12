@@ -255,7 +255,9 @@ u64 GuestMirror(CsRange& e, u64& bytes) {
 
 struct GuestWindowOwner {
   u64 range;
+  u64 lo, hi;
   bool mirror;
+  bool writable;
 };
 
 DELTA_OPTION(bool,
@@ -487,6 +489,33 @@ void cs::HarvestGuestTables() {
   });
 }
 
+// A prediction miss can add a dirty range. Resolve the flags before taking
+// the flush snapshot, or the next dispatch can revive a stale copy.
+bool cs::ResolveGuestTableWrites(u64 base, u64 bytes) {
+  const u64 end = RangeEnd(base, bytes);
+  for (size_t i = g_pending_tables.size(); i-- > 0;) {
+    const PendingTable& p = g_pending_tables[i];
+    if ((!p.predicted && !p.check_writes) || p.owners.empty())
+      continue;
+    if (bytes) {
+      // Owners follow the sorted, disjoint windows in the GPU table.
+      const auto* stop = p.owners.data() + p.owners.size();
+      const auto* w = base::UpperBound(
+          p.owners.data(), stop, base,
+          [](u64 at, const GuestWindowOwner& owner) { return at < owner.hi; });
+      while (w != stop && w->lo < end && !w->writable)
+        ++w;
+      if (w == stop || w->lo >= end)
+        continue;
+    }
+    if (!CsBatchWaitId(p.batch, kSyncWriteback))
+      return false;
+    HarvestGuestTables();
+    break;
+  }
+  return !g_cs.failed;
+}
+
 bool GuestWindows(const ComputeInfo& ci,
                   base::Vector<GuestMemoryWindow>& out,
                   base::Vector<GuestWindowOwner>& owners) {
@@ -555,7 +584,7 @@ bool GuestWindows(const ComputeInfo& ci,
     }
     for (const auto& [lo, hi] : pieces) {
       out.push_back({lo, hi - lo, address + (lo - c.base), c.writable, mirror});
-      owners.push_back({c.base, mirror});
+      owners.push_back({c.base, lo, hi, mirror, c.writable});
       auto pos = taken.begin();
       while (pos != taken.end() && pos->first < lo)
         ++pos;
@@ -585,7 +614,7 @@ struct IndirectArgs {
 };
 
 bool FindIndirectArgs(u64 args, IndirectArgs& out) {
-  if (!Device().caps().dispatch_indirect)
+  if (!Device().caps().dispatch_indirect || !ResolveGuestTableWrites(args, 12))
     return false;
   CsRange* found = nullptr;
   u64 range_base = 0;

@@ -529,6 +529,7 @@ void CsBatchReap();
 
 bool CsBatchFlush(CsSyncWhy why = kSyncWriteback);
 void HarvestGuestTables();
+bool ResolveGuestTableWrites(u64 base, u64 bytes);
 
 bool CsLazyKept(u64 base, const CsRange& e);
 

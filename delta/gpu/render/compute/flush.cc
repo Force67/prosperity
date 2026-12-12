@@ -94,13 +94,13 @@ static bool FlushCsWritesImpl(Renderer& renderer,
                               const char* why,
                               bool readers_only) {
   DELTA_ZONE("gpu.cs_flush_all");
-  if (g_cs.failed) {
+  const WaitReaderScope reader(why);
+  if (!ResolveGuestTableWrites(0, 0)) {
     renderer.state = nullptr;
     return false;
   }
   const u64 t0 = NowNs();
   bool all_current = true;
-  const WaitReaderScope reader(why);
   g_cs_stats.NoteWriteback("all-call/", why);
   for (u64 base : DirtyBases(/*ordered=*/true)) {
     auto it = g_cs.ranges.find(base);
@@ -336,6 +336,8 @@ static bool FlushDirtyRanges(Renderer& renderer,
                              u64 base,
                              u64 bytes,
                              const char* why) {
+  if (bytes && !ResolveGuestTableWrites(base, bytes))
+    return false;
   if (g_cs.dirty_pages.empty())
     return true;
   if (g_cs.failed) {
