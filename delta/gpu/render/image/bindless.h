@@ -25,8 +25,10 @@ using SamplerResolver = rhi::Sampler* (*)(u32 kind, const u32* ssharp);
 bool Supported();
 bool Enabled();
 void SetResolvers(TextureResolver texture, SamplerResolver sampler);
+bool RequestCompute(TextureResolver texture, SamplerResolver sampler);
 rhi::BindGroupLayout* Layout();
 rhi::BindGroup* Group();
+rhi::BindGroup* ComputeGroup(rhi::CommandList* list);
 
 void FrameBegin(rhi::CommandList* list);
 void FrameEnd(rhi::CommandList* list, u32 slot);

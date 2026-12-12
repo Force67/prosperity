@@ -22,6 +22,7 @@
 #include "gpu/render/debug/trace.h"
 #include "gpu/render/device.h"
 #include "gpu/render/frame.h"
+#include "gpu/render/image/bindless.h"
 #include "gpu/render/image/guest_format.h"
 #include "gpu/render/image/render_target.h"
 #include "gpu/render/image/texture_cache.h"
@@ -191,13 +192,14 @@ void PrebuildComputePipeline(const base::Vector<u32>& spirv,
                              u32 num_res,
                              int guest_memory_binding,
                              const base::Vector<int>& textures,
-                             const base::Vector<int>& shadows) {
+                             const base::Vector<int>& shadows,
+                             bool bindless) {
   if (!g_backend.device || spirv.empty())
     return;
   const auto slot = base::MakeShared<PrebuiltSlot>();
+  const u64 key = PrebuiltKey(spirv, num_res, guest_memory_binding, bindless);
   {
     base::LockGuard<base::Mutex> lock(g_prebuilt_mutex);
-    const u64 key = PrebuiltKey(spirv, num_res, guest_memory_binding);
     if (g_cs.prebuilt.count(key))
       return;
     g_cs.prebuilt.emplace(key, slot);
@@ -206,7 +208,7 @@ void PrebuildComputePipeline(const base::Vector<u32>& spirv,
   built.set_layout =
       CsSetLayout(num_res, -1, guest_memory_binding, textures, shadows);
   if (built.set_layout)
-    built.layout = CsPipelineLayout(built.set_layout);
+    built.layout = CsPipelineLayout(built.set_layout, bindless);
   if (built.layout)
     built.pipe = CreateCsPipeline(built.layout, spirv);
   {
@@ -1669,8 +1671,11 @@ bool Dispatch(Renderer& renderer, ComputeInfo& ci) {
     if (cp->based_pipe)
       pipe = cp->based_pipe;
   }
+  auto* tables = ci.recomp->bindless ? bindless::ComputeGroup(g_cs.list) : nullptr;
   g_cs.list->SetPipeline(pipe);
   g_cs.list->PushBindGroup(0, cp->set_layout, wr, nwrite);
+  if (tables)
+    g_cs.list->SetBindGroup(1, tables);
   constexpr u32 kCsPushDwords = 64;
   static_assert(16 + 48 == kCsPushDwords);
   u32 pc[kCsPushDwords];

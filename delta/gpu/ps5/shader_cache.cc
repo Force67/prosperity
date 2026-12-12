@@ -370,8 +370,10 @@ void PrefetchComputeShader(const ComputeShaderState& state,
       rc.spirv, [n = static_cast<u32>(rc.resources.size()),
                  guest = rc.guest_memory_binding,
                  textures = rc.textures,
-                 shadows = rc.shadows](const base::Vector<u32>& spv) {
-        render::PrebuildComputePipeline(spv, n, guest, textures, shadows);
+                 shadows = rc.shadows,
+                 bindless = rc.bindless](const base::Vector<u32>& spv) {
+        render::PrebuildComputePipeline(spv, n, guest, textures, shadows,
+                                        bindless);
       });
 }
 

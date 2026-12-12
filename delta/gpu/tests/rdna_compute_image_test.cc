@@ -2404,6 +2404,73 @@ TEST(RdnaComputeImageConversion,
     }
   }
 }
+
+TEST(RdnaComputeImageConversion, WorkgroupsSampleDifferentCubeTableEntries) {
+  auto& renderer = gpu::render::DefaultRenderer();
+  if (!gpu::render::Init(renderer) || !gpu::render::Device().caps().bindless)
+    GTEST_SKIP() << "Descriptor indexing is required";
+  alignas(65536) static base::Array<u32, 16384> table{}, output{};
+  alignas(65536) static base::Array<base::Array<u32, 16384>, 2> images{};
+  gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(table.data()), sizeof(table));
+  gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(output.data()), sizeof(output));
+  gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(images.data()), sizeof(images));
+  for (u32 i = 0; i < 2; i++) {
+    images[i][0] = base::BitCast<u32>((i + 1) * .25f);
+    const u64 address = reinterpret_cast<u64>(images[i].data());
+    table[i * 8] = address >> 8;
+    table[i * 8 + 1] = ((address >> 40) & 255) | (22 << 20) | (1u << 30);
+    table[i * 8 + 2] = 1 << 14;
+    table[i * 8 + 3] = 0xb0000fac;
+    table[i * 8 + 4] = 5;
+  }
+  alignas(256) static u32 code[4096] = {
+      0x7e0a0210, 0x7ed40505, 0x8f16856a,  // table offset from group id
+      0x8716ff16, 0xffffffe0,              // align the offset to a T#
+      0xf42c0004, 0x2c000000,               // s_buffer_load_dwordx8
+      0xbe9403ff, 0x92, 0xbe950380, 0xbe960380, 0xbe970380,
+      0x7e1002ff, base::BitCast<u32>(1.25f),
+      0x7e1202ff, base::BitCast<u32>(1.25f), 0x7e140280,
+      0xf09c0118, 0x02800408,  // image_sample_lz
+      0xe0702000, 0x80030405, 0xbf810000};
+  gpu::rdna::NextProgramGeneration();
+  gpu::ps5::Regs regs;
+  const u64 pc = reinterpret_cast<u64>(code);
+  regs[gpu::ps5::mmCOMPUTE_PGM_LO] = pc >> 8;
+  regs[gpu::ps5::mmCOMPUTE_PGM_HI] = pc >> 40;
+  regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_X] = 1;
+  regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Y] = 1;
+  regs[gpu::ps5::mmCOMPUTE_NUM_THREAD_Z] = 1;
+  regs[gpu::ps5::mmCOMPUTE_PGM_RSRC2] = (16 << 1) | (1 << 7);
+  const u32 ud = gpu::ps5::mmCOMPUTE_USER_DATA_0;
+  const u64 src = reinterpret_cast<u64>(table.data());
+  regs[ud + 8] = src;
+  regs[ud + 9] = ((src >> 32) & 65535) | (32 << 16);
+  regs[ud + 10] = 2;
+  regs[ud + 11] = 0x5204;
+  const u64 dst = reinterpret_cast<u64>(output.data());
+  regs[ud + 12] = dst;
+  regs[ud + 13] = ((dst >> 32) & 65535) | (4 << 16);
+  regs[ud + 14] = 2;
+  regs[ud + 15] = 0x14004;
+  const u32 dispatch[] = {2, 1, 1, 1};
+  output[0] = output[1] = 0xdeadbeef;
+  gpu::render::RecordComputeInFrame();
+  for (u32 frame = 0; frame < 6; ++frame) {
+    gpu::render::BeginFrame(renderer);
+    if (!frame)
+      gpu::ps5::PrefetchComputeDispatch(regs, dispatch[3]);
+    gpu::ps5::DispatchCompute(renderer, regs, dispatch, 4);
+    gpu::render::EndFrame(renderer, 0);
+    ASSERT_TRUE(FlushCsWritesLanded(renderer));
+    if (!frame) {
+      EXPECT_NE(output[0], 0xdeadbeefu);
+      EXPECT_NE(output[1], 0xdeadbeefu);
+    }
+  }
+  EXPECT_EQ(output[0], images[0][0]);
+  EXPECT_EQ(output[1], images[1][0]);
+}
+
 TEST(RdnaComputeImageConversion, PlainStoresValidateOnlyTheAccessedMip) {
   auto& renderer = gpu::render::DefaultRenderer();
   if (!gpu::render::Init(renderer))

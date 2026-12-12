@@ -20,6 +20,7 @@
 #include "gpu/guest_memory.h"
 #include "gpu/guest_page_table.h"
 #include "gpu/render/frame.h"
+#include "gpu/render/image/bindless.h"
 #include "gpu/write_tracker.h"
 #include "guest/session.h"
 #include "hash/fnv.h"
@@ -108,9 +109,16 @@ rhi::BindGroupLayout* CsSetLayout(u32 num_res,
   return Device().CreateBindGroupLayout(desc);
 }
 
-rhi::PipelineLayout* CsPipelineLayout(rhi::BindGroupLayout* set_layout) {
+rhi::PipelineLayout* CsPipelineLayout(rhi::BindGroupLayout* set_layout,
+                                      bool use_bindless) {
   rhi::PipelineLayoutDesc desc;
   desc.groups = {set_layout};
+  if (use_bindless) {
+    auto* layout = bindless::Layout();
+    if (!layout)
+      return nullptr;
+    desc.groups.push_back(layout);
+  }
   desc.push_constant_bytes = gcn::kCsPushBytes;
   desc.push_constant_stages = rhi::kStageCompute;
   return Device().CreatePipelineLayout(desc);
@@ -150,7 +158,7 @@ bool TakeAsyncCsPipe(const ComputeInfo& ci, u64 key, CsPipe& cp) {
                     ci.recomp->shadows);
     if (!pending->set_layout)
       return false;
-    pending->layout = CsPipelineLayout(pending->set_layout);
+    pending->layout = CsPipelineLayout(pending->set_layout, ci.recomp->bindless);
     if (!pending->layout) {
       Device().Destroy(pending->set_layout);
       return false;
@@ -177,10 +185,12 @@ bool TakeAsyncCsPipe(const ComputeInfo& ci, u64 key, CsPipe& cp) {
 
 u64 PrebuiltKey(const base::Vector<u32>& spirv,
                 u32 num_res,
-                int guest_memory_binding) {
+                int guest_memory_binding,
+                bool bindless) {
   u64 h = 1469598103934665603ull;
   for (u32 w : spirv)
     h = hash::Fnv1a64Mix(h, w);
+  h = hash::Fnv1a64Mix(h, bindless);
   return hash::Fnv1a64Mix(hash::Fnv1a64Mix(h, num_res),
                           static_cast<u32>(guest_memory_binding));
 }
@@ -195,10 +205,12 @@ CsPipe* GetCsPipe(const ComputeInfo& ci) {
   cp.gds_binding = ci.gds_binding;
   if (ci.gds_binding < 0) {
     base::SharedPointer<PrebuiltSlot> slot;
+    const u64 prebuilt_key = PrebuiltKey(ci.recomp->spirv, ci.num_res,
+                                         ci.recomp->guest_memory_binding,
+                                         ci.recomp->bindless);
     {
       base::LockGuard<base::Mutex> lock(g_prebuilt_mutex);
-      const auto found = g_cs.prebuilt.find(PrebuiltKey(
-          ci.recomp->spirv, ci.num_res, ci.recomp->guest_memory_binding));
+      const auto found = g_cs.prebuilt.find(prebuilt_key);
       if (found != g_cs.prebuilt.end()) {
         slot = found->second;
         g_cs.prebuilt.erase(found);
@@ -231,7 +243,7 @@ CsPipe* GetCsPipe(const ComputeInfo& ci) {
                     ci.recomp->shadows);
     if (!cp.set_layout)
       return nullptr;
-    cp.layout = CsPipelineLayout(cp.set_layout);
+    cp.layout = CsPipelineLayout(cp.set_layout, ci.recomp->bindless);
     if (!cp.layout) {
       Device().Destroy(cp.set_layout);
       return nullptr;

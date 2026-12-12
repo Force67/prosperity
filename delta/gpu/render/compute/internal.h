@@ -118,7 +118,8 @@ rhi::BindGroupLayout* CsSetLayout(u32 num_res,
                                   const base::Vector<int>& textures,
                                   const base::Vector<int>& shadows);
 
-rhi::PipelineLayout* CsPipelineLayout(rhi::BindGroupLayout* set_layout);
+rhi::PipelineLayout* CsPipelineLayout(rhi::BindGroupLayout* set_layout,
+                                      bool bindless = false);
 
 rhi::Pipeline* CreateCsPipeline(rhi::PipelineLayout* layout,
                                 const base::Vector<u32>& spirv,
@@ -140,7 +141,8 @@ struct PrebuiltSlot {
 extern base::Mutex g_prebuilt_mutex;
 u64 PrebuiltKey(const base::Vector<u32>& spirv,
                 u32 num_res,
-                int guest_memory_binding);
+                int guest_memory_binding,
+                bool bindless);
 
 CsPipe* GetCsPipe(const ComputeInfo& ci);
 

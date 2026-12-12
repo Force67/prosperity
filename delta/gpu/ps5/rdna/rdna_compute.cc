@@ -384,8 +384,10 @@ bool PlanResources(const Program& program,
           for (u32 k = 1; k < 8; k++)
             same_writer &= version[srsrc + k] == version[srsrc];
           const Smem smem = DecodeSmem(load);
-          if (same_writer && load.enc == Enc::kSmrd && load.opcode == 0x0b &&
-              smem.sdst == srsrc && !(smem.offset & 31) && smem.soffset < 125 &&
+          image.table_read = same_writer && load.enc == Enc::kSmrd &&
+                             load.opcode == 0x0b && smem.sdst == srsrc &&
+                             smem.soffset < 125;
+          if (image.table_read && !(smem.offset & 31) &&
               replay.block_of[writer] == replay.block_of[index] &&
               replay.Covers(smem.sbase, 4, writer)) {
             for (u32 previous = writer; previous-- > 0;) {
@@ -763,8 +765,12 @@ bool TranslateCs(const Program& program,
     return false;
   DumpCsProgram(program);
   StageContext sc;
-  for (u32 f : formats)
-    sc.staged_formats[f >> 16] = f & 0xFFFF;
+  for (u32 f : formats) {
+    if ((f & 0xFFFF) == gpu::gcn::kCsBindlessImage)
+      sc.cs_bindless.insert(f >> 16);
+    else
+      sc.staged_formats[f >> 16] = f & 0xFFFF;
+  }
   sc.is_cs = true;
   sc.lds_dwords = lds_dwords * 128;
   if (!PlanResources(program, sc.lds_dwords, user_sgpr, runtime_mask, wave32, r,
@@ -784,6 +790,14 @@ bool TranslateCs(const Program& program,
   }
   if (plan_only)
     return true;
+  for (auto& res : r.resources) {
+    if (!sc.cs_bindless.count(res.binding))
+      continue;
+    if (res.kind != 1 || res.written)
+      return false;
+    res.runtime_image = false;
+    res.bindless = r.bindless = true;
+  }
   const u64 native = native_mask & r.native_candidates;
   if (native) {
     sc.mimg_plan = &image_plan;
@@ -924,6 +938,10 @@ bool TranslateCs(const Program& program,
   else if (r.direct_reads)
     gpu::gcn::DeclareDirectMemory(t, sc);
   sc.cs_direct = r.direct_reads && r.guest_memory_binding < 0;
+  if (r.bindless) {
+    gpu::gcn::BindlessLookup(t, sc, 0);
+    gpu::gcn::BindlessLookup(t, sc, 1);
+  }
   const Id main_fn = t.m.BeginFunction(t.t_void, t.t_fn);
   sc.main_fn = main_fn;
   gpu::gcn::SeedCsUserData(t, pc_var, builtins.group_id, user_sgpr,
@@ -1099,7 +1117,7 @@ static bool EmitCsMemoryUnpredicated(Translator& t,
       }
       const u32 w = inst.raw[0];
       const u32 dim = (w >> 3) & 0x7;
-      const bool arrayed_dim = dim == 3 || dim == 5;
+      const bool arrayed_dim = dim == 3 || dim == 4 || dim == 5;
       Inst lowered = inst;
       lowered.raw[0] = (w & ~0x4000u) | (arrayed_dim ? 0x4000u : 0u);
       switch (inst.opcode) {

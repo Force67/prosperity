@@ -1109,6 +1109,10 @@ struct StageContext {
   Id bindless_samplers = 0;
   Id bindless_tables[2] = {};
   Id bindless_lookup[2] = {};
+  struct LookupResult {
+    Id block = 0, index = 0;
+    base::Vector<Id> args;
+  } last_lookup[2];
   u32 tex_types[kMaxPsSamplers] = {};
   u64 tex_3d_mask = 0;
   u64 tex_1d_mask = 0;
@@ -1147,6 +1151,7 @@ struct StageContext {
   // Staged image binding -> T# dword1 bits 20..29 (format) at dispatch.
   base::HashMap<u32, u32> staged_formats;
   base::HashSet<u32> cs_native;
+  base::HashSet<u32> cs_bindless;
   base::HashSet<u32> cs_written;
 
   base::HashSet<u32> pervertex_attrs;

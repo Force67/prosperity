@@ -455,6 +455,23 @@ TEST(RdnaSpirv, MeshFormatTableHasNoPushConstantStride) {
   EXPECT_TRUE(private_array);
 }
 
+TEST(RdnaSpirv, ReuseBindlessIndicesUntilTheDescriptorChanges) {
+  alignas(256) static const u32 code[] = {
+      0xf09c0118, 0x00400408,  // sample with texture s[0:7], sampler s[8:11]
+      0xf09c0118, 0x00400508,
+      0xbe880381,              // s_mov_b32 s8, 1
+      0xf09c0118, 0x00400608,
+      kEndPgm};
+  gpu::rdna::NextProgramGeneration();
+  const auto cs = gpu::rdna::RecompileCompute(
+      {.cs_code = code,
+       .user_sgpr = 12,
+       .formats = {gpu::gcn::kCsBindlessImage}});
+  ASSERT_TRUE(cs.ok && cs.bindless);
+  constexpr u32 kOpFunctionCall = 57;
+  EXPECT_EQ(CountOp(cs.spirv, kOpFunctionCall), 3u);
+}
+
 TEST(RdnaSpirv, FixedScalarRangesStaySmallUnlessAnAccessIsDynamic) {
   alignas(256) static const u32 code[] = {
       0xf4000280, 0xfa00007c,  // s_load_dword s10, s[0:1], 0x7c

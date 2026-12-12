@@ -225,6 +225,7 @@ Recompiled Recompile(const GfxShaderInputs& in);
 constexpr u32 kMrtDualSource = 1u << 8;
 // Pinned staged format flag: an 11_11_10 image staged packed, one word a texel.
 constexpr u32 kStagedPacked11 = 1u << 15;
+constexpr u32 kCsBindlessImage = 1u << 14;
 
 constexpr u32 kUnknownStoreExtent = ~0u;
 
@@ -242,8 +243,10 @@ struct CsResource {
   bool runtime_address = false;
   bool dynamic_offset = false;
   bool runtime_image = false;
+  bool bindless = false;
   // Read through the direct guest memory table; no descriptor is resolved.
   bool direct = false;
+  bool table_read = false;
   u32 image_table_pc = ~0u;
   bool inline_user_data = false;
   bool base_mip_only = false;
@@ -258,6 +261,7 @@ struct RecompiledCs {
   int gds_binding = -1;
   int guest_memory_binding = -1;
   bool guest_memory_written = false;
+  bool bindless = false;
   bool direct_reads = false;
   u64 native_candidates = 0;
   // The candidates sampled as arrays (MIMG DA), which need an arrayed view.

@@ -87,12 +87,14 @@ struct Update {
 
 struct State {
   bool tried = false;
+  bool compute = false;
   bool ok = false;
   bool cleared = false;
   rhi::BindGroupLayout* layout = nullptr;
   rhi::BindGroup* group = nullptr;
   Table tables[2];
   rhi::Buffer* readback[2] = {};
+  bool copied[2] = {};
   u32 next_index[kBindlessKinds + 1] = {};
   base::Vector<u32> free_index[kBindlessKinds + 1];
   base::Vector<Retired> retired;
@@ -344,17 +346,25 @@ const guest::SessionReset g_reset([] { g = {}; });
 
 bool Supported() {
   const rhi::Caps& caps = Device().caps();
-  return kBindless && caps.bindless &&
+  return (kBindless || g.compute) && caps.bindless &&
          caps.max_bindless_textures >= kTexturesPerKind;
 }
 
 bool Enabled() {
-  return kBindless && Init();
+  return (kBindless || g.compute) && Init();
 }
 
 void SetResolvers(TextureResolver texture, SamplerResolver sampler) {
   g.resolve_texture = texture;
   g.resolve_sampler = sampler;
+}
+
+bool RequestCompute(TextureResolver texture, SamplerResolver sampler) {
+  SetResolvers(texture, sampler);
+  if (!g.compute)
+    g.compute = true;
+  // Initialize the shared layout here, before pipeline workers can use it.
+  return Enabled();
 }
 
 rhi::BindGroupLayout* Layout() {
@@ -363,6 +373,13 @@ rhi::BindGroupLayout* Layout() {
 
 rhi::BindGroup* Group() {
   return Enabled() ? g.group : nullptr;
+}
+
+rhi::BindGroup* ComputeGroup(rhi::CommandList* list) {
+  // Compute can request the tables after the frame has already started.
+  if (!g.cleared)
+    FrameBegin(list);
+  return g.group;
 }
 
 void FrameBegin(rhi::CommandList* list) {
@@ -401,18 +418,20 @@ void FrameBegin(rhi::CommandList* list) {
 }
 
 void FrameEnd(rhi::CommandList* list, u32 slot) {
-  if (!Enabled())
+  if (!g.cleared)
     return;
   list->Barrier(rhi::kAccessShaderWrite | rhi::kAccessComputeWrite,
                 rhi::kAccessCopyRead);
   list->CopyBuffer(g.readback[slot], 0, g.tables[0].buffer, 0, TableBytes(0));
   list->CopyBuffer(g.readback[slot], TableBytes(0), g.tables[1].buffer, 0,
                    TableBytes(1));
+  g.copied[slot] = true;
 }
 
 void FrameFinished(u32 slot) {
-  if (!Enabled())
+  if (!g.copied[slot])
     return;
+  g.copied[slot] = false;
   const auto* words = reinterpret_cast<const u32*>(g.readback[slot]->mapped());
   Collect(0, words);
   Collect(1, words + TableBytes(0) / 4);

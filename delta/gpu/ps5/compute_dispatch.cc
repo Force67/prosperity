@@ -32,7 +32,10 @@
 #include "gpu/ps5/rdna/rdna_compute.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
 #include "gpu/ps5/shader_cache.h"
+#include "gpu/render/draw/draw_recomp.h"
+#include "gpu/render/image/bindless.h"
 #include "gpu/render/image/render_target.h"
+#include "gpu/render/image/texture_cache.h"
 #include "gpu/render/renderer.h"
 #include "profile/profile.h"
 
@@ -339,6 +342,27 @@ struct CsVariant {
   u64 native = 0, uint_mask = 0, runtime_mask = 0;
 };
 
+rhi::TextureView* ResolveTableTexture(u32 kind,
+                                      const u32* words,
+                                      rhi::TextureState* state) {
+  const auto image = rdna::DecodeTImage(words);
+  if (!image.valid || image.is_3d != bool(kind & 2) ||
+      (image.nfmt == 4 || image.nfmt == 5) != bool(kind & 4))
+    return nullptr;
+  render::DrawInfo::DrawTex tex;
+  TexFromImage(image, tex);
+  tex.arrayed = kind & 1;
+  return render::BindlessTextureView(tex, state);
+}
+
+rhi::Sampler* ResolveTableSampler(u32 kind, const u32* words) {
+  render::DrawInfo::DrawTex tex{};
+  std::memcpy(tex.sampler, words, sizeof(tex.sampler));
+  tex.sampler_valid = true;
+  tex.depth_compare = kind & 1;
+  return render::SamplerForTex(tex, rhi::Format::kRGBA8Unorm);
+}
+
 // Which module variant a dispatch of `shader` needs, from its descriptors.
 CsVariant ChooseVariant(const ComputeShaderState& shader,
                         const gcn::RecompiledCs& plan) {
@@ -379,6 +403,13 @@ CsVariant ChooseVariant(const ComputeShaderState& shader,
         v.resolved[r.use_pc] = image;
         it = v.resolved.find(r.use_pc);
       } else {
+        if (!r.written && r.table_read && render::CsBindsImages() &&
+            render::bindless::RequestCompute(ResolveTableTexture,
+                                             ResolveTableSampler)) {
+          if (r.binding < 64)
+            v.native &= ~(1ull << r.binding);
+          v.formats.push_back(r.binding << 16 | gcn::kCsBindlessImage);
+        }
         continue;
       }
     }
@@ -668,7 +699,7 @@ void DispatchCompute(render::Renderer& renderer,
     const bool sampled = r.binding < 64 && ((native >> r.binding) & 1);
     // Bound to nothing: the shader reaches it some other way.
     bool unbound =
-        sampled || r.direct ||
+        sampled || r.direct || r.bindless ||
         (r.binding < 64 && ((runtime_mask >> r.binding) & 1));
     const u32* desc = nullptr;
     if (unbound) {

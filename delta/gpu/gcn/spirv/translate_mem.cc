@@ -896,7 +896,7 @@ Id BindlessTable(Translator& t, StageContext& sc, u32 which) {
     var = t.m.Variable(
         t.m.TypePointer(spv::StorageClass::StorageBuffer, t.EnsureRawBlockType()),
         spv::StorageClass::StorageBuffer);
-    t.m.Decorate(var, spv::Decoration::DescriptorSet, {0});
+    t.m.Decorate(var, spv::Decoration::DescriptorSet, {u32(sc.is_cs)});
     t.m.Decorate(var, spv::Decoration::Binding,
                  {kBindlessTableBinding + which});
     t.m.Name(var, which ? "bindless_sampler_table" : "bindless_texture_table");
@@ -914,8 +914,9 @@ Id BindlessLookup(Translator& t, StageContext& sc, u32 which) {
   const Id table = BindlessTable(t, sc, which);
   base::Vector<Id> params(words + 1, t.t_u);
   base::Vector<Id> args;
+  // Avoid cloning the hash probe loop and its atomics at every sample.
   fn = t.m.BeginFunction(t.t_u, t.m.TypeFunction(t.t_u, params), params,
-                         &args);
+                         &args, spv::FunctionControlMask::DontInline);
   t.m.Name(fn, which ? "bindless_sampler" : "bindless_texture");
   const Id fptr = t.m.TypePointer(spv::StorageClass::Function, t.t_u);
   const auto local = [&] {
@@ -1032,7 +1033,7 @@ Id BindlessSampledImage(Translator& t,
         t.m.TypePointer(spv::StorageClass::UniformConstant,
                         t.m.TypeRuntimeArray(image_ty)),
         spv::StorageClass::UniformConstant);
-    t.m.Decorate(images, spv::Decoration::DescriptorSet, {0});
+    t.m.Decorate(images, spv::Decoration::DescriptorSet, {u32(sc.is_cs)});
     t.m.Decorate(images, spv::Decoration::Binding, {kind});
     t.m.Name(images, "bindless_images" + base::ToString(kind));
   }
@@ -1041,26 +1042,28 @@ Id BindlessSampledImage(Translator& t,
         t.m.TypePointer(spv::StorageClass::UniformConstant,
                         t.m.TypeRuntimeArray(t.m.TypeSampler())),
         spv::StorageClass::UniformConstant);
-    t.m.Decorate(sc.bindless_samplers, spv::Decoration::DescriptorSet, {0});
+    t.m.Decorate(sc.bindless_samplers, spv::Decoration::DescriptorSet,
+                 {u32(sc.is_cs)});
     t.m.Decorate(sc.bindless_samplers, spv::Decoration::Binding,
                  {kBindlessSamplerBinding});
     t.m.Name(sc.bindless_samplers, "bindless_samplers");
   }
-  base::Vector<Id> targs{t.U32(kind)};
-  for (u32 i = 0; i < kBindlessKeyWords[0]; i++)
-    targs.push_back(t.Sg(srsrc + i));
-  base::Vector<Id> sargs{t.U32(dref ? 1u : 0u)};
-  for (u32 i = 0; i < kBindlessKeyWords[1]; i++)
-    sargs.push_back(t.Sg(ssamp + i));
-  const Id tfn = BindlessLookup(t, sc, 0), sfn = BindlessLookup(t, sc, 1);
-  base::Vector<Id> tcall{tfn};
-  tcall.insert(tcall.end(), targs.begin(), targs.end());
-  base::Vector<Id> scall{sfn};
-  scall.insert(scall.end(), sargs.begin(), sargs.end());
-  const Id ti = t.m.Emit(spv::Op::OpFunctionCall, t.t_u, tcall);
-  const Id si = t.m.Emit(spv::Op::OpFunctionCall, t.t_u, scall);
-  t.m.Decorate(ti, spv::Decoration::NonUniform);
-  t.m.Decorate(si, spv::Decoration::NonUniform);
+  const auto lookup = [&](u32 which, u32 key, u32 first) {
+    base::Vector<Id> args{BindlessLookup(t, sc, which), t.U32(key)};
+    for (u32 i = 0; i < kBindlessKeyWords[which]; i++)
+      args.push_back(t.Sg(first + i));
+    // Resolved indices stay fixed during a dispatch. New entries remain
+    // pending until the host publishes them in a later frame.
+    auto& last = sc.last_lookup[which];
+    if (last.block == t.m.CurrentBlock() && last.args == args)
+      return last.index;
+    const Id index = t.m.Emit(spv::Op::OpFunctionCall, t.t_u, args);
+    t.m.Decorate(index, spv::Decoration::NonUniform);
+    last = {t.m.CurrentBlock(), index, base::move(args)};
+    return index;
+  };
+  const Id ti = lookup(0, kind, srsrc);
+  const Id si = ssamp == ~0u ? t.U32(0) : lookup(1, dref ? 1u : 0u, ssamp);
   const Id image_ptr =
       t.m.AccessChain(t.m.TypePointer(spv::StorageClass::UniformConstant,
                                       image_ty),
@@ -1569,13 +1572,16 @@ void EmitMimg(Translator& t,
     return t.m.Bitcast(t.t_f, addr_u(index));
   };
 
+  const bool dynamic = sc.is_cs && !sc.cs_bindless.empty() &&
+                       sc.cs_bindless.count(CsBindingFor(sc, inst.pc));
+  const bool bindless = dynamic || sc.bindless;
   u32 bind = StageContext::kMaxPsSamplers;
-  if (sc.mimg_plan) {
+  if (!dynamic && sc.mimg_plan) {
     const auto plan_it = sc.mimg_plan->binding_by_pc.find(inst.pc);
     if (plan_it != sc.mimg_plan->binding_by_pc.end())
       bind = plan_it->second;
   }
-  if (bind >= StageContext::kMaxPsSamplers) {
+  if (!dynamic && bind >= StageContext::kMaxPsSamplers) {
     WarnUnsupported("mimg.unplanned", op, w0, w1);
     return;
   }
@@ -1584,11 +1590,13 @@ void EmitMimg(Translator& t,
     return;
   }
 
-  const bool is_3d = MaskBit(sc.tex_3d_mask, bind);
-  const bool is_cube = MaskBit(t.tex_cube_mask, bind) && !is_3d;
+  const u32 dim = (w0 >> 3) & 7;
+  const bool is_3d = dynamic ? dim == 2 : MaskBit(sc.tex_3d_mask, bind);
+  const bool is_cube = dynamic ? dim == 3 : MaskBit(t.tex_cube_mask, bind) && !is_3d;
   const bool arrayed = ((w0 & 0x4000) != 0 || is_cube) && !is_3d;
   const u32 coord_components = arrayed || is_3d ? 3u : 2u;
-  const bool is_1d = MaskBit(sc.tex_1d_mask, bind) && !is_3d;
+  const bool is_1d = dynamic ? dim == 0 || dim == 4
+                             : MaskBit(sc.tex_1d_mask, bind) && !is_3d;
   const u32 addr_components = is_1d ? (arrayed ? 2u : 1u) : coord_components;
   if (is_3d && (dref || gather)) {
     NoteApproximated("mimg.3d-dref-gather", op);
@@ -1729,7 +1737,9 @@ void EmitMimg(Translator& t,
     return;
   }
 
-  if (!sc.tex_vars[bind] && !(sc.bindless && sc.tex_types[bind])) {
+  u32 dynamic_type = 0;
+  u32& texture_type = dynamic ? dynamic_type : sc.tex_types[bind];
+  if (dynamic || (!sc.tex_vars[bind] && !(bindless && texture_type))) {
     const bool int_img = !dref && MaskBit(sc.tex_uint_mask, bind);
     const u32 type_idx = (arrayed ? 1u : 0u) | (dref ? 2u : 0u) |
                          (is_3d ? 4u : 0u) | (int_img ? 8u : 0u);
@@ -1741,7 +1751,7 @@ void EmitMimg(Translator& t,
       t.sampled_ptrs[type_idx] = t.m.TypePointer(
           spv::StorageClass::UniformConstant, t.sampled_types[type_idx]);
     }
-    if (!sc.bindless) {
+    if (!bindless) {
       const Id var = t.m.Variable(t.sampled_ptrs[type_idx],
                                   spv::StorageClass::UniformConstant);
       t.m.Decorate(var, spv::Decoration::DescriptorSet, {0});
@@ -1750,14 +1760,14 @@ void EmitMimg(Translator& t,
       t.m.Name(var, "tex" + base::ToString(bind + sc.tex_binding_base));
       sc.tex_vars[bind] = var;
     }
-    sc.tex_types[bind] = type_idx | 0x100u;
+    texture_type = type_idx | 0x100u;
   }
-  const u32 type_idx = sc.tex_types[bind] & 0xFFu;
+  const u32 type_idx = texture_type & 0xFFu;
   const Id img_ty = t.img_types[type_idx];
   const Id si =
-      sc.bindless
+      bindless
           ? BindlessSampledImage(t, sc, type_idx, ((w1 >> 16) & 0x1F) * 4,
-                                 ((w1 >> 21) & 0x1F) * 4, dref)
+                                 op < 0x20 ? ~0u : ((w1 >> 21) & 0x1F) * 4, dref)
           : t.m.Load(t.sampled_types[type_idx], sc.tex_vars[bind]);
   const bool int_img = (type_idx & 8u) != 0;
   const Id comp_ty = int_img ? t.t_u : t.t_f;
@@ -4805,7 +4815,8 @@ void EmitCsMimg(Translator& t,
                 StageContext& sc,
                 const Id* address) {
   const int binding = CsBindingFor(sc, inst.pc);
-  if (binding >= 0 && sc.cs_native.count(binding)) {
+  if (binding >= 0 &&
+      (sc.cs_native.count(binding) || sc.cs_bindless.count(binding))) {
     EmitMimg(t, inst, sc, address);
     return;
   }
