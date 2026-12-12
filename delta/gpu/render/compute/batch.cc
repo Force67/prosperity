@@ -86,15 +86,18 @@ void CsBatchLogFault(const CsBatch& b, const char* what) {
   g_cs.failed = true;
 }
 
-// A batch that runs for seconds is a shader that does not terminate (a spin
-// on memory nothing writes); name its dispatches once, then keep waiting.
+// Log the pending work before a driver watchdog can reset the device.
 bool CsBatchWaitSubmission(const CsBatch& b) {
-  constexpr u64 kSlowNs = 10'000'000'000ull;
-  if (Device().Wait(b.submission, kSlowNs))
+  constexpr u64 kSecond = 1'000'000'000ull;
+  if (Device().Wait(b.submission, kSecond))
+    return true;
+  BASE_LOGW("gpuvk", "cs batch id={} n={} still pending after 1 s",
+            (unsigned long long)b.id, b.count);
+  CsBatchLogDispatches(b);
+  if (Device().Wait(b.submission, 9 * kSecond))
     return true;
   BASE_LOGW("gpuvk", "cs batch id={} n={} not done after 10 s",
             (unsigned long long)b.id, b.count);
-  CsBatchLogDispatches(b);
   // The driver may never report the hang as a lost device: name the last
   // checkpoints the queue passed now.
   Device().ReportDeviceLoss();
@@ -130,6 +133,10 @@ void CsBatchFinalize(CsBatch& b) {
           g_cs.heavy.erase(b.log[i].cs_addr);
       }
       if (CsSyncReporting()) {
+        if (kCsHeavyUs && elapsed_ns(i) > kCsHeavyUs * 1000.0)
+          BASE_LOGI("gpuvk", "slow cs={:#x} groups=[{} {} {}] {} us",
+                    b.log[i].cs_addr, b.log[i].groups[0], b.log[i].groups[1],
+                    b.log[i].groups[2], u64(elapsed_ns(i) / 1000));
         auto& time = g_cs_stats.gpu_times[b.log[i].cs_addr];
         time.ns += elapsed_ns(i);
         ++time.count;
