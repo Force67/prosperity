@@ -217,13 +217,13 @@ CsPipe* GetCsPipe(const ComputeInfo& ci) {
       }
     }
     PrebuiltCs prebuilt;
+    const u64 started = NowNs();
     if (slot) {
       base::UniqueLock<base::Mutex> lock(slot->mutex);
       slot->built.Wait(lock, [&] { return slot->ready; });
       prebuilt = slot->value;
     }
     if (prebuilt.pipe) {
-      const u64 started = NowNs();
       cp.set_layout = prebuilt.set_layout;
       cp.layout = prebuilt.layout;
       cp.pipe = prebuilt.pipe;

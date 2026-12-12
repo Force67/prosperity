@@ -204,19 +204,24 @@ void PrebuildComputePipeline(const base::Vector<u32>& spirv,
       return;
     g_cs.prebuilt.emplace(key, slot);
   }
-  PrebuiltCs built;
-  built.set_layout =
-      CsSetLayout(num_res, -1, guest_memory_binding, textures, shadows);
-  if (built.set_layout)
-    built.layout = CsPipelineLayout(built.set_layout, bindless);
-  if (built.layout)
-    built.pipe = CreateCsPipeline(built.layout, spirv);
-  {
-    base::LockGuard<base::Mutex> lock(slot->mutex);
-    slot->value = built;
-    slot->ready = true;
-  }
-  slot->built.NotifyAll();
+  // Publish the slot before Finalize returns, but keep driver compilation
+  // off the SPIR-V workers. Dispatch waits only for the pipeline it needs.
+  gcn::PostShaderWork([slot, spirv, num_res, guest_memory_binding, textures,
+                       shadows, bindless] {
+    PrebuiltCs built;
+    built.set_layout =
+        CsSetLayout(num_res, -1, guest_memory_binding, textures, shadows);
+    if (built.set_layout)
+      built.layout = CsPipelineLayout(built.set_layout, bindless);
+    if (built.layout)
+      built.pipe = CreateCsPipeline(built.layout, spirv);
+    {
+      base::LockGuard<base::Mutex> lock(slot->mutex);
+      slot->value = built;
+      slot->ready = true;
+    }
+    slot->built.NotifyAll();
+  });
 }
 
 u64 GuestMirror(CsRange& e, u64& bytes) {
