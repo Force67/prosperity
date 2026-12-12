@@ -279,6 +279,23 @@ struct ReplayLoad {
   u32 values[16] = {};
 };
 
+bool IsBitSet(u32 op) {
+  return op >= 0x1b && op <= 0x1e;
+}
+
+bool Sop1Exact(u32 op) {
+  return op == 0x03 || op == 0x04 || op == 0x0b || op == 0x0c || IsBitSet(op);
+}
+
+u32 ReverseBits(u32 word) {
+  u32 reversed = 0;
+  for (u32 i = 0; i < 32; i++) {
+    reversed = (reversed << 1) | (word & 1);
+    word >>= 1;
+  }
+  return reversed;
+}
+
 struct ScalarEval {
   static constexpr u32 kRegs = 136;
   base::Vector<ReplayLoad>* loads = nullptr;
@@ -402,24 +419,54 @@ struct ScalarEval {
     return true;
   }
 
-  void Step(const Inst& inst) {
+  base::HashMap<u32, u32> spills;
+
+  void Step(const Inst& inst, u32 spill = ~0u) {
     cur_pc = inst.pc;
+    if (inst.enc == Enc::kVop3 && inst.opcode == 0x361) {
+      u32 value;
+      if (spill != ~0u && Source(inst.raw[1] & 0x1ff, inst.literal, value))
+        spills[spill] = value;
+      return;
+    }
+    if (inst.enc == Enc::kVop3 && inst.opcode == 0x360) {
+      const u32 dst = inst.raw[0] & 0xff;
+      if (const auto it = spills.find(spill); it != spills.end())
+        SetDest(dst, 0, it->second);
+      else
+        ClearDest(dst, 0);
+      return;
+    }
     if (inst.enc == Enc::kSop1) {
       const u32 sdst = (inst.raw[0] >> 16) & 0x7F, ssrc = inst.raw[0] & 0xFF;
-      if (inst.opcode == 0x03) {
+      if (inst.opcode == 0x03 || inst.opcode == 0x0b) {
         u32 value;
         if (Source(ssrc, inst.literal, value))
-          SetDest(sdst, 0, value);
+          SetDest(sdst, 0, inst.opcode == 0x0b ? ReverseBits(value) : value);
         else
           ClearDest(sdst, 0);
-      } else if (inst.opcode == 0x04) {
+      } else if (inst.opcode == 0x04 || inst.opcode == 0x0c) {
         u32 lo, hi;
         if (Source(ssrc, inst.literal, lo) && SourceHi(ssrc, hi)) {
-          SetDest(sdst, 0, lo);
-          SetDest(sdst, 1, hi);
+          SetDest(sdst, 0, inst.opcode == 0x0c ? ReverseBits(hi) : lo);
+          SetDest(sdst, 1, inst.opcode == 0x0c ? ReverseBits(lo) : hi);
         } else {
           ClearDest(sdst, 0);
           ClearDest(sdst, 1);
+        }
+      } else if (IsBitSet(inst.opcode)) {
+        const u32 count = Sop1WriteDwords(inst.opcode);
+        u32 index;
+        if (Source(ssrc, inst.literal, index)) {
+          const u32 word = (index >> 5) & (count - 1);
+          const u32 bit = 1u << (index & 31);
+          if (known[sdst + word]) {
+            const u32 old = sgpr[sdst + word];
+            SetDest(sdst, word, inst.opcode <= 0x1c ? old & ~bit : old | bit);
+          }
+        } else {
+          for (u32 i = 0; i < count; i++)
+            ClearDest(sdst, i);
         }
       } else if (inst.opcode == 0x1F && code_addr) {
         const u64 next = code_addr + static_cast<u64>(inst.pc + 1) * 4;
@@ -971,7 +1018,7 @@ bool Vop3HasSdst(u32 op) {
 }
 
 bool WritesSccUnmodelled(const Inst& inst) {
-  return inst.enc == Enc::kSop1 && inst.opcode != 0x03 && inst.opcode != 0x04;
+  return inst.enc == Enc::kSop1 && !Sop1Exact(inst.opcode);
 }
 
 bool RestoresScc(const Inst& inst) {
@@ -986,7 +1033,10 @@ bool RestoresScc(const Inst& inst) {
 
 }  // namespace
 
-ScalarWrites PossibleScalarWrites(const Inst& inst, bool scc_trusted) {
+ScalarWrites PossibleScalarWrites(const Inst& inst,
+                                  bool scc_trusted,
+                                  bool wave32) {
+  const u32 mask_words = wave32 ? 1 : 2;
   const u32 w = inst.raw[0], w1 = inst.raw[1];
   switch (inst.enc) {
     case Enc::kSmrd: {
@@ -996,7 +1046,7 @@ ScalarWrites PossibleScalarWrites(const Inst& inst, bool scc_trusted) {
     }
     case Enc::kSop1:
       return {{{(w >> 16) & 0x7F, Sop1WriteDwords(inst.opcode),
-                inst.opcode == 0x03 || inst.opcode == 0x04}}};
+                Sop1Exact(inst.opcode)}}};
     case Enc::kSop2:
       return {{{(w >> 16) & 0x7F, Sop2WriteDwords(inst.opcode),
                 Sop2Exact(inst.opcode, scc_trusted)}}};
@@ -1017,22 +1067,23 @@ ScalarWrites PossibleScalarWrites(const Inst& inst, bool scc_trusted) {
       return {};
     case Enc::kVop2:
       if (inst.opcode >= 0x28 && inst.opcode <= 0x2A)
-        return {{{106, 2, false}}};
+        return {{{106, mask_words, false}}};
       return {};
     case Enc::kVopc:
       if (inst.opcode & 0x10)
-        return {{{126, 2, false}}};
+        return {{{126, mask_words, false}}};
       if (inst.extension == gpu::gcn::InstExtension::kSdwa && (w1 & 0x8000))
-        return {{{(w1 >> 8) & 0x7F, 2, false}}};
-      return {{{106, 2, false}}};
+        return {{{(w1 >> 8) & 0x7F, mask_words, false}}};
+      return {{{106, mask_words, false}}};
     case Enc::kVop3: {
       ScalarWrites out;
       if (inst.opcode < 0x100)
-        out.range[0] = {(inst.opcode & 0x10) ? 126u : w & 0xFF, 2, false};
+        out.range[0] = {(inst.opcode & 0x10) ? 126u : w & 0xFF, mask_words,
+                        false};
       else if (inst.opcode == 0x182 || inst.opcode == 0x360)
         out.range[0] = {w & 0xFF, 1, false};
       if (Vop3HasSdst(inst.opcode))
-        out.range[1] = {(w >> 8) & 0x7F, 2, false};
+        out.range[1] = {(w >> 8) & 0x7F, mask_words, false};
       return out;
     }
     default:
@@ -1112,6 +1163,11 @@ bool ScalarSourceRegs(const Inst& inst, u32 out[6], u32& n) {
       return true;
     }
     case Enc::kSop1: {
+      if (IsBitSet(inst.opcode)) {
+        const u32 sdst = (inst.raw[0] >> 16) & 0x7F;
+        for (u32 i = 0; i < Sop1WriteDwords(inst.opcode); i++)
+          add(sdst + i);
+      }
       const u32 ssrc = inst.raw[0] & 0xFF;
       if (ssrc < 102) {
         add(ssrc);
@@ -1152,6 +1208,38 @@ bool ScalarReplayPlan::Dominates(u32 write_index, u32 use_index) const {
       return false;
     block = next;
   }
+}
+
+// A sibling branch can reuse the descriptor registers and jump over the
+// store. Find an earlier image instruction that sees the store's descriptor
+// even in straight-line replay. Only consider acyclic control flow.
+u32 ScalarReplayPlan::ReachingImageUse(const Program& program,
+                                       u32 sgpr,
+                                       u32 use_index) const {
+  if (indirect || !back_edges.empty())
+    return use_index;
+  const BranchTargets target(program);
+  base::Vector<bool> reaches(program.size(), false);
+  reaches[use_index] = true;
+  for (u32 i = use_index; i-- > 0;) {
+    const Inst& inst = program[i];
+    const int kind = BranchKind(inst);
+    reaches[i] = (kind == 0 || kind == 2) && reaches[i + 1];
+    if (kind == 1 || kind == 2) {
+      const u32 dest = target(i);
+      reaches[i] = reaches[i] || (dest <= use_index && reaches[dest]);
+    }
+    if (!reaches[i])
+      continue;
+    for (const auto& w : PossibleScalarWrites(inst).range)
+      if (w.count && w.first < sgpr + 8 && w.first + w.count > sgpr)
+        return use_index;
+    if (inst.enc == Enc::kMimg && !(inst.raw[0] & 0x8000) &&
+        ((inst.raw[1] >> 16) & 31) * 4 == sgpr && Dominates(i, use_index) &&
+        Covers(sgpr, 8, i))
+      return i;
+  }
+  return use_index;
 }
 
 const ScalarReplayPlan::Write* ScalarReplayPlan::FirstWriteAt(
@@ -1265,7 +1353,7 @@ void MarkLoopInvariantWrites(const Program& program, ScalarReplayPlan& plan) {
   }
 }
 
-ScalarReplayPlan PlanScalarReplay(const Program& program) {
+ScalarReplayPlan PlanScalarReplay(const Program& program, bool wave32) {
   ScalarReplayPlan plan;
   const BranchTargets branch_target(program);
   bool scc_trusted = true;
@@ -1281,7 +1369,7 @@ ScalarReplayPlan PlanScalarReplay(const Program& program) {
         plan.back_edges.push_back({target, index});
     }
     for (const ScalarWrites::Range& range :
-         PossibleScalarWrites(inst, scc_trusted).range)
+         PossibleScalarWrites(inst, scc_trusted, wave32).range)
       if (range.count)
         plan.writes.push_back(
             {index, range.first, range.count, range.exact, false});
@@ -1856,7 +1944,76 @@ struct SliceInst {
   Inst inst;
   bool step = false;
   u32 index = 0;
+  enum { kNormal, kSave, kRestore } action = kNormal;
+  u32 spill = ~0u;
 };
+
+// A compiler can spill descriptors to individual VGPR lanes. Pair constant
+// lane reads with their writes, discarding spills on overlapping vector writes.
+base::Vector<u32> LaneSpills(const Program& program) {
+  base::Vector<u32> source;
+  base::HashMap<u32, u32> writer;
+  u32 clobber[256] = {};
+  for (u32 i = 0; i < program.size(); i++) {
+    const Inst& in = program[i];
+    const u32 w = in.raw[0], x = in.raw[1];
+    if (in.enc == Enc::kVop3 && (in.opcode == 0x361 || in.opcode == 0x360)) {
+      const bool write = in.opcode == 0x361;
+      if (!write && !(x & 0x100))
+        continue;
+      const u32 reg = (write ? w : x) & 0xff;
+      const u32 lane = (x >> 9) & 0x1ff;
+      if (lane < 128 || lane >= 192) {
+        if (write)
+          clobber[reg] = i + 1;
+        continue;
+      }
+      const u32 key = reg * 64 + lane - 128;
+      if (write) {
+        writer[key] = i;
+      } else if (auto it = writer.find(key);
+                 it != writer.end() && it->second >= clobber[reg]) {
+        if (source.empty())
+          source.resize(program.size(), ~0u);
+        source[i] = source[it->second] = it->second;
+      }
+      continue;
+    }
+    if (writer.empty())
+      continue;
+    u32 dst, count = 2;
+    switch (in.enc) {
+      case Enc::kVop1:
+      case Enc::kVop2:
+        if (in.enc == Enc::kVop1 && in.opcode == 2)
+          continue;
+        dst = (w >> 17) & 0xff;
+        break;
+      case Enc::kVop3:
+      case Enc::kVop3p:
+        if (in.enc == Enc::kVop3 && (in.opcode < 0x100 || in.opcode == 0x182))
+          continue;
+        dst = w & 0xff;
+        break;
+      case Enc::kMimg:
+      case Enc::kMtbuf:
+      case Enc::kMubuf:
+        dst = (x >> 8) & 0xff;
+        count = 5;
+        break;
+      case Enc::kDs:
+      case Enc::kFlat:
+        dst = x >> 24;
+        count = 4;
+        break;
+      default:
+        continue;
+    }
+    for (u32 k = dst; k < base::Min(dst + count, 256u); k++)
+      clobber[k] = i + 1;
+  }
+  return source;
+}
 
 u64 RootsHash(const base::Vector<u32>* roots) {
   if (!roots)
@@ -1883,17 +2040,6 @@ const base::Vector<SliceInst>& ScalarSlice(
       [] { guest::ResetResource(slice_cache); });
   const u64 roots_hash = RootsHash(roots);
   auto& slices = slice_cache[full ? 1 : roots ? 2 : 0];
-  if (full) {
-    auto it = slices.find(program.get());
-    if (it != slices.end() && it->second.program == program)
-      return it->second.insts;
-    base::Vector<SliceInst> all;
-    for (u32 i = 0; i < program->size(); i++)
-      all.push_back({(*program)[i], true, i});
-    return slices
-        .insert_or_assign(program.get(), Slice{program, 0, base::move(all)})
-        .first->second.insts;
-  }
   auto slice = slices.find(program.get());
   if (slice != slices.end() && slice->second.program == program &&
       slice->second.roots == roots_hash)
@@ -1905,7 +2051,25 @@ const base::Vector<SliceInst>& ScalarSlice(
   if (slices.size() > 4096)
     slices.clear();
   constexpr u32 kScc = ScalarEval::kRegs;
-  bool live[kScc + 1] = {};
+  base::Array<bool, kScc + 1> live{};
+  // An arm entered only by a forward branch inherits the registers at
+  // that branch, even if its sibling reuses them for other descriptors.
+  const BranchTargets target(*program);
+  const u32 n = static_cast<u32>(program->size());
+  base::Vector<u32> incoming(n, n);
+  for (u32 i = 0; i < n; i++) {
+    const int kind = BranchKind((*program)[i]);
+    if (kind == 4) {
+      incoming.clear();
+      break;
+    }
+    if (kind != 1 && kind != 2)
+      continue;
+    const u32 to = target(i);
+    if (to < n)
+      incoming[to] = incoming[to] == n && to > i + 1 ? i : ~0u;
+  }
+  base::HashMap<u32, decltype(live)> arm_live;
   auto use = [&](u32 reg, u32 n) {
     for (u32 i = 0; i < n && reg + i < kScc; i++)
       live[reg + i] = true;
@@ -1920,9 +2084,37 @@ const base::Vector<SliceInst>& ScalarSlice(
     if (field <= 127)
       use(field, 2);
   };
+  const auto spills = LaneSpills(*program);
   base::Vector<SliceInst> kept;
   for (u32 i = program->size(); i-- > 0;) {
     const Inst& inst = (*program)[i];
+    if (i + 1 < incoming.size() && incoming[i + 1] < n &&
+        (BranchKind(inst) == 1 || BranchKind(inst) == 3)) {
+      const u32 from = incoming[i + 1];
+      arm_live.emplace(from, live);
+      kept.push_back({{}, false, from, SliceInst::kRestore});
+    }
+    if (const auto arm = arm_live.find(i); arm != arm_live.end()) {
+      for (u32 k = 0; k <= kScc; k++)
+        live[k] |= arm->second[k];
+      kept.push_back({{}, false, i, SliceInst::kSave});
+    }
+    if (inst.enc == Enc::kVop3 && (inst.opcode == 0x360 || inst.opcode == 0x361)) {
+      const u32 spill = spills.empty() ? ~0u : spills[i];
+      if (inst.opcode == 0x361) {
+        if (spill == ~0u)
+          continue;
+        use_src(inst.raw[1] & 0x1ff);
+      } else if (!full && !any(inst.raw[0] & 0xff, 1)) {
+        continue;
+      }
+      kept.push_back({inst, true, i, SliceInst::kNormal, spill});
+      continue;
+    }
+    if (full) {
+      kept.push_back({inst, true, i});
+      continue;
+    }
     const u32 w0 = inst.raw[0], w1 = inst.raw[1];
     if ((inst.enc == Enc::kMimg || inst.enc == Enc::kMubuf ||
          inst.enc == Enc::kMtbuf || inst.enc == Enc::kFlat) &&
@@ -1976,8 +2168,10 @@ const base::Vector<SliceInst>& ScalarSlice(
         if (inst.enc == Enc::kSopc)
           live[kScc] = false;
         if (inst.enc == Enc::kSop1) {
-          if (inst.opcode == 0x03 || inst.opcode == 0x04)
+          if (Sop1Exact(inst.opcode))
             use_src(w0 & 0xFF);
+          if (IsBitSet(inst.opcode))
+            use(sdst, r.count);
         } else if (inst.enc == Enc::kSopk) {
           use(sdst, 1);
           live[kScc] = true;
@@ -2157,7 +2351,7 @@ base::Vector<TImage> TrackTextures(const u32* ps_code,
       eval.loads = &loads;
     }
     for (u32 i = first; i < steps.size(); i++)
-      eval.Step(slice[steps[i]].inst);
+      eval.Step(slice[steps[i]].inst, slice[steps[i]].spill);
     replayed = &steps;
     const u32 w0 = in.raw[0], w1 = in.raw[1], op = in.opcode;
     const u32 srsrc = ((w1 >> 16) & 0x1F) * 4;
@@ -2173,7 +2367,7 @@ base::Vector<TImage> TrackTextures(const u32* ps_code,
         u32 d0 = 0xFFFF, cnt = 1;
         if (w.enc == Enc::kSop1) {
           d0 = (w.raw[0] >> 16) & 0x7F;
-          cnt = w.opcode == 0x04 ? 2 : 1;
+          cnt = Sop1WriteDwords(w.opcode);
         } else if (w.enc == Enc::kSop2)
           d0 = (w.raw[0] >> 16) & 0x7F;
         else if (w.enc == Enc::kSmrd && w.opcode <= 0x0C) {
@@ -2267,7 +2461,17 @@ base::HashMap<u32, BufferResource> ResolveBuffersImpl(const u32* code,
   ScalarEval eval(user_data, user_sgprs, user_sgpr_base, system_user_data_addr);
   eval.code_addr = reinterpret_cast<u64>(code);
   eval.loads = &loads;
+  base::HashMap<u32, ScalarEval> arms;
   for (const SliceInst& si : ScalarSlice(program, full, roots)) {
+    if (si.action == SliceInst::kSave) {
+      arms.emplace(si.index, eval);
+      continue;
+    }
+    if (si.action == SliceInst::kRestore) {
+      eval = arms.at(si.index);
+      arms.erase(si.index);
+      continue;
+    }
     const Inst& inst = si.inst;
     if (inst.enc == Enc::kSmrd && SmemLoadCount(inst.opcode)) {
       const Smem smem = DecodeSmem(inst);
@@ -2340,7 +2544,7 @@ base::HashMap<u32, BufferResource> ResolveBuffersImpl(const u32* code,
       }
     }
     if (si.step)
-      eval.Step(inst);
+      eval.Step(inst, si.spill);
   }
   if (!full)
     memo.Store(in, base::move(loads), out);

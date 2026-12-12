@@ -211,6 +211,119 @@ TEST(RdnaScalarReplay, CompareWritesOnlyItsSelectedMaskRegister) {
   EXPECT_EQ(writes.range[1].count, 0u);
 }
 
+TEST(RdnaScalarReplay, Wave32ComparePreservesAdjacentDescriptor) {
+  const u32 code[] = {0x7c0404f9, 0x0686af80,
+                      kEndPgm};  // v_cmp_eq_f32_sdwa s47
+  const auto program = gpu::rdna::DecodeShader(code, base::ArraySize(code));
+  const auto wave32 = gpu::rdna::PlanScalarReplay(program, true);
+  EXPECT_FALSE(wave32.Covers(47, 1, 1));
+  EXPECT_TRUE(wave32.Covers(48, 8, 1));
+  EXPECT_FALSE(gpu::rdna::PlanScalarReplay(program).Covers(48, 8, 1));
+}
+
+TEST(RdnaScalarReplay, ImageStoreUsesDescriptorFromItsOwnBranch) {
+  alignas(256) static u32 code[16384] = {
+      0xf40c0501, 0xfa000110,  // s_load_dwordx8 s[20:27], s[2:3], 0x110
+      0xf0380710, 0x00050303,  // image_get_resinfo s[20:27]
+      0xbf860005,              // s_cbranch_vccz to the second store
+      0xf4100501, 0xfa000030,  // s_load_dwordx16 s[20:35], s[2:3], 0x30
+      0xf0200110, 0x00050600,  // image_store s[20:27]
+      0xbf820002,              // s_branch to end
+      0xf0200710, 0x00050f00,  // image_store s[20:27]
+      kEndPgm};
+  gpu::rdna::NextProgramGeneration();
+  const auto plan = gpu::rdna::RecompileCompute(
+      {.cs_code = code, .user_sgpr = 4, .plan_only = true});
+  ASSERT_TRUE(plan.ok);
+  ASSERT_EQ(plan.resources.size(), 3u);
+  EXPECT_EQ(plan.resources[1].use_pc, 7u);
+  EXPECT_EQ(plan.resources[2].use_pc, 2u);
+
+  auto program = gpu::rdna::DecodeShader(code, 13);
+  program[5].raw[0] = 0xbf820000;  // Both paths now reach the second store.
+  const auto replay = gpu::rdna::PlanScalarReplay(program);
+  EXPECT_EQ(replay.ReachingImageUse(program, 20, 6), 6u);
+}
+
+TEST(RdnaScalarReplay, BufferAddressSpilledToVectorLanes) {
+  alignas(256) static const u32 code[] = {
+      0xd7610013, 0x00011a00,  // v_writelane_b32 v19, s0, 13
+      0xd7610013, 0x00011c01,  // v_writelane_b32 v19, s1, 14
+      0xbe800480,              // s_mov_b64 s[0:1], 0
+      0xd7600001, 0x00011d13,  // v_readlane_b32 s1, v19, 14
+      0xd7600000, 0x00011b13,  // v_readlane_b32 s0, v19, 13
+      0xe0742000, 0x80000204,
+      0x7e260280,              // v_mov_b32 v19, 0
+      0xd7600000, 0x00011b13,
+      0xe0742000, 0x80000204, kEndPgm};
+  const u32 user[] = {0x12340000, 0x10, 4, 0x10016204};
+  gpu::rdna::NextProgramGeneration();
+  const auto resolved = gpu::rdna::ResolveBuffers(
+      code, user, 4, 0, base::ArraySize(code));
+  ASSERT_TRUE(resolved.contains(9));
+  EXPECT_EQ(resolved.at(9).base, 0x1012340000ull);
+  EXPECT_FALSE(resolved.contains(14));
+}
+
+TEST(RdnaScalarReplay, BitReverseBuildsBufferAddress) {
+  alignas(256) static const u32 code[] = {
+      0xbe800b81,              // s_brev_b32 s0, 1
+      0xe0742000, 0x80000204,
+      0xbe800c04,              // s_brev_b64 s[0:1], s[4:5]
+      0xe0742000, 0x80000204, kEndPgm};
+  const u32 user[] = {0, 0x10, 4, 0x10016204, 0x08000000, 2};
+  gpu::rdna::NextProgramGeneration();
+  const auto resolved = gpu::rdna::ResolveBuffers(
+      code, user, 6, 0, base::ArraySize(code));
+  ASSERT_TRUE(resolved.contains(1));
+  ASSERT_TRUE(resolved.contains(4));
+  EXPECT_EQ(resolved.at(1).base, 0x1080000000ull);
+  EXPECT_EQ(resolved.at(4).base, 0x1040000000ull);
+}
+
+TEST(RdnaScalarReplay, BitSetUpdatesBufferStrideWithoutLosingAddress) {
+  alignas(256) static const u32 code[] = {
+      0xbe880400,              // s_mov_b64 s[8:9], s[0:1]
+      0xbe891d96,              // s_bitset1_b32 s9, 22
+      0xbe8a0302, 0xbe8b0303,
+      0xe0302008, 0x8002010e,
+      0xbe881cb6,              // s_bitset0_b64 s[8:9], 54
+      0xe0302008, 0x8002010e, kEndPgm};
+  const u32 user[] = {0x12340000, 0x10, 4, 0x10016204};
+  gpu::rdna::NextProgramGeneration();
+  const auto resolved = gpu::rdna::ResolveBuffers(
+      code, user, 4, 0, base::ArraySize(code));
+  ASSERT_TRUE(resolved.contains(4));
+  ASSERT_TRUE(resolved.contains(7));
+  EXPECT_EQ(resolved.at(4).base, 0x1012340000ull);
+  EXPECT_EQ(resolved.at(4).descriptor[1], 0x400010u);
+  EXPECT_EQ(resolved.at(7).descriptor[1], 0x10u);
+}
+
+TEST(RdnaScalarReplay, SiblingStoresLoadThroughTheOriginalTablePointer) {
+  alignas(256) static const u32 code[] = {
+      0xbf860005,
+      0xf40c0001, 0xfa000040,  // s_load_dwordx8 s[0:7], s[2:3], 0x40
+      0xf0200108, 0x00000200,
+      0xbf820004,
+      0xf40c0001, 0xfa000060,  // s_load_dwordx8 s[0:7], s[2:3], 0x60
+      0xf0200f08, 0x00000004,
+      kEndPgm};
+  u32 table[32] = {};
+  table[16] = 0x1234;
+  table[24] = 0x5678;
+  const u64 address = reinterpret_cast<u64>(table);
+  const u32 user[] = {0, 0, u32(address), u32(address >> 32)};
+  gpu::rdna::NextProgramGeneration();
+  const auto resolved = gpu::rdna::ResolveBuffers(
+      code, user, 4, 0, base::ArraySize(code));
+  ASSERT_TRUE(resolved.contains(3));
+  ASSERT_TRUE(resolved.contains(8));
+  EXPECT_EQ(resolved.at(3).descriptor[0], table[16]);
+  EXPECT_EQ(resolved.at(8).descriptor[0], table[24]);
+  EXPECT_EQ(resolved.at(6).base, address);
+}
+
 TEST(RdnaSpirv, EndPgmOnlyIsANoOp) {
   alignas(256) static const u32 code[] = {
       kEndPgm, 0xdc708000, 0x00020100, kEndPgm};

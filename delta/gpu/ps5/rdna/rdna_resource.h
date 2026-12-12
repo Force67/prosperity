@@ -170,7 +170,8 @@ struct ScalarWrites {
   Range range[2];
 };
 ScalarWrites PossibleScalarWrites(const gpu::gcn::Inst& inst,
-                                  bool scc_trusted = false);
+                                  bool scc_trusted = false,
+                                  bool wave32 = false);
 
 base::HashMap<u32, base::Vector<u32>> PlanMovrelIndices(
     const gpu::gcn::Program& program);
@@ -206,6 +207,7 @@ struct ScalarReplayPlan {
   base::Vector<u32> block_of;
   base::Vector<u32> idom;
   bool Dominates(u32 write_index, u32 use_index) const;
+  u32 ReachingImageUse(const Program& program, u32 sgpr, u32 use_index) const;
   const Write* FirstWriteAt(u32 index) const;
 
   Loss LossAt(u32 sgpr, u32 dwords, u32 use_index) const;
@@ -214,7 +216,7 @@ struct ScalarReplayPlan {
   }
 };
 
-ScalarReplayPlan PlanScalarReplay(const Program& program);
+ScalarReplayPlan PlanScalarReplay(const Program& program, bool wave32 = false);
 
 gpu::gcn::MimgBindingPlan RdnaPlanMimg(const Program& program);
 

@@ -188,9 +188,11 @@ bool PlanResources(const Program& program,
                    u32 lds_dwords,
                    u32 user_sgpr,
                    u64 runtime_mask,
+                   bool wave32,
                    RecompiledCs& r,
-                   base::HashMap<u32, u32>& bind) {
-  const ScalarReplayPlan replay = PlanScalarReplay(program);
+                   StageContext& sc) {
+  auto& bind = sc.cs_bind;
+  const ScalarReplayPlan replay = PlanScalarReplay(program, wave32);
   bool uses_gds = false;
   base::HashSet<u32> image_candidates, staged_images;
   const u32 ud_dwords = base::Min(user_sgpr, 16u);
@@ -200,6 +202,7 @@ bool PlanResources(const Program& program,
   struct BindingKey {
     u32 base_sgpr;
     u32 kind;
+    u32 replay_index;
     u32 versions[8];
   };
   base::Vector<BindingKey> keys;
@@ -215,9 +218,14 @@ bool PlanResources(const Program& program,
       untouched = untouched && !scalar_written[base_sgpr + k];
     const bool inline_user_data = base_sgpr + dwords <= ud_dwords && untouched;
     bool runtime_address = false;
+    u32 descriptor_index = index;
     if (!inline_user_data) {
-      const ScalarReplayPlan::Loss loss =
-          replay.LossAt(base_sgpr, dwords, index);
+      auto loss = replay.LossAt(base_sgpr, dwords, index);
+      if (kind == 1 && written && loss == ScalarReplayPlan::kConditional) {
+        descriptor_index = replay.ReachingImageUse(program, base_sgpr, index);
+        if (descriptor_index != index)
+          loss = ScalarReplayPlan::kCovered;
+      }
       if (loss != ScalarReplayPlan::kCovered) {
         if (written && kind == 1 &&
             !(kConditionalImageWrites &&
@@ -236,8 +244,11 @@ bool PlanResources(const Program& program,
       }
     }
     BindingKey key{.base_sgpr = base_sgpr, .kind = kind};
-    for (u32 k = 0; k < dwords && k < 8; k++)
-      key.versions[k] = version[base_sgpr + k];
+    if (descriptor_index != index)
+      key.replay_index = descriptor_index + 1;
+    else
+      for (u32 k = 0; k < dwords && k < 8; k++)
+        key.versions[k] = version[base_sgpr + k];
     for (u32 i = 0; i < keys.size(); i++) {
       if (std::memcmp(&keys[i], &key, sizeof(key)) != 0)
         continue;
@@ -264,7 +275,7 @@ bool PlanResources(const Program& program,
     keys.push_back(key);
     bind[pc] = idx;
     r.resources.push_back({.base_sgpr = base_sgpr,
-                           .use_pc = pc,
+                           .use_pc = program[descriptor_index].pc,
                            .binding = idx,
                            .kind = kind,
                            .written = written,
@@ -421,7 +432,8 @@ bool PlanResources(const Program& program,
       default:
         break;
     }
-    for (const ScalarWrites::Range& range : PossibleScalarWrites(inst).range)
+    for (const ScalarWrites::Range& range :
+         PossibleScalarWrites(inst, false, wave32).range)
       for (u32 k = 0; k < range.count && range.first + k < 136; k++) {
         scalar_written[range.first + k] = true;
         version[range.first + k] = index + 1;
@@ -747,8 +759,8 @@ bool TranslateCs(const Program& program,
     sc.staged_formats[f >> 16] = f & 0xFFFF;
   sc.is_cs = true;
   sc.lds_dwords = lds_dwords * 128;
-  if (!PlanResources(program, sc.lds_dwords, user_sgpr, runtime_mask, r,
-                     sc.cs_bind) ||
+  if (!PlanResources(program, sc.lds_dwords, user_sgpr, runtime_mask, wave32, r,
+                     sc) ||
       r.resources.empty())
     return false;
   r.native_candidates = NativeImageCandidates(program, r, sc.cs_bind);
