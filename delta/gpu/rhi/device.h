@@ -201,6 +201,9 @@ class CommandList : public Object {
   virtual void PopLabel() = 0;
   virtual void InsertLabel(const char* label) = 0;
   virtual void Checkpoint(u64) {}
+  // A number for this recording, unique while the device lives; 0 when the
+  // backend keeps none.
+  virtual u64 Serial() const { return 0; }
 };
 
 // A resource's memory, counted against its pool until the device uncounts it.

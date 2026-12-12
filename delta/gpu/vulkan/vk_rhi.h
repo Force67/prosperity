@@ -17,6 +17,8 @@ struct VulkanOptions {
   const char* validation_layer = nullptr;
   bool sync_validation = false;
   bool checkpoints = false;
+  // Checkpoints only at command-list boundaries, marker (1 << 62) | serial << 1.
+  bool checkpoint_lists = false;
   bool unified_layouts = false;
   // Every barrier covers all commands and all memory (diagnostic).
   bool full_barriers = false;

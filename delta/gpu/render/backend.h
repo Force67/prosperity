@@ -16,6 +16,7 @@ struct BackendOptions {
                      const char*,
                      const char*) = nullptr;
   bool checkpoints = false;
+  bool checkpoint_lists = false;
   const char* cache_dir = nullptr;
 };
 

@@ -252,6 +252,9 @@ void VulkanCommandList::Begin() {
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(cmd, &bi);
+  serial_ = device_.list_serial_.fetch_add(1) + 1;
+  if (device_.checkpoint_lists_)
+    Checkpoint((1ull << 62) | (serial_ << 1));
   if (profile_tag_) {
     if (!prof_pool_) {
       VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -296,6 +299,8 @@ void VulkanCommandList::End() {
     prof_pending_ = profile_tag_;
     spans_pending_ = spans_;
   }
+  if (device_.checkpoint_lists_)
+    Checkpoint((1ull << 62) | (serial_ << 1) | 1);
   vkEndCommandBuffer(cmd);
 }
 

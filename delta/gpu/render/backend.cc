@@ -73,6 +73,7 @@ base::UniquePointer<rhi::Device> CreateBackendDevice(
       vo.on_message = options.on_message;
       vo.sync_validation = options.sync_validation;
       vo.checkpoints = options.checkpoints;
+      vo.checkpoint_lists = options.checkpoint_lists;
       vo.unified_layouts = kVkUnifiedLayouts;
       vo.full_barriers = kVkFullBarriers;
       vo.local_memory_reserve = u64(u32(kLocalMemoryReserveKb)) << 10;

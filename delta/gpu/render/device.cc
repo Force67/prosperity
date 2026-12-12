@@ -29,7 +29,13 @@
 namespace {
 DELTA_OPTION(const char*, kBackend, "DELTA_GPU_BACKEND", "vulkan");
 DELTA_OPTION(const char*, kVkGpu, "DELTA_VK_GPU", nullptr);
-DELTA_OPTION(bool, kCheckpoints, "DELTA_GPU_CHECKPOINTS", false);
+DELTA_OPTION(u32,
+             kCheckpoints,
+             "DELTA_GPU_CHECKPOINTS",
+             0,
+             "NVIDIA checkpoints for naming what a hung queue ran: 1 around "
+             "every draw and dispatch, 2 only where command lists begin and "
+             "end (serialises far less)");
 DELTA_OPTION(bool, kShaderCacheOn, "DELTA_GPU_SHADER_CACHE", true);
 DELTA_OPTION(const char*,
              kShaderCacheDirOpt,
@@ -80,7 +86,8 @@ bool CreateDevice() {
   options.debug_labels = WantDebugUtils() || trace::WantValidation();
   options.validation = trace::WantValidation();
   options.sync_validation = trace::WantSyncValidation();
-  options.checkpoints = kCheckpoints;
+  options.checkpoints = kCheckpoints != 0;
+  options.checkpoint_lists = kCheckpoints == 2;
   options.on_message = trace::OnDeviceMessage;
   const base::String cache_dir = PipelineCacheDir();
   options.cache_dir = cache_dir.empty() ? nullptr : cache_dir.c_str();
@@ -99,13 +106,29 @@ bool CreateDevice() {
 namespace {
 // The shaders behind recent draw checkpoints, so a hang names them.
 struct DrawMarker {
-  u64 marker = 0, vs = 0, ps = 0, gs = 0;
+  u64 marker = 0, vs = 0, ps = 0, gs = 0, list = 0;
 };
 DrawMarker g_draw_markers[4096];
 base::Atomic<u32> g_draw_marker_next{0};
 }  // namespace
 
 void DescribeCheckpoint(u64 marker) {
+  if (marker >> 62 == 1) {
+    const u64 list = (marker & ((1ull << 62) - 1)) >> 1;
+    u32 n = 0;
+    for (const DrawMarker& m : g_draw_markers) {
+      if (m.list != list || !m.marker)
+        continue;
+      if (n++ < 48)
+        BASE_LOGI("gpuvk", "    list {} {} {:#x} vs={:#x} gs={:#x} ps={:#x}",
+                  (unsigned long long)list, m.vs ? "draw" : "dispatch",
+                  (unsigned long long)m.marker, (unsigned long long)m.vs,
+                  (unsigned long long)m.gs, (unsigned long long)m.ps);
+    }
+    BASE_LOGI("gpuvk", "    list {} recorded {} draws and dispatches",
+              (unsigned long long)list, n);
+    return;
+  }
   for (const DrawMarker& m : g_draw_markers)
     if (m.marker == (marker & ~1ull))
       BASE_LOGI("gpuvk", "    = draw vs={:#x} gs={:#x} ps={:#x}",
@@ -127,15 +150,26 @@ void DrawCheckpoint(rhi::CommandList* list,
     DrawMarker& m = g_draw_markers[g_draw_marker_next.fetch_add(1) %
                                    (sizeof(g_draw_markers) /
                                     sizeof(g_draw_markers[0]))];
-    m = {marker, vs, ps, gs};
+    m = {marker, vs, ps, gs, list->Serial()};
   }
-  list->Checkpoint(marker | u32(after));
+  if (kCheckpoints == 1)
+    list->Checkpoint(marker | u32(after));
 }
 
 void DispatchCheckpoint(rhi::CommandList* list, u64 cs_addr, bool after) {
-  if (kCheckpoints)
-    list->Checkpoint((1ull << 63) | ((cs_addr << 1) & ~(1ull << 63)) |
-                     u32(after));
+  if (!kCheckpoints)
+    return;
+  if (kCheckpoints == 2) {
+    if (!after) {
+      DrawMarker& m = g_draw_markers[g_draw_marker_next.fetch_add(1) %
+                                     (sizeof(g_draw_markers) /
+                                      sizeof(g_draw_markers[0]))];
+      m = {cs_addr, 0, cs_addr, 0, list->Serial()};
+    }
+    return;
+  }
+  list->Checkpoint((1ull << 63) | ((cs_addr << 1) & ~(1ull << 63)) |
+                   u32(after));
 }
 
 }  // namespace gpu::render

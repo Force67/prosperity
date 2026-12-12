@@ -292,6 +292,8 @@ class VulkanCommandList final : public rhi::CommandList {
   void PopLabel() override;
   void InsertLabel(const char* label) override;
   void Checkpoint(u64 marker) override;
+  u64 Serial() const override { return serial_; }
+  u64 serial_ = 0;
 
  private:
   VulkanDevice& device_;
@@ -403,6 +405,9 @@ class VulkanDevice final : public rhi::Device {
   void NoteVramExhausted(const char* name, u64 bytes) const;
   VkPipelineStageFlags ShaderStages() const { return shader_stages_; }
   bool full_barriers_ = false;
+  // Checkpoints only where command lists begin and end.
+  bool checkpoint_lists_ = false;
+  base::Atomic<u64> list_serial_{0};
 
   NativeDevice native;
   VkCommandPool command_pool = VK_NULL_HANDLE;
