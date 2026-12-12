@@ -3129,6 +3129,18 @@ void VulkanDevice::Maintain() {
 }
 
 void VulkanDevice::ReportDeviceLoss() {
+  {
+    uint64_t done = 0, sparse_done = 0;
+    vkGetSemaphoreCounterValue(native.device, timeline_, &done);
+    vkGetSemaphoreCounterValue(native.device, sparse_timeline_, &sparse_done);
+    BASE_LOGW("gpuvk",
+              "queue state: submissions {} done of {}, sparse binds {} done "
+              "of {} (next submit waits for {})",
+              (unsigned long long)done, (unsigned long long)submitted_,
+              (unsigned long long)sparse_done,
+              (unsigned long long)sparse_value_,
+              (unsigned long long)sparse_value_);
+  }
   if (fault_reported_)
     return;
   fault_reported_ = true;
