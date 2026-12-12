@@ -8,6 +8,7 @@
 #include "base/containers/span.h"
 #include "base/containers/vector.h"
 #include "base/logging.h"
+#include "gpu/gcn/gcn_resource.h"
 #include "gpu/render/frame.h"
 
 namespace gpu::render {
@@ -77,7 +78,8 @@ bool PrepareGuestMemory(base::Span<const GuestMemoryWindow> windows,
       (writes && !Ensure(s.flags, windows.size() * 4 + 4)))
     return false;
   auto* entries = static_cast<base::Array<u64, 4>*>(s.table.mapped);
-  entries[0] = {0, 0, s.misses.address, 0};
+  // Record zero is the compute shader's header, outside the sorted windows.
+  entries[0] = {gcn::g_direct_table, 0, s.misses.address, gcn::g_direct_misses};
   for (size_t i = 0; i < windows.size(); i++) {
     const GuestMemoryWindow& w = windows[i];
     entries[i + 1] = {w.base, w.base + w.size, w.address,

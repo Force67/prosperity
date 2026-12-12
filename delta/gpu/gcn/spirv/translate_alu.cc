@@ -375,9 +375,11 @@ bool IsVop3b(u32 op) {
 
 void CodeAddress(Translator& t, u32 pc, Id* lo, Id* hi) {
   const u32 off = pc * 4u;
-  if (t.pc_base_var) {
-    const Id p_u = t.m.TypePointer(spv::StorageClass::PushConstant, t.t_u);
+  if (t.pc_base_var || t.pc_draw_word) {
     const auto half = [&](u32 i) {
+      if (t.pc_draw_word)
+        return t.DrawDataDword(t.pc_draw_word + i);
+      const Id p_u = t.m.TypePointer(spv::StorageClass::PushConstant, t.t_u);
       return t.m.Load(t.t_u, t.m.AccessChain(p_u, t.pc_base_var,
                                              {t.U32(t.pc_base_member + i)}));
     };

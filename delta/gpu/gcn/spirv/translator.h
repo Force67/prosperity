@@ -141,6 +141,7 @@ struct Translator {
   u64 program_base = 0;
   Id pc_base_var = 0;
   u32 pc_base_member = 0;
+  u32 pc_draw_word = 0;
   Id scc_var = 0;
   Id state_var = 0;
   Id cbuf_type = 0;

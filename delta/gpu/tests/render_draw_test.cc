@@ -2068,7 +2068,9 @@ TEST(VkDraw, UnifiedNggProgramExportsTriangleConnectivity) {
     GTEST_SKIP() << "LLVMpipe crashes compiling the unified NGG mesh shader";
   alignas(16384) static const u32 gs[4096] = {
       0x7e040305, 0x7e000d02, 0x100000f0, 0x060000f1, 0x7e0202f1, 0x7e0602f0,
-      0x7d840481, 0x02020701, 0x7e040280, 0x7e0602f2, 0xf80008cf, 0x03020100,
+      0x7d840481, 0x02020701, 0x7e040280,
+      0xbe821f00, 0x7e060202,  // s_getpc_b64 s[2:3], v_mov_b32 v3, s2
+      0xf80008cf, 0x03020100,
       0x7e0802ff, 0x00200400, 0xbefe0481, 0xf8000941, 0x00000004, 0xbefe04c1,
       0xbefc03ff, 0x00001003, 0xbf900009, 0xbf810000};
   const u32 ps[4096] = {0x7e0002f2, 0x7e020280, 0xf800080f, 0x00010100,
@@ -2094,6 +2096,8 @@ TEST(VkDraw, UnifiedNggProgramExportsTriangleConnectivity) {
   alignas(65536) static base::Array<u8, 65536> target{};
   gpu::render::DrawInfo draw;
   draw.recomp = &kProgram;
+  // Position.w receives the low word of the PC after s_getpc, 1.0f.
+  draw.vs_addr = 0x103f800000ull - 10 * sizeof(u32);
   draw.prim_type = 1;
   draw.vertex_count = 3;
   draw.rt_base = draw.mrt_base[0] = reinterpret_cast<u64>(target.data());

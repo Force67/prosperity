@@ -57,7 +57,11 @@ struct ShaderAttr {
 constexpr u32 kMaxCbufBindings = 15;
 constexpr u32 kIndirectCbufBindings = 64;
 constexpr u32 kIndirectGsUserDataAddr = kIndirectCbufBindings + 2 * 32;
-constexpr u32 kIndirectDrawDwords = kIndirectGsUserDataAddr + 4;
+constexpr u32 kIndirectEsCode = kIndirectGsUserDataAddr + 2;
+constexpr u32 kIndirectGsCode = kIndirectEsCode + 2;
+constexpr u32 kIndirectDirectTable = kIndirectGsCode + 2;
+constexpr u32 kIndirectDirectMisses = kIndirectDirectTable + 2;
+constexpr u32 kIndirectDrawDwords = kIndirectDirectMisses + 2;
 constexpr u32 kCbufDwords = 4096;
 
 struct ShaderCbuf {

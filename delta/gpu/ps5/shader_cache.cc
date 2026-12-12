@@ -214,7 +214,7 @@ const gcn::Recompiled& GetGraphicsShader(const GraphicsShaderState& state) {
   key.direct_table = gcn::g_direct_table;
   key.baked = state.baked_variant;
   if (state.ngg.gs_code) {
-    // NGG modules may bake their code address in for s_getpc.
+    // Mesh probes select the shader by its guest address.
     key.code_base = state.vs_addr ^ (reinterpret_cast<u64>(state.ngg.gs_code)
                                      << 1);
     key.gs = CodeHash(reinterpret_cast<u64>(state.ngg.gs_code), 4096);

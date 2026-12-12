@@ -2372,10 +2372,15 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
                 sizeof(d.vs_user_data));
     std::memcpy(offsets + gpu::gcn::kIndirectCbufBindings + 32, d.ps_user_data,
                 sizeof(d.ps_user_data));
-    offsets[gpu::gcn::kIndirectGsUserDataAddr] =
-        static_cast<u32>(d.gs_user_data_addr);
-    offsets[gpu::gcn::kIndirectGsUserDataAddr + 1] =
-        static_cast<u32>(d.gs_user_data_addr >> 32);
+    const auto address = [&](u32 word, u64 value) {
+      offsets[word] = static_cast<u32>(value);
+      offsets[word + 1] = static_cast<u32>(value >> 32);
+    };
+    address(gpu::gcn::kIndirectGsUserDataAddr, d.gs_user_data_addr);
+    address(gpu::gcn::kIndirectEsCode, d.vs_addr);
+    address(gpu::gcn::kIndirectGsCode, d.gs_addr);
+    address(gpu::gcn::kIndirectDirectTable, gpu::gcn::g_direct_table);
+    address(gpu::gcn::kIndirectDirectMisses, gpu::gcn::g_direct_misses);
     std::memcpy(g_ring.ubo_map + next, offsets, sizeof(offsets));
     const u32 table_offset = static_cast<u32>(next);
     list->SetBindGroup(1, g_ring.indirect_cbuf_sets[g_frame.slot_idx],

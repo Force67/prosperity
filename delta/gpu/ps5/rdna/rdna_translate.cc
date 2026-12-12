@@ -3617,8 +3617,6 @@ bool TranslateMesh(Program es_program,
       t.m.TypePointer(spv::StorageClass::Workgroup, t.m.TypeArray(t.t_u, 2)),
       spv::StorageClass::Workgroup);
   const Id count_ptr = t.m.TypePointer(spv::StorageClass::Workgroup, t.t_u);
-  // s_getpc reads the code address baked in below; the cache keys NGG
-  // modules by that address.
   r.direct_vs = r.direct;
   StageContext direct_decl;
   if (r.direct_vs)
@@ -3717,7 +3715,8 @@ bool TranslateMesh(Program es_program,
     sc.lds_var = lds;
     sc.lds_dwords = cfg.lds_dwords;
     const Program& program = half ? gs_program : es_program;
-    t.program_base = reinterpret_cast<u64>(half ? cfg.gs_code : es_code);
+    t.pc_draw_word = half && cfg.separate_es ? gpu::gcn::kIndirectGsCode
+                                              : gpu::gcn::kIndirectEsCode;
     if (r.direct_vs) {
       PlanDirect(program, sc);
       sc.cs_guest_translate = direct_decl.cs_guest_translate;

@@ -1,6 +1,7 @@
 #include "base/arch.h"
 
 #include <gtest/gtest.h>
+#include <cstring>
 
 #include "base/containers/array.h"
 #include "base/containers/vector.h"
@@ -245,6 +246,60 @@ TEST(RdnaSpirv, GuestMapAndWideAtomicShareOneBufferLayout) {
     i += count;
   }
   EXPECT_EQ(strides, 1u);
+}
+
+TEST(RdnaSpirv, GuestMapFallbackIsIndependentOfDeviceAddresses) {
+  alignas(256) static const u32 code[] = {
+      0xdc308000, 0x01000000,  // global_load_dword v1, v0, s[0:1]
+      0xdc708000, 0x00020100,  // global_store_dword v0, v1, s[2:3]
+      kEndPgm};
+  const u64 table = gpu::gcn::g_direct_table;
+  const u64 misses = gpu::gcn::g_direct_misses;
+  const auto compile = [](u64 base) {
+    gpu::gcn::g_direct_table = base;
+    gpu::gcn::g_direct_misses = base + 0x8000000;
+    gpu::rdna::NextProgramGeneration();
+    return gpu::rdna::RecompileCompute({.cs_code = code, .user_sgpr = 4});
+  };
+  const auto first = compile(0x1005460000);
+  const auto second = compile(0x2041800000);
+  gpu::gcn::g_direct_table = table;
+  gpu::gcn::g_direct_misses = misses;
+  ASSERT_TRUE(first.ok && second.ok);
+  ASSERT_GE(first.guest_memory_binding, 0);
+  EXPECT_EQ(first.spirv, second.spirv);
+}
+
+TEST(RdnaSpirv, MeshShaderSurvivesCodeAndDeviceRelocation) {
+  alignas(16384) static const u32 code[4096] = {
+      0xbe821f00,  // s_getpc_b64 s[2:3]
+      0x7e040202,  // v_mov_b32 v2, s2
+      0xf80008cf, 0x03020100,  // exp pos0
+      0xf8000941, 0x00000004,  // exp prim
+      0xbefc03ff, 0x00001003, 0xbf900009, kEndPgm};
+  alignas(16384) static u32 relocated[4096];
+  std::memcpy(relocated, code, sizeof(code));
+  const u64 table = gpu::gcn::g_direct_table;
+  const u64 misses = gpu::gcn::g_direct_misses;
+  const auto compile = [](const u32* gs, u64 base) {
+    gpu::gcn::g_direct_table = base;
+    gpu::gcn::g_direct_misses = base + 0x8000000;
+    gpu::rdna::NextProgramGeneration();
+    const u32 data[32]{};
+    const gpu::rdna::NggConfig cfg{gs, 64, 3, 3, 1, 128, 0, false};
+    return gpu::rdna::Recompile({.vs_code = gs,
+                                 .vs_user_data = data,
+                                 .ps_user_data = data,
+                                 .ngg = &cfg});
+  };
+  const auto first = compile(code, 0x1005460000);
+  const auto second = compile(relocated, 0x2041800000);
+  gpu::gcn::g_direct_table = table;
+  gpu::gcn::g_direct_misses = misses;
+  ASSERT_TRUE(first.ok && second.ok);
+  ASSERT_TRUE(first.direct_vs);
+  ASSERT_FALSE(first.mesh_spirv.empty());
+  EXPECT_EQ(first.mesh_spirv, second.mesh_spirv);
 }
 
 TEST(RdnaSpirv, MeshFormatTableHasNoPushConstantStride) {

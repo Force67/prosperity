@@ -80,7 +80,8 @@ void DeclareGuestMemory(Translator& t,
   const Id count =
       t.Shr(t.m.Emit(spv::Op::OpArrayLength, t.t_u, {sc.cs_guest_table, 0}),
             t.U32(2));
-  t.m.Store(lo, zero);
+  // Compute reserves record zero for the current device addresses.
+  t.m.Store(lo, sc.is_cs ? t.U32(1) : zero);
   t.m.Store(hi, count);
   const Id ptr = t.m.TypePointer(spv::StorageClass::StorageBuffer, wide);
   const auto field = [&](Id record, u32 member) {
@@ -236,6 +237,17 @@ void DeclareDirectMemory(Translator& t, StageContext& sc) {
       wide, t.m.TypeFunction(wide, {wide, t.t_u, t.t_u}), {wide, t.t_u, t.t_u},
       &args, spv::FunctionControlMask::DontInline);
   t.m.Name(sc.cs_guest_translate, "translate_direct_address");
+  const auto device_address = [&](u32 field, u64 address) {
+    if (!sc.is_cs && t.indirect_cbufs) {
+      const u32 word = field == 0 ? kIndirectDirectTable : kIndirectDirectMisses;
+      return Pair(t, t.DrawDataDword(word), t.DrawDataDword(word + 1));
+    }
+    if (!sc.is_cs || !sc.cs_guest_table)
+      return constant(address);
+    const Id ptr = t.m.TypePointer(spv::StorageClass::StorageBuffer, wide);
+    return t.m.Load(wide, t.m.AccessChain(ptr, sc.cs_guest_table,
+                                         {t.U32(0), t.U32(field)}));
+  };
   const Id rel = t.m.Emit(spv::Op::OpISub, wide, {args[0], constant(kBase)});
   const Id inside =
       t.m.Emit(spv::Op::OpULessThan, t.t_bool, {rel, constant(kDirectSize)});
@@ -254,7 +266,7 @@ void DeclareDirectMemory(Translator& t, StageContext& sc) {
       t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, wide);
   const Id slot = t.m.Emit(
       spv::Op::OpIAdd, wide,
-      {constant(gpu::gcn::g_direct_table),
+      {device_address(0, g_direct_table),
        t.m.Emit(spv::Op::OpShiftLeftLogical, wide, {index, t.U32(3)})});
   const Id root =
       t.m.Emit(spv::Op::OpLoad, wide,
@@ -357,7 +369,7 @@ void DeclareDirectMemory(Translator& t, StageContext& sc) {
       return t.m.Emit(
           spv::Op::OpConvertUToPtr, u32_ptr,
           {t.m.Emit(spv::Op::OpIAdd, wide,
-                    {constant(gpu::gcn::g_direct_misses), Wide(t, byte)})});
+                    {device_address(3, g_direct_misses), Wide(t, byte)})});
     };
     const Id device = t.U32(static_cast<u32>(spv::Scope::Device));
     const Id zero = t.U32(0);
