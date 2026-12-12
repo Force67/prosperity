@@ -1586,11 +1586,13 @@ void Ir::PromoteFunction(u32 f) {
     if (!v.bad && v.owner == f && !IsAggregate(p.leaf))
       SlotOf(p);
   }
-  // Each block's value per slot: a dense table unless that gets large.
+  // Large compute shaders often use 5-6 million cells. A dense table
+  // avoids rehashing millions of block/slot pairs during promotion.
+  constexpr u64 kMaxDenseBytes = 64ull << 20;
   const u64 cells = u64{nblocks} * slots_.size();
   cur_dense_.clear();
   cur_.Clear(256);
-  if (cells <= (1u << 22))
+  if (cells <= kMaxDenseBytes / sizeof(u32))
     cur_dense_.resize(cells, 0);
   sealed_.assign(nblocks, 0);
   filled_.assign(nblocks, 0);
