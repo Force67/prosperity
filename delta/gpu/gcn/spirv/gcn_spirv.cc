@@ -3408,6 +3408,8 @@ void DeclareGfxGuestMemory(Translator& t,
     return;
   const Id table = sc.cs_guest_table, translate = sc.cs_guest_translate;
   DeclareGuestMemory(t, sc, static_cast<u32>(r.guest_memory_binding), 2);
+  // A read-only binding can alias bytes this stage writes through FLAT.
+  t.gfx_flat_writes = writes;
   sc.gfx_guest_table = sc.cs_guest_table;
   sc.gfx_guest_translate = sc.cs_guest_translate;
   sc.cs_guest_table = table;

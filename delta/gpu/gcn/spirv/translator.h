@@ -150,6 +150,7 @@ struct Translator {
   Id cbuf_ring = 0, cbuf_offsets = 0;
   base::HashMap<u32, Id> cbuf_vars;
   Id raw_block32 = 0, raw_block64 = 0;
+  bool gfx_flat_writes = false;
   Id lds_buf_var = 0;
   base::HashMap<u32, Id> gfx_buf_vars;
   // Graphics buffer bindings the shader writes, and their variables.
@@ -884,8 +885,10 @@ struct Translator {
     m.Decorate(v, spv::Decoration::Binding, {binding});
     if (gfx_buf_written.count(binding))
       gfx_written_vars.insert(v);
-    else
+    else if (!gfx_flat_writes)
       m.Decorate(v, spv::Decoration::NonWritable);
+    if (gfx_flat_writes)
+      m.Decorate(v, spv::Decoration::Aliased);
     m.Name(v, "rawbuf" + base::ToString(binding));
     gfx_buf_vars[binding] = v;
     return v;
