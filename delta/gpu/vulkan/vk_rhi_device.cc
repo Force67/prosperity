@@ -44,11 +44,16 @@ struct NvmlProcess {
   unsigned gpu_instance, compute_instance;
 };
 using NvmlProcesses = int (*)(void*, unsigned*, NvmlProcess*);
+struct NvmlMemory {
+  unsigned long long total, free, used;
+};
+using NvmlMemoryInfo = int (*)(void*, NvmlMemory*);
 struct Nvml {
   void* device = nullptr;
   NvmlProcesses compute = nullptr, graphics = nullptr;
+  NvmlMemoryInfo memory_info = nullptr;
   base::Mutex mutex;
-  u64 used = 0, at_ns = 0;
+  u64 used = 0, device_used = 0, at_ns = 0;
 };
 Nvml g_nvml;
 
@@ -69,6 +74,8 @@ void OpenNvml(const u8 (&uuid)[VK_UUID_SIZE]) {
       dlsym(lib, "nvmlDeviceGetComputeRunningProcesses_v3"));
   g_nvml.graphics = reinterpret_cast<NvmlProcesses>(
       dlsym(lib, "nvmlDeviceGetGraphicsRunningProcesses_v3"));
+  g_nvml.memory_info =
+      reinterpret_cast<NvmlMemoryInfo>(dlsym(lib, "nvmlDeviceGetMemoryInfo"));
   char name[64];
   std::snprintf(name, sizeof(name),
                 "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
@@ -105,7 +112,17 @@ u64 NvmlProcessUsage(bool fresh = false) {
         used = base::Max<u64>(used, procs[i].used);
   }
   g_nvml.used = used;
+  NvmlMemory memory;
+  if (g_nvml.memory_info && !g_nvml.memory_info(g_nvml.device, &memory))
+    g_nvml.device_used = memory.used;
   return used;
+}
+
+// VRAM every process on the GPU holds, as of the last NvmlProcessUsage; 0
+// without NVML.
+u64 NvmlDeviceUsage() {
+  base::LockGuard<base::Mutex> lock(g_nvml.mutex);
+  return g_nvml.device_used;
 }
 }  // namespace
 
@@ -2847,7 +2864,16 @@ void VulkanDevice::QueryMemoryBudget(u64* used, u64* budget) const {
       *used += b.heapUsage[i];
       *budget += b.heapBudget[i];
     }
-  *used = base::Max(*used, NvmlProcessUsage());
+  const u64 process = NvmlProcessUsage();
+  *used = base::Max(*used, process);
+  const u64 device = NvmlDeviceUsage();
+  if (limits_.device_cap && device) {
+    const u64 others = device > process ? device - process : 0;
+    // 0 would read as "no budget known".
+    *budget = base::Min(*budget, limits_.device_cap > others
+                                     ? limits_.device_cap - others
+                                     : 1);
+  }
 }
 
 // Applies the renderer's limits. The driver's budget counts every process on

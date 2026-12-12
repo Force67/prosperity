@@ -35,6 +35,13 @@ DELTA_OPTION(u32,
              "VRAM, 1 to 5 GiB");
 
 DELTA_OPTION(u32,
+             kVramDeviceCapMb,
+             "DELTA_GPU_VRAM_DEVICE_CAP_MB",
+             0,
+             "The most VRAM all processes on the GPU may hold together, as "
+             "nvidia-smi counts it; the budget shrinks by what other "
+             "processes hold. 0 for no cap");
+DELTA_OPTION(u32,
              kSpillCapMb,
              "DELTA_GPU_SPILL_CAP_MB",
              8192,
@@ -449,11 +456,13 @@ void ApplyMemoryLimits() {
   rhi::MemoryLimits limits =
       MemoryLimitsFor(device.caps(), kVramBudgetMb, kVramHeadroomMb);
   limits.emulate_split = device.caps().unified_memory && SplitsMemory();
+  limits.device_cap = u64(u32(kVramDeviceCapMb)) << 20;
   device.SetMemoryLimits(limits);
   BASE_LOGI("gpumem",
-            "VRAM limits: cap {} MiB (0: none), headroom {} MiB, "
-            "CPU-writable {} MiB{}",
-            limits.vram_cap >> 20, limits.vram_headroom >> 20,
+            "VRAM limits: cap {} MiB (0: none), device cap {} MiB, headroom "
+            "{} MiB, CPU-writable {} MiB{}",
+            limits.vram_cap >> 20, limits.device_cap >> 20,
+            limits.vram_headroom >> 20,
             limits.rebar_cap >> 20,
             limits.emulate_split ? ", split emulated on unified memory" : "");
 }

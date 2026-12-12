@@ -149,6 +149,9 @@ struct MemoryLimits {
   u64 vram_headroom = 0;
   // The most VRAM this device's own resources may hold; 0 for no cap.
   u64 vram_cap = 0;
+  // The most VRAM every process on the GPU may hold together, as nvidia-smi
+  // and external watchdogs count it; 0 for no cap.
+  u64 device_cap = 0;
   // The most CPU-writable VRAM (resizable BAR); 0 for no cap.
   u64 rebar_cap = 0;
   // Unified memory run as if discrete: what the limits refuse VRAM counts as
