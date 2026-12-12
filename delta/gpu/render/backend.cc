@@ -21,6 +21,13 @@
 
 namespace {
 DELTA_OPTION(bool, kVkUnifiedLayouts, "DELTA_VK_UNIFIED_LAYOUTS", false);
+DELTA_OPTION(u32,
+             kLocalMemoryReserveKb,
+             "DELTA_GPU_LOCAL_MEMORY_RESERVE_KB",
+             0,
+             "Local memory per shader invocation to reserve at start-up; the "
+             "NVIDIA driver adds a pool for every larger need, so reserving "
+             "the largest first stops them stacking up");
 DELTA_OPTION(bool,
              kVkFullBarriers,
              "DELTA_VK_FULL_BARRIERS",
@@ -68,6 +75,7 @@ base::UniquePointer<rhi::Device> CreateBackendDevice(
       vo.checkpoints = options.checkpoints;
       vo.unified_layouts = kVkUnifiedLayouts;
       vo.full_barriers = kVkFullBarriers;
+      vo.local_memory_reserve = u64(u32(kLocalMemoryReserveKb)) << 10;
       vo.pipeline_stats = gpu::kPipelineStats;
       vo.vram_trace = gpu::kVramTrace;
       vo.describe_checkpoint = DescribeCheckpoint;

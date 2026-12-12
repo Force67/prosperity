@@ -363,6 +363,10 @@ class VulkanDevice final : public rhi::Device {
   // The driver reserves the largest local memory of any pipeline for every
   // resident thread.
   void ChargeLocalMemory(u64 bytes, const char* what);
+  void ReserveLocalMemory(u64 bytes);
+  VkDescriptorSetLayout reserve_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout reserve_layout_ = VK_NULL_HANDLE;
+  VkPipeline reserve_pipeline_ = VK_NULL_HANDLE;
   void TraceUntrackedVram(const char* what, u64 detail);
   // Logs what one call grew this process's VRAM by, with DELTA_GPU_VRAM_TRACE.
   void TraceVramGrowth(const char* what, u64 before, u64 id);
