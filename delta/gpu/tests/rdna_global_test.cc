@@ -174,6 +174,43 @@ TEST_F(RdnaGlobal, ScalarLoadFromFirstLaneAddressUsesGuestMap) {
   EXPECT_EQ(dest[0], src[0]);
 }
 
+TEST_F(RdnaGlobal, GuestStoreAfterCachedReadsMarksWindowDirty) {
+  auto& page = PageForDispatch();
+  page[0] = 0x12345678;
+  page[1] = 0x87654321;
+  Global(0x0c, 0, 3, 0);
+  Global(0x0c, 0, 4, 0, 4);
+  Global(0x1c, 0, 4, 0, 8);
+  Global(0x1c, 0, 3, 0, 12);
+  Run(reinterpret_cast<u64>(page.data()), 0);
+  EXPECT_EQ(page[2], page[1]);
+  EXPECT_EQ(page[3], page[0]);
+}
+
+TEST_F(RdnaGlobal, RepeatedStoresFollowWindowChanges) {
+  auto& a = PageForDispatch();
+  auto& b = PageForDispatch();
+  b.fill(0x23456789);
+  program_ = {
+      0x34000082,  // v_lshlrev_b32 v0, 2, v0
+      0xbe8403c0,  // s_mov_b32 s4, 64
+      0x7e060204,  // v_mov_b32 v3, s4
+  };
+  Global(0x1c, 0, 3, 0);
+  program_.push_back(0x80848104);  // s_sub_u32 s4, s4, 1
+  program_.push_back(0xbf078004);  // s_cmp_lg_u32 s4, 0
+  program_.push_back(0xbf85fffa);  // s_cbranch_scc1 -6
+  Global(0x0c, 0, 4, 2);
+  Global(0x1c, 0, 3, 2);
+  Global(0x1c, 0, 4, 0, 256);
+  Run(reinterpret_cast<u64>(a.data()), reinterpret_cast<u64>(b.data()), 64);
+  for (u32 lane = 0; lane < 64; ++lane) {
+    EXPECT_EQ(a[lane], 1u);
+    EXPECT_EQ(a[lane + 64], 0x23456789u);
+    EXPECT_EQ(b[lane], 1u);
+  }
+}
+
 TEST_F(RdnaGlobal, FlatStoreUsesVectorAddressAfterScalarClobber) {
   auto& dest = PageForDispatch();
   program_ = {

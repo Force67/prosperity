@@ -25,7 +25,7 @@ struct TableSet {
   bool busy = false;
 };
 base::Vector<TableSet> g_sets;
-constexpr u32 kMissSlots = 63;
+constexpr u32 kMissSlots = gcn::kDirectMissSlots;
 
 bool Ensure(Buffer& out,
             u64 bytes,

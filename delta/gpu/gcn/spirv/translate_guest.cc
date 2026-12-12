@@ -39,6 +39,45 @@ Id Pair(Translator& t, Id lo, Id hi) {
                   {Wide(t, lo), t.m.Emit(spv::Op::OpShiftLeftLogical, wide,
                                          {Wide(t, hi), t.U32(32)})});
 }
+
+void RecordGuestMiss(Translator& t, Id misses, Id address) {
+  const Id wide = t.m.TypeInt(64, false);
+  const Id store = t.m.NewBlock(), stored = t.m.NewBlock();
+  const Id u32_ptr =
+      t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u);
+  const auto at = [&](Id byte) {
+    return t.m.Emit(spv::Op::OpConvertUToPtr, u32_ptr,
+                    {t.m.Emit(spv::Op::OpIAdd, wide, {misses, Wide(t, byte)})});
+  };
+  const Id device = t.U32(static_cast<u32>(spv::Scope::Device));
+  const Id zero = t.U32(0);
+  const Id count =
+      t.m.Emit(spv::Op::OpAtomicLoad, t.t_u, {at(zero), device, zero});
+  const Id reserve = t.m.NewBlock(), reserved = t.m.NewBlock();
+  const Id has_room = t.Ult(count, t.U32(kDirectMissSlots));
+  t.m.SelectionMerge(stored);
+  t.m.BranchConditional(has_room, reserve, stored);
+  t.m.OpenBlock(reserve);
+  const Id n = t.m.Emit(spv::Op::OpAtomicIAdd, t.t_u,
+                        {at(zero), device, zero, t.U32(1)});
+  const Id has_slot = t.Ult(n, t.U32(kDirectMissSlots));
+  t.m.SelectionMerge(reserved);
+  t.m.BranchConditional(has_slot, store, reserved);
+  t.m.OpenBlock(store);
+  const Id offset = t.Add(t.U32(8), t.Mul(n, t.U32(8)));
+  t.m.Emit(spv::Op::OpAtomicExchange, t.t_u,
+           {at(offset), device, zero,
+            t.m.Emit(spv::Op::OpUConvert, t.t_u, {address})});
+  t.m.Emit(spv::Op::OpAtomicExchange, t.t_u,
+           {at(t.Add(offset, t.U32(4))), device, zero,
+            t.m.Emit(spv::Op::OpUConvert, t.t_u,
+                     {t.m.Emit(spv::Op::OpShiftRightLogical, wide,
+                               {address, t.U32(32)})})});
+  t.m.Branch(reserved);
+  t.m.OpenBlock(reserved);
+  t.m.Branch(stored);
+  t.m.OpenBlock(stored);
+}
 }  // namespace
 
 void DeclareGuestMemory(Translator& t,
@@ -56,9 +95,10 @@ void DeclareGuestMemory(Translator& t,
   t.m.Decorate(sc.cs_guest_table, spv::Decoration::NonWritable);
   t.m.Name(sc.cs_guest_table, "guest_address_map");
   const Id p_wide = t.m.TypePointer(spv::StorageClass::Private, wide);
-  for (Id* cache : {&sc.cs_guest_lo, &sc.cs_guest_hi, &sc.cs_guest_delta})
-    *cache = t.m.Variable(p_wide, spv::StorageClass::Private,
-                          t.m.ConstNull(wide));
+  Id cached_lo, cached_hi, cached_delta;
+  for (Id* cache : {&cached_lo, &cached_hi, &cached_delta})
+    *cache =
+        t.m.Variable(p_wide, spv::StorageClass::Private, t.m.ConstNull(wide));
   // A read no window holds (a pointer only the GPU resolved) goes through
   // the direct page table, straight to guest memory.
   Id direct_translate = 0;
@@ -71,13 +111,36 @@ void DeclareGuestMemory(Translator& t,
       wide, t.m.TypeFunction(wide, {wide, t.t_u, t.t_u}), {wide, t.t_u, t.t_u},
       &args, spv::FunctionControlMask::DontInline);
   t.m.Name(sc.cs_guest_translate, "translate_guest_address");
-  sc.cs_guest_cached = sc.cs_guest_translate;
   const Id function_ptr = t.m.TypePointer(spv::StorageClass::Function, t.t_u);
   const Id lo = t.m.Emit(spv::Op::OpVariable, function_ptr,
                          {static_cast<u32>(spv::StorageClass::Function)});
   const Id hi = t.m.Emit(spv::Op::OpVariable, function_ptr,
                          {static_cast<u32>(spv::StorageClass::Function)});
   const Id zero = t.U32(0), zero64 = Wide(t, zero);
+  // Keep the last-window check in this helper. Inlining it at every load
+  // adds thousands of branches and phis to large compute shaders.
+  // A read hit cannot authorize a store. Only reuse a window for stores
+  // once this invocation has checked write access and marked it dirty.
+  const Id cached_write = t.m.Variable(t.p_priv_u, spv::StorageClass::Private,
+                                       t.m.ConstNull(t.t_u));
+  const Id address = args[0];
+  const Id limit = t.m.Emit(spv::Op::OpIAdd, wide, {address, Wide(t, args[1])});
+  const Id aligned = t.IsZero(
+      t.And(t.m.Emit(spv::Op::OpUConvert, t.t_u, {address}), t.U32(3)));
+  Id hit = t.LAnd(t.Uge(t.m.Load(t.t_u, cached_write), args[2]), aligned);
+  hit = t.LAnd(hit, t.m.Emit(spv::Op::OpULessThan, t.t_bool, {address, limit}));
+  hit = t.LAnd(hit, t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool,
+                             {t.m.Load(wide, cached_lo), address}));
+  hit = t.LAnd(hit, t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool,
+                             {limit, t.m.Load(wide, cached_hi)}));
+  const Id fast = t.m.NewBlock(), search = t.m.NewBlock();
+  t.m.SelectionMerge(search);
+  t.m.BranchConditional(hit, fast, search);
+  t.m.OpenBlock(fast);
+  const Id near =
+      t.m.Emit(spv::Op::OpIAdd, wide, {address, t.m.Load(wide, cached_delta)});
+  t.m.EmitVoid(spv::Op::OpReturnValue, {near});
+  t.m.OpenBlock(search);
   const Id count =
       t.Shr(t.m.Emit(spv::Op::OpArrayLength, t.t_u, {sc.cs_guest_table, 0}),
             t.U32(2));
@@ -123,7 +186,7 @@ void DeclareGuestMemory(Translator& t,
                           {Wide(t, args[1]),
                            t.m.Emit(spv::Op::OpISub, wide, {end, args[0]})}));
   const Id low_address = t.m.Emit(spv::Op::OpUConvert, t.t_u, {args[0]});
-  valid = t.LAnd(valid, t.IsZero(t.And(low_address, t.U32(3))));
+  valid = t.LAnd(valid, aligned);
   const Id dirty = field(record, 3);
   const Id writing = t.IsNonZero(args[2]);
   const Id can_write =
@@ -145,36 +208,11 @@ void DeclareGuestMemory(Translator& t,
                t.IsNonZero(args[1])),
         t.LAnd(t.m.Emit(spv::Op::OpINotEqual, t.t_bool, {args[0], zero64}),
                t.m.Emit(spv::Op::OpINotEqual, t.t_bool, {misses, zero64})));
-    const Id record_miss = t.m.NewBlock(), store_miss = t.m.NewBlock(),
-             stored = t.m.NewBlock(), reported = t.m.NewBlock();
+    const Id record_miss = t.m.NewBlock(), reported = t.m.NewBlock();
     t.m.SelectionMerge(reported);
     t.m.BranchConditional(report, record_miss, reported);
     t.m.OpenBlock(record_miss);
-    const Id u32_ptr =
-        t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u);
-    const auto at = [&](Id byte) {
-      return t.m.Emit(
-          spv::Op::OpConvertUToPtr, u32_ptr,
-          {t.m.Emit(spv::Op::OpIAdd, wide, {misses, Wide(t, byte)})});
-    };
-    const Id device = t.U32(static_cast<u32>(spv::Scope::Device));
-    const Id slot = t.m.Emit(spv::Op::OpAtomicIAdd, t.t_u,
-                             {at(zero), device, zero, t.U32(1)});
-    const Id has_slot = t.Ult(slot, t.U32(63));
-    t.m.SelectionMerge(stored);
-    t.m.BranchConditional(has_slot, store_miss, stored);
-    t.m.OpenBlock(store_miss);
-    const Id offset = t.Add(t.U32(8), t.Mul(slot, t.U32(8)));
-    t.m.Emit(spv::Op::OpAtomicExchange, t.t_u,
-             {at(offset), device, zero,
-              t.m.Emit(spv::Op::OpUConvert, t.t_u, {args[0]})});
-    t.m.Emit(spv::Op::OpAtomicExchange, t.t_u,
-             {at(t.Add(offset, t.U32(4))), device, zero,
-              t.m.Emit(spv::Op::OpUConvert, t.t_u,
-                       {t.m.Emit(spv::Op::OpShiftRightLogical, wide,
-                                 {args[0], t.U32(32)})})});
-    t.m.Branch(stored);
-    t.m.OpenBlock(stored);
+    RecordGuestMiss(t, misses, args[0]);
     t.m.Branch(reported);
     t.m.OpenBlock(reported);
   }
@@ -197,9 +235,11 @@ void DeclareGuestMemory(Translator& t,
     t.m.Store(cache, t.m.Emit(spv::Op::OpSelect, wide,
                               {valid, value, t.m.Load(wide, cache)}));
   };
-  keep(sc.cs_guest_lo, base);
-  keep(sc.cs_guest_hi, end);
-  keep(sc.cs_guest_delta, delta);
+  keep(cached_lo, base);
+  keep(cached_hi, end);
+  keep(cached_delta, delta);
+  t.m.Store(cached_write,
+            t.SelectB(valid, args[2], t.m.Load(t.t_u, cached_write)));
   Id result =
       t.m.Emit(spv::Op::OpSelect, wide, {valid, translated, zero64});
   if (direct_translate) {
@@ -359,47 +399,11 @@ void DeclareDirectMemory(Translator& t, StageContext& sc) {
         t.LAnd(inside, t.m.Emit(spv::Op::OpLogicalNot, t.t_bool, {held})),
         t.LAnd(reading, t.m.Emit(spv::Op::OpINotEqual, t.t_bool,
                                  {args[0], constant(0)})));
-    const Id record = t.m.NewBlock(), store = t.m.NewBlock(),
-             stored = t.m.NewBlock(), reported = t.m.NewBlock();
+    const Id record = t.m.NewBlock(), reported = t.m.NewBlock();
     t.m.SelectionMerge(reported);
     t.m.BranchConditional(report, record, reported);
     t.m.OpenBlock(record);
-    const Id u32_ptr =
-        t.m.TypePointer(spv::StorageClass::PhysicalStorageBuffer, t.t_u);
-    const auto at = [&](Id byte) {
-      return t.m.Emit(
-          spv::Op::OpConvertUToPtr, u32_ptr,
-          {t.m.Emit(spv::Op::OpIAdd, wide,
-                    {device_address(3, g_direct_misses), Wide(t, byte)})});
-    };
-    const Id device = t.U32(static_cast<u32>(spv::Scope::Device));
-    const Id zero = t.U32(0);
-    const Id count =
-        t.m.Emit(spv::Op::OpAtomicLoad, t.t_u, {at(zero), device, zero});
-    const Id reserve = t.m.NewBlock(), reserved = t.m.NewBlock();
-    const Id has_room = t.Ult(count, t.U32(kDirectMissSlots));
-    t.m.SelectionMerge(stored);
-    t.m.BranchConditional(has_room, reserve, stored);
-    t.m.OpenBlock(reserve);
-    const Id n = t.m.Emit(spv::Op::OpAtomicIAdd, t.t_u,
-                          {at(zero), device, zero, t.U32(1)});
-    const Id has_slot = t.Ult(n, t.U32(kDirectMissSlots));
-    t.m.SelectionMerge(reserved);
-    t.m.BranchConditional(has_slot, store, reserved);
-    t.m.OpenBlock(store);
-    const Id offset = t.Add(t.U32(8), t.Mul(n, t.U32(8)));
-    t.m.Emit(spv::Op::OpAtomicExchange, t.t_u,
-             {at(offset), device, zero,
-              t.m.Emit(spv::Op::OpUConvert, t.t_u, {args[0]})});
-    t.m.Emit(spv::Op::OpAtomicExchange, t.t_u,
-             {at(t.Add(offset, t.U32(4))), device, zero,
-              t.m.Emit(spv::Op::OpUConvert, t.t_u,
-                       {t.m.Emit(spv::Op::OpShiftRightLogical, wide,
-                                 {args[0], t.U32(32)})})});
-    t.m.Branch(reserved);
-    t.m.OpenBlock(reserved);
-    t.m.Branch(stored);
-    t.m.OpenBlock(stored);
+    RecordGuestMiss(t, device_address(3, g_direct_misses), args[0]);
     t.m.Branch(reported);
     t.m.OpenBlock(reported);
   }
@@ -427,35 +431,8 @@ Id CsGuestAddress(Translator& t,
   if (sc.direct && !write)
     sc.r->direct_reads = true;
   const Id wide = t.m.TypeInt(64, false);
-  if (write || sc.cs_guest_translate != sc.cs_guest_cached)
-    return t.m.Emit(spv::Op::OpFunctionCall, wide,
-                    {sc.cs_guest_translate, address, bytes, t.U32(write)});
-  // Writes always search: the search also marks the window written.
-  const Id end = t.m.Emit(spv::Op::OpIAdd, wide, {address, Wide(t, bytes)});
-  Id hit = t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool,
-                    {t.m.Load(wide, sc.cs_guest_lo), address});
-  hit = t.LAnd(hit, t.m.Emit(spv::Op::OpULessThanEqual, t.t_bool,
-                             {end, t.m.Load(wide, sc.cs_guest_hi)}));
-  hit = t.LAnd(hit, t.IsNonZero(bytes));
-  hit = t.LAnd(hit, t.IsZero(t.And(t.m.Emit(spv::Op::OpUConvert, t.t_u,
-                                            {address}),
-                                   t.U32(3))));
-  const Id fast = t.m.NewBlock(), slow = t.m.NewBlock(),
-           merge = t.m.NewBlock();
-  t.m.SelectionMerge(merge);
-  t.m.BranchConditional(hit, fast, slow);
-  t.m.OpenBlock(fast);
-  const Id near = t.m.Emit(spv::Op::OpIAdd, wide,
-                           {address, t.m.Load(wide, sc.cs_guest_delta)});
-  const Id fast_end = t.m.CurrentBlock();
-  t.m.Branch(merge);
-  t.m.OpenBlock(slow);
-  const Id far = t.m.Emit(spv::Op::OpFunctionCall, wide,
-                          {sc.cs_guest_translate, address, bytes, t.U32(0)});
-  const Id slow_end = t.m.CurrentBlock();
-  t.m.Branch(merge);
-  t.m.OpenBlock(merge);
-  return t.m.Emit(spv::Op::OpPhi, wide, {near, fast_end, far, slow_end});
+  return t.m.Emit(spv::Op::OpFunctionCall, wide,
+                  {sc.cs_guest_translate, address, bytes, t.U32(write)});
 }
 
 Id CsPhysicalLoad(Translator& t, StageContext& sc, Id address) {
