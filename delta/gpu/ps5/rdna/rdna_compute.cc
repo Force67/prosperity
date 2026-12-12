@@ -66,7 +66,7 @@ DELTA_OPTION(bool, kDualLanes, "DELTA_GPU_DUAL_LANES", true);
 DELTA_OPTION(bool,
              kConditionalImageWrites,
              "DELTA_GPU_CS_CONDITIONAL_IMAGE_WRITES",
-             true);
+             false);
 // Directory to write each compute shader's guest code to, as cs_<addr>.bin.
 DELTA_OPTION(const char*, kCsCodeDump, "DELTA_GPU_CS_CODE_DUMP", nullptr);
 DELTA_OPTION(bool, kCsDirect, "DELTA_GPU_CS_DIRECT", false);
