@@ -1214,6 +1214,7 @@ bool VulkanDevice::Init(const VulkanOptions& options) {
   }
   caps_.memory_export = get_memory_fd != nullptr;
   vram_trace_ = options.vram_trace;
+  describe_checkpoint_ = options.describe_checkpoint;
   // Without the extension, an exported dma-buf is mapped over the address
   // instead (Mesa drivers; NVIDIA's exports cannot be mapped).
   bool dma_buf_buffers = false;
@@ -3154,11 +3155,13 @@ void VulkanDevice::ReportDeviceLoss() {
       base::Vector<VkCheckpointDataNV> points(
           count, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
       get(native.queue, &count, points.data());
-      for (const auto& p : points)
+      for (const auto& p : points) {
+        const u64 marker = reinterpret_cast<uintptr_t>(p.pCheckpointMarker);
         BASE_LOGI("gpuvk", "  checkpoint stage={:#x} marker={:#x}",
-                  u32(p.stage),
-                  (unsigned long long)reinterpret_cast<uintptr_t>(
-                      p.pCheckpointMarker));
+                  u32(p.stage), (unsigned long long)marker);
+        if (describe_checkpoint_)
+          describe_checkpoint_(marker);
+      }
     }
   }
   if (!native.device_fault)

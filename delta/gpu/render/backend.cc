@@ -3,6 +3,7 @@
  */
 
 #include "gpu/render/backend.h"
+#include "gpu/render/device.h"
 #include "gpu/render/renderer.h"
 
 #include "gpu/vulkan/vk_rhi.h"
@@ -62,6 +63,7 @@ base::UniquePointer<rhi::Device> CreateBackendDevice(
       vo.unified_layouts = kVkUnifiedLayouts;
       vo.pipeline_stats = gpu::kPipelineStats;
       vo.vram_trace = gpu::kVramTrace;
+      vo.describe_checkpoint = DescribeCheckpoint;
       vo.pipeline_cache_path = cache.empty() ? nullptr : cache.c_str();
       return vk::CreateVulkanDevice(vo);
     }

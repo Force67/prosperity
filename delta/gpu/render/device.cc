@@ -2,6 +2,7 @@
  * PS4Delta : PS4/PS5 emulation and research project
  */
 
+#include "base/atomic.h"
 #include "gpu/render/device.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/render/memory/placement.h"
@@ -95,9 +96,40 @@ bool CreateDevice() {
   return CreateFrameSlots() && CreateUploadRings();
 }
 
-void DrawCheckpoint(rhi::CommandList* list, u32 frame, u32 draw, bool after) {
-  if (kCheckpoints)
-    list->Checkpoint(((u64(frame) + 1) << 32) | (u64(draw) << 1) | u32(after));
+namespace {
+// The shaders behind recent draw checkpoints, so a hang names them.
+struct DrawMarker {
+  u64 marker = 0, vs = 0, ps = 0, gs = 0;
+};
+DrawMarker g_draw_markers[4096];
+base::Atomic<u32> g_draw_marker_next{0};
+}  // namespace
+
+void DescribeCheckpoint(u64 marker) {
+  for (const DrawMarker& m : g_draw_markers)
+    if (m.marker == (marker & ~1ull))
+      BASE_LOGI("gpuvk", "    = draw vs={:#x} gs={:#x} ps={:#x}",
+                (unsigned long long)m.vs, (unsigned long long)m.gs,
+                (unsigned long long)m.ps);
+}
+
+void DrawCheckpoint(rhi::CommandList* list,
+                    u32 frame,
+                    u32 draw,
+                    bool after,
+                    u64 vs,
+                    u64 gs,
+                    u64 ps) {
+  if (!kCheckpoints)
+    return;
+  const u64 marker = ((u64(frame) + 1) << 32) | (u64(draw) << 1);
+  if (!after) {
+    DrawMarker& m = g_draw_markers[g_draw_marker_next.fetch_add(1) %
+                                   (sizeof(g_draw_markers) /
+                                    sizeof(g_draw_markers[0]))];
+    m = {marker, vs, ps, gs};
+  }
+  list->Checkpoint(marker | u32(after));
 }
 
 void DispatchCheckpoint(rhi::CommandList* list, u64 cs_addr, bool after) {
