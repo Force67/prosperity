@@ -103,6 +103,8 @@ constexpr FormatEntry kFormats[] = {
     {F(D32FloatS8Uint), {8, 2, false, false, true, true, false}},
     {F(S8Uint), {1, 1, false, true, false, true, false}},
     {F(R64Uint), Int(8, 1)},
+    {F(E5B9G9R9Float), Plain(4, 3)},
+    {F(A1R5G5B5Unorm), Plain(2, 4)},
 };
 #undef F
 

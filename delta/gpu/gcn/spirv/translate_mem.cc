@@ -3974,29 +3974,47 @@ static void EmitCsMimgStaged(Translator& t,
           : t.LAnd(logical_or(t.Eq(dfmt, t.U32(6)), t.Eq(dfmt, t.U32(7))),
                    t.Eq(nfmt, t.U32(7)));
   const Id f11_wide = packed11 ? t.m.ConstBool(false) : is_r11g11b10f;
-  // 2_10_10_10 UNORM: R in the low ten bits, alpha in the top two.
+  const Id is_rgb9e5 = t.rdna_sources ? is_gfmt({132}) : t.m.ConstBool(false);
+  const Id is_rgb5a1 = t.rdna_sources ? is_gfmt({134}) : t.m.ConstBool(false);
   const Id is_rgb10a2 = t.rdna_sources
                             ? is_gfmt({50})
                             : t.LAnd(t.Eq(dfmt, t.U32(9)), is_unorm);
-  const auto unpack10 = [&](Id word, int channel) {
-    const u32 bits = channel < 3 ? 10 : 2;
+  const auto unpack_unorm = [&](Id word, u32 channel, u32 rgb_bits) {
+    const u32 bits = channel < 3 ? rgb_bits : (rgb_bits == 10 ? 2 : 1);
     const Id field_value =
-        t.And(t.Shr(word, t.U32(channel * 10u)), t.U32((1u << bits) - 1));
+        t.And(t.Shr(word, t.U32(channel * rgb_bits)), t.U32((1u << bits) - 1));
     return t.FMul(t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {field_value}),
                   t.F32(1.0f / float((1u << bits) - 1)));
   };
-  const auto pack10 = [&](const Id comp[4]) {
+  const auto unpack_rgb = [&](Id word, u32 channel, Id fallback) {
+    Id v = t.SelectF(is_rgb10a2, unpack_unorm(word, channel, 10), fallback);
+    if (!t.rdna_sources)
+      return v;
+    if (!known || (pinned->second & 511) == 134)
+      v = t.SelectF(is_rgb5a1, unpack_unorm(word, channel, 5), v);
+    if (store || (known && (pinned->second & 511) != 132))
+      return v;
+    Id rgb9 = t.F32(1.f);
+    if (channel < 3) {
+      // The three unsigned mantissas share a scale of 2^(E - 15 - 9).
+      const Id expo = t.Add(t.Shr(word, t.U32(27)), t.U32(127 - 24));
+      const Id scale = t.m.Bitcast(t.t_f, t.Shl(expo, t.U32(23)));
+      const Id mant = t.And(t.Shr(word, t.U32(channel * 9)), t.U32(511));
+      rgb9 = t.FMul(t.m.Emit(spv::Op::OpConvertUToF, t.t_f, {mant}), scale);
+    }
+    return t.SelectF(is_rgb9e5, rgb9, v);
+  };
+  const auto pack_unorm = [&](const Id comp[4], u32 rgb_bits) {
     Id word = t.U32(0);
     for (int i = 0; i < 4; i++) {
-      const u32 max = i < 3 ? 1023 : 3;
+      const u32 max = (1u << (i < 3 ? rgb_bits : (rgb_bits == 10 ? 2 : 1))) - 1;
       const Id clamped = t.Ext2(GLSLstd450FMin,
                                 t.Ext2(GLSLstd450FMax, comp[i], t.F32(0.f)),
                                 t.F32(1.f));
       const Id scaled = t.m.ExtInst(t.t_f, GLSLstd450RoundEven,
                                     {t.FMul(clamped, t.F32(float(max)))});
-      word = t.Or(word,
-                  t.Shl(t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {scaled}),
-                        t.U32(i * 10u)));
+      word = t.Or(word, t.Shl(t.m.Emit(spv::Op::OpConvertFToU, t.t_u, {scaled}),
+                              t.U32(i * rgb_bits)));
     }
     return word;
   };
@@ -4069,6 +4087,9 @@ static void EmitCsMimgStaged(Translator& t,
   supported_format = logical_or(supported_format, is_rgba16);
   supported_format = logical_or(supported_format, is_r11g11b10f);
   supported_format = logical_or(supported_format, is_rgb10a2);
+  if (!store)
+    supported_format = logical_or(supported_format, is_rgb9e5);
+  supported_format = logical_or(supported_format, is_rgb5a1);
   supported_format = logical_or(supported_format, is_raw_block);
   const Id supported_type = logical_or(
       logical_or(t.Eq(image_type, t.U32(9)), t.Eq(image_type, t.U32(8))),
@@ -4362,8 +4383,6 @@ static void EmitCsMimgStaged(Translator& t,
           packed11 ? t.m.Bitcast(t.t_u, unpack11(raw, i)) : float_component[i],
           value);
       value = t.SelectB(is_r32, i == 0 ? raw : t.U32(0), value);
-      value = t.SelectB(is_rgb10a2, t.m.Bitcast(t.t_u, unpack10(raw, i)),
-                        value);
       Id raw_half = t.And(t.Shr(i < 2 ? raw : raw_hi, t.U32((i & 1) * 16u)),
                           t.U32(0xFFFF));
       raw_half = t.SelectB(
@@ -4372,7 +4391,8 @@ static void EmitCsMimgStaged(Translator& t,
       value = t.SelectB(is_rg32_raw,
                         i == 0 ? raw : (i == 1 ? raw_hi : t.U32(0)), value);
       value = t.SelectB(is_rgba32_raw, float_component[i], value);
-      values[i] = value;
+      values[i] =
+          t.m.Bitcast(t.t_u, unpack_rgb(raw, i, t.m.Bitcast(t.t_f, value)));
     }
     if (pck) {
       // The channels' stored bits instead, before any conversion. A widened
@@ -4449,8 +4469,7 @@ static void EmitCsMimgStaged(Translator& t,
         v = t.SelectF(is_rg32_raw,
                       i < 2 ? t.m.Bitcast(t.t_f, fcomp[i]) : t.F32(0.f), v);
         v = t.SelectF(is_rgba32_raw, t.m.Bitcast(t.t_f, fcomp[i]), v);
-        v = t.SelectF(is_rgb10a2, unpack10(raw, i), v);
-        out[i] = v;
+        out[i] = unpack_rgb(raw, i, v);
       }
       Id values[4];
       for (u32 i = 0; i < 4; i++)
@@ -4746,12 +4765,14 @@ static void EmitCsMimgStaged(Translator& t,
     {
       Id comp[4];
       for (int i = 0; i < 4; i++)
-        comp[i] = unpack10(old_raw, i);
+        comp[i] = unpack_rgb(old_raw, i, t.F32(0.f));
       u32 reg = 0;
       for (u32 i = 0; i < 4; i++)
         if (dmask & (1u << i))
           comp[i] = t.VgF(vdata + reg++);
-      packed = t.SelectB(is_rgb10a2, pack10(comp), packed);
+      packed = t.SelectB(is_rgb10a2, pack_unorm(comp, 10), packed);
+      if (t.rdna_sources && (!known || (pinned->second & 511) == 134))
+        packed = t.SelectB(is_rgb5a1, pack_unorm(comp, 5), packed);
     }
     packed = t.SelectB(is_raw_block, blk[0], packed);
     CsSsboStore(t, sc, binding, dword_idx,

@@ -104,6 +104,8 @@ constexpr GlFormat kFormats[] = {
         GL_FLOAT_32_UNSIGNED_INT_24_8_REV),
     Tex(GL_STENCIL_INDEX8, GL_STENCIL_INDEX, kUB),
     Tex(0, 0, 0),
+    Tex(GL_RGB9_E5, GL_RGB, GL_UNSIGNED_INT_5_9_9_9_REV),
+    Tex(GL_RGB5_A1, GL_BGRA, GL_UNSIGNED_SHORT_1_5_5_5_REV),
 };
 
 static_assert(sizeof(kFormats) / sizeof(kFormats[0]) ==

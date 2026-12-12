@@ -174,20 +174,26 @@ TEST(RdnaComputeImageConversion, ReadsDescriptorChannelsAndConstants) {
   auto& renderer = gpu::render::DefaultRenderer();
   if (!gpu::render::Init(renderer))
     GTEST_SKIP() << "A Vulkan device is required for this integration test";
-  alignas(65536) static base::Array<base::Array<u32, 16384>, 8> inputs{},
+  alignas(65536) static base::Array<base::Array<u32, 16384>, 16> inputs{},
       outputs{};
   alignas(256) static base::Array<u32, 4096> code{};
-  for (u32 trial = 0; trial < 8; trial++) {
-    if (trial == 4) {
+  for (u32 trial = 0; trial < inputs.size(); trial++) {
+    if (trial == 8) {
       gpu::render::RecordComputeInFrame();
       gpu::render::BeginFrame(renderer);
       ASSERT_TRUE(gpu::render::CsBindsImages());
     }
-    const bool integer = trial & 2;
+    const u32 formats[] = {56, 60, 132, 134};
+    const u32 format = formats[(trial >> 1) & 3];
+    const bool integer = format == 60;
     const bool sample = trial & 1;
     SCOPED_TRACE(testing::Message() << "trial=" << trial);
     inputs[trial][0] = 0x80402010;
     inputs[trial][1] = 0xa0603018;
+    if (format == 132)
+      inputs[trial][0] = (16u << 27) | (384 << 18) | (128 << 9) | 64;
+    if (format == 134)
+      inputs[trial][0] = (1 << 15) | (31 << 10) | (15 << 5) | 3;
     outputs[trial].fill(0xdeadbeef);
     gpu::ps5::NoteGpuPool(reinterpret_cast<u64>(inputs[trial].data()),
                           sizeof(inputs[trial]));
@@ -214,9 +220,8 @@ TEST(RdnaComputeImageConversion, ReadsDescriptorChannelsAndConstants) {
     const u32 ud = gpu::ps5::mmCOMPUTE_USER_DATA_0;
     const u64 src = reinterpret_cast<u64>(inputs[trial].data());
     regs[ud] = src >> 8;
-    regs[ud + 1] =
-        ((src >> 40) & 255) | ((integer ? 60u : 56u) << 20) | (1u << 30);
-    regs[ud + 3] = 0x90000226;
+    regs[ud + 1] = ((src >> 40) & 255) | (format << 20) | (1u << 30);
+    regs[ud + 3] = format == 134 ? 0x90000f2e : 0x90000226;
     const u64 dst = reinterpret_cast<u64>(outputs[trial].data());
     regs[ud + 8] = dst;
     regs[ud + 9] = (dst >> 32) & 0xffff;
@@ -226,6 +231,17 @@ TEST(RdnaComputeImageConversion, ReadsDescriptorChannelsAndConstants) {
     const u32 dispatch[] = {1, 1, 1, 1};
     gpu::ps5::DispatchCompute(renderer, regs, dispatch, 4);
     ASSERT_TRUE(FlushCsWritesLanded(renderer));
+    if (format == 132 || format == 134) {
+      const base::Array<float, 4> expected =
+          format == 132 ? base::Array<float, 4>{1.5f, .25f, 0.f, 1.f}
+                        : base::Array<float, 4>{1.f, 15.f / 31, 3.f / 31, 1.f};
+      // Some native 5-bit samplers expand to UNORM8 before filtering.
+      const float tolerance = format == 134 && trial >= 8 ? 1.f / 255 : 0.f;
+      for (u32 i = 0; i < 4; i++)
+        EXPECT_NEAR(base::BitCast<float>(outputs[trial][i]), expected[i],
+                    tolerance);
+      continue;
+    }
     const base::Array<u32, 4> values = {integer && sample ? 96u : 64u,
                                         integer && sample ? 24u : 16u, 0, 1};
     for (u32 i = 0; i < values.size(); i++) {
@@ -1704,7 +1720,7 @@ TEST(RdnaComputeImageConversion, DecoderRg16IntegerStoresPackComponents) {
   }
 }
 
-// 16_16 UNORM and 2_10_10_10 UNORM images: stores quantize, loads scale back.
+// Packed UNORM stores quantize, loads scale back.
 TEST(RdnaComputeImageConversion, UnormPackedFormatsRoundTrip) {
   auto& renderer = gpu::render::DefaultRenderer();
   if (!gpu::render::Init(renderer))
@@ -1714,7 +1730,8 @@ TEST(RdnaComputeImageConversion, UnormPackedFormatsRoundTrip) {
     u32 bits[4];
   };
   constexpr Case kCases[] = {{23, 2, {16, 16, 0, 0}},
-                             {50, 4, {10, 10, 10, 2}}};
+                             {50, 4, {10, 10, 10, 2}},
+                             {134, 4, {5, 5, 5, 1}}};
   struct Storage {
     base::Array<u32, 16384> source, packed, result;
   };

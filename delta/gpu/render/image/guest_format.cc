@@ -130,6 +130,10 @@ rhi::Format GuestTextureFormat(u32 dfmt, u32 nfmt) {
     return rhi::Format::kRGBA8Unorm;
   if (dfmt == 10 && nfmt == 9)
     return rhi::Format::kRGBA8Srgb;
+  if (dfmt == 17 && nfmt == 0)
+    return rhi::Format::kA1R5G5B5Unorm;
+  if (dfmt == 34 && nfmt == 7)
+    return rhi::Format::kE5B9G9R9Float;
   if (dfmt == 35)
     return nfmt == 9 ? rhi::Format::kBC1Srgb : rhi::Format::kBC1Unorm;
   if (dfmt == 36)
@@ -179,6 +183,7 @@ u32 GuestFormatElemBytes(u32 dfmt) {
       return 1;
     case 2:
     case 3:
+    case 17:
       return 2;
     case 11:
     case 12:
@@ -467,6 +472,7 @@ u32 FormatBytes(rhi::Format fmt) {
     case rhi::Format::kR16Sint:
     case rhi::Format::kRG8Uint:
     case rhi::Format::kRG8Sint:
+    case rhi::Format::kA1R5G5B5Unorm:
       return 2;
     case rhi::Format::kRGBA16Float:
     case rhi::Format::kRGBA16Unorm:
@@ -841,6 +847,23 @@ void ReadbackPixelBgra(const u8* src, rhi::Format fmt, u8* dst) {
       rgba[1] = ((packed >> 10) & 0x3FF) / 1023.0f;
       rgba[0] = ((packed >> 20) & 0x3FF) / 1023.0f;
       rgba[3] = (packed >> 30) / 3.0f;
+      break;
+    }
+    case rhi::Format::kA1R5G5B5Unorm: {
+      u16 packed;
+      std::memcpy(&packed, src, sizeof(packed));
+      rgba[0] = ((packed >> 10) & 31) / 31.0f;
+      rgba[1] = ((packed >> 5) & 31) / 31.0f;
+      rgba[2] = (packed & 31) / 31.0f;
+      rgba[3] = packed >> 15;
+      break;
+    }
+    case rhi::Format::kE5B9G9R9Float: {
+      u32 packed;
+      std::memcpy(&packed, src, sizeof(packed));
+      const float scale = std::ldexp(1.0f, static_cast<int>(packed >> 27) - 24);
+      for (u32 i = 0; i < 3; i++)
+        rgba[i] = ((packed >> (9 * i)) & 511) * scale;
       break;
     }
     case rhi::Format::kB10G11R11Float: {

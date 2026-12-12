@@ -101,6 +101,8 @@ ResourceRange ResolveImageResource(u64 cs_addr,
                                    t.nfmt == 5 || t.nfmt == 7);
   const bool rg16 = t.dfmt == 5 && t.nfmt == 0;
   const bool rgb10a2 = t.dfmt == 9 && t.nfmt == 0;
+  const bool rgb9e5 = t.dfmt == 34 && t.nfmt == 7 && !res.written;
+  const bool rgb5a1 = t.dfmt == 17 && t.nfmt == 0;
   const bool rg8 = t.dfmt == 3 && (t.nfmt == 0 || t.nfmt == 4);
   const bool rgba16 = t.dfmt == 12 && (t.nfmt == 0 || t.nfmt == 4 ||
                                        t.nfmt == 5 || t.nfmt == 7);
@@ -121,18 +123,19 @@ ResourceRange ResolveImageResource(u64 cs_addr,
                                           !(t.height & (t.height - 1))));
   const bool compressed = bc_rgba8 || bc6;
   out.elem_bytes = (block128 || bc6 || (bc_rgba8 && !bc_half_block)) ? 16u
-                   : (rgba16 || rg32 || bc_rgba8)                     ? 8u
-                   : (r16 || rg8)                                      ? 2u
-                   : r8                                                ? 1u
-                                                                       : 4u;
+                   : (rgba16 || rg32 || bc_rgba8)                    ? 8u
+                   : (r16 || rg8 || rgb5a1)                          ? 2u
+                   : r8                                              ? 1u
+                                                                     : 4u;
   out.stage_elem_bytes = (r11g11b10f || bc6) ? 16u
                          : bc_rgba8          ? 4u
                                              : base::Max(out.elem_bytes, 4u);
 
   const bool supported_type = t.type >= 8 && t.type <= 13;
   const bool supported_format = r8 || rgba8 || r32 || rg16f || rg16i || r16 ||
-                                rg16 || rgb10a2 || rg8 || rgba16 ||
-                                r11g11b10f || rg32 || block128 || compressed;
+                                rg16 || rgb10a2 || rgb9e5 || rgb5a1 || rg8 ||
+                                rgba16 || r11g11b10f || rg32 || block128 ||
+                                compressed;
   gcn::TextureLayout32 layout;
   if (!supported_type || !supported_format ||
       !gcn::TilingSupported(t.tiling_idx) || !t.valid ||

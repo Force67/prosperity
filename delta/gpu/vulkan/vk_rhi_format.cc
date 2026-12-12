@@ -85,6 +85,8 @@ constexpr VkFormat kVkFormats[] = {
     VK_FORMAT_D32_SFLOAT_S8_UINT,
     VK_FORMAT_S8_UINT,
     VK_FORMAT_R64_UINT,
+    VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+    VK_FORMAT_A1R5G5B5_UNORM_PACK16,
 };
 static_assert(sizeof(kVkFormats) / sizeof(kVkFormats[0]) ==
                   static_cast<size_t>(Format::kCount),

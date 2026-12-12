@@ -1299,6 +1299,17 @@ static rhi::TextureView* ResolveTextureView(u64 base,
     vd.base_layer = is_3d ? 0u : base_array;
     vd.layers = (arrayed && !is_3d) ? view_layers : 1u;
     TextureSwizzle(view_key.swizzle, vd.swizzle);
+    if (format == rhi::Format::kA1R5G5B5Unorm) {
+      // Guest X occupies the low five bits, which the host view calls blue.
+      using S = rhi::Swizzle;
+      for (u32 i = 0; i < 4; i++) {
+        S& c = vd.swizzle[i];
+        if (c == S::kR || (c == S::kIdentity && i == 0))
+          c = S::kB;
+        else if (c == S::kB || (c == S::kIdentity && i == 2))
+          c = S::kR;
+      }
+    }
     view_entry.view = Device().CreateView(image_it->second.image, vd);
     if (!view_entry.view)
       return nullptr;

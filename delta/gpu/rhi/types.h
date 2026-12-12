@@ -89,6 +89,8 @@ enum class Format : u16 {
   kS8Uint,
   // One 64-bit integer, the view 64-bit image atomics need.
   kR64Uint,
+  kE5B9G9R9Float,
+  kA1R5G5B5Unorm,
   kCount,
 };
 
