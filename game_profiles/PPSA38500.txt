@@ -1,0 +1,15 @@
+// Grand Theft Auto VI (PPSA38500, PS5)
+// Status 2026-12-12: loading artwork renders with local watchdog and handle
+// lookup patches. The last captured 3D frame had an empty G-buffer.
+// Large mesh pipelines can take minutes to compile on NVIDIA.
+
+// Many indirect lighting dispatches have no work. Read the completed group
+// counts before building their pipelines.
+DELTA_GPU_SETTLE_INDIRECT=true
+
+// The first scene depends on results from earlier draws and dispatches.
+DELTA_GPU_ASYNC_PIPELINES=false
+DELTA_GPU_ASYNC_CS=false
+
+// Work around a GPU timeout during culling on the RTX 3080 Ti.
+DELTA_GPU_CS_BATCH_CAP=1
