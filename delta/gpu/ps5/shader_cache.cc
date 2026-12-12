@@ -364,7 +364,7 @@ void PrefetchComputeShader(const ComputeShaderState& state,
     rc = RecompileComputeState(state, native_mask, uint_mask, false, formats,
                                runtime_mask);
   }
-  if (!rc.ok || rc.gds_binding >= 0)
+  if (!rc.ok || rc.no_op || rc.gds_binding >= 0)
     return;
   gcn::spirv::PrefetchThen(
       rc.spirv, [n = static_cast<u32>(rc.resources.size()),

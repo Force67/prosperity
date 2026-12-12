@@ -244,6 +244,7 @@ struct CsResource {
 
 struct RecompiledCs {
   bool ok = false;
+  bool no_op = false;
   base::Vector<u32> spirv;
   base::Vector<CsResource> resources;
   u32 local_size[3] = {1, 1, 1};

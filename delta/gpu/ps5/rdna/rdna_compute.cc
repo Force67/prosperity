@@ -7,15 +7,30 @@
 #include "guest/session.h"
 
 #include "gpu/guest_memory.h"
+#include "gpu/ps5/rdna/rdna_decode.h"
 
 namespace gpu::rdna {
+static bool Truncated(const Inst& last, u32 dwords) {
+  return last.pc + last.size >= dwords &&
+         !(last.enc == Enc::kSopp && (last.opcode == 1 || last.opcode == 0x1f));
+}
+
 u32 ComputeCodeDwords(const u32* code) {
   if (!code)
     return 0;
   const u64 base = reinterpret_cast<u64>(code);
   u32 lo = 0, hi = 64 * 1024 / 4;
-  if (gpu::IsReadableRange(base, u64(hi) * 4))
-    return hi;
+  if (gpu::IsReadableRange(base, u64(hi) * 4)) {
+    // Large compute kernels can run past 64 KiB. Keep the usual window
+    // for short shaders so metadata scans do not reach into other code.
+    const auto program = CachedReachableProgram(code, hi);
+    if (program->empty() || !Truncated(program->back(), hi))
+      return hi;
+    lo = hi;
+    hi = 256 * 1024 / 4;
+    if (gpu::IsReadableRange(base, u64(hi) * 4))
+      return hi;
+  }
   while (lo < hi) {
     const u32 mid = (lo + hi + 1) / 2;
     if (gpu::IsReadableRange(base, u64(mid) * 4))
@@ -50,7 +65,6 @@ u32 ComputeCodeDwords(const u32* code) {
 #include "gpu/gcn/spirv/spv_post.h"
 #include "gpu/gcn/spirv/translator.h"
 #include "gpu/guest_memory.h"
-#include "gpu/ps5/rdna/rdna_decode.h"
 #include "gpu/ps5/rdna/rdna_emit.h"
 #include "gpu/ps5/rdna/rdna_inline.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
@@ -1129,8 +1143,7 @@ gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
   if (program.empty())
     return r;
   const auto& last = program.back();
-  if (last.pc + last.size >= code_dwords &&
-      !(last.enc == Enc::kSopp && (last.opcode == 1 || last.opcode == 0x1f))) {
+  if (Truncated(last, code_dwords)) {
     gpu::gcn::WarnUnsupported("cs.truncated.rdna", last.pc);
     return r;
   }
@@ -1153,11 +1166,17 @@ gpu::gcn::RecompiledCs RecompileCompute(const CsShaderInputs& in) {
         std::fclose(f);
       }
   }
+  gpu::gcn::ResetUnsupported();
+  if (program.size() == 1 && program.front().enc == Enc::kSopp &&
+      program.front().opcode == 0x01) {  // s_endpgm
+    r.ok = true;
+    r.no_op = true;
+    return r;
+  }
   Translator t;
   t.vgpr_alloc = vgprs;
   SetComputeAddress(reinterpret_cast<u64>(cs_code));
   RecompiledCs tmp;
-  gpu::gcn::ResetUnsupported();
   if (!TranslateCs(program, num_thread_x, num_thread_y, num_thread_z, user_sgpr,
                    tgid_enable, lds_dwords, wave32, native_mask, uint_mask,
                    runtime_mask,

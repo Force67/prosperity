@@ -8,6 +8,7 @@
 #include "gpu/gcn/gcn_decode.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gcn/spirv/gcn_spirv.h"
+#include "gpu/ps5/rdna/rdna_compute.h"
 #include "gpu/ps5/rdna/rdna_decode.h"
 #include "gpu/ps5/rdna/rdna_resource.h"
 #include "gpu/ps5/rdna/rdna_translate.h"
@@ -206,6 +207,39 @@ TEST(RdnaScalarReplay, CompareWritesOnlyItsSelectedMaskRegister) {
   writes = gpu::rdna::PossibleScalarWrites(program[0]);
   EXPECT_EQ(writes.range[0].first, 126u);
   EXPECT_EQ(writes.range[1].count, 0u);
+}
+
+TEST(RdnaSpirv, EndPgmOnlyIsANoOp) {
+  alignas(256) static const u32 code[] = {
+      kEndPgm, 0xdc708000, 0x00020100, kEndPgm};
+  gpu::rdna::NextProgramGeneration();
+  for (bool plan_only : {true, false}) {
+    const auto cs = gpu::rdna::RecompileCompute(
+        {.cs_code = code, .user_sgpr = 8, .plan_only = plan_only});
+    EXPECT_TRUE(cs.ok);
+    EXPECT_TRUE(cs.no_op);
+    EXPECT_TRUE(cs.resources.empty());
+    EXPECT_TRUE(cs.spirv.empty());
+  }
+}
+
+TEST(RdnaSpirv, ComputeKernelCanReachPast64KiB) {
+  alignas(256) static u32 code[65536];
+  constexpr u32 tail = 20000;
+  for (u32 i = 0; i < tail; ++i)
+    code[i] = 0xbf800000;  // s_nop
+  code[0] = 0x7e0002ff;    // v_mov_b32 v0, literal
+  code[1] = kEndPgm;
+  code[tail] = 0xf0000108;
+  code[tail + 1] = 0x00000300;
+  code[tail + 2] = kEndPgm;
+  gpu::rdna::NextProgramGeneration();
+  const auto plan = gpu::rdna::RecompileCompute(
+      {.cs_code = code, .user_sgpr = 8, .plan_only = true});
+  ASSERT_TRUE(plan.ok);
+  EXPECT_FALSE(plan.no_op);
+  ASSERT_EQ(plan.resources.size(), 1u);
+  EXPECT_EQ(plan.resources[0].use_pc, tail);
 }
 
 TEST(RdnaSpirv, NoColorExportDoesNotSynthesizeWhiteOutput) {

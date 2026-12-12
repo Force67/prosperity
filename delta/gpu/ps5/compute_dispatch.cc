@@ -417,7 +417,7 @@ void PrefetchComputeDispatch(const Regs& regs, u32 initiator) {
   const auto flush = gcn::g_flush_guest_range;
   gcn::g_flush_guest_range = nullptr;
   const gcn::RecompiledCs& plan = GetComputeShader(shader, 0, 0, true);
-  if (plan.ok) {
+  if (plan.ok && !plan.no_op) {
     const CsVariant v = ChooseVariant(shader, plan);
     PrefetchComputeShader(shader, v.native, v.uint_mask, v.formats,
                           v.runtime_mask);
@@ -530,6 +530,8 @@ void DispatchCompute(render::Renderer& renderer,
     ~ReplayReader() { gcn::g_replay_reader = "srt"; }
   } replay_reader;
   const gcn::RecompiledCs& plan = GetComputeShader(shader, 0, 0, true);
+  if (plan.no_op)
+    return;
   if (plan.ok && plan.direct_reads)
     render::PrefillGuestDirect(ud, ud_dwords);
   const CsVariant variant = ChooseVariant(shader, plan);
