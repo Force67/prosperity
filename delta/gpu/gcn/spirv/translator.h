@@ -241,7 +241,7 @@ struct Translator {
   Id MaskWord(Id lo, Id hi) {
     if (dual)
       return half ? hi : lo;
-    return lane_masks ? SelectB(MaskLaneHigh(), hi, lo) : lo;
+    return lane_masks && wave_size > 32 ? SelectB(MaskLaneHigh(), hi, lo) : lo;
   }
   // Whole-wave view of a mask register, for scalar tests such as EXECZ.
   Id WaveMask(u32 sgpr) {
@@ -452,6 +452,7 @@ struct Translator {
   u32 xchg_lanes = 0;
   Id xchg_index = 0;
   bool uniform_here = false;
+  bool entry_readfirstlane = false;
   bool readfirstlane_uniform = false;
   // Several waves in structured control flow: the waves can take different
   // branches, so a barrier inside a branch or loop sets barrier_in_construct

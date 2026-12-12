@@ -647,10 +647,19 @@ void ReportDecline(const u32* cs_code, size_t insts) {
             gpu::gcn::UnsupportedOps().c_str());
 }
 
-bool NeedsWaveLockstep(const Program& program) {
+bool NeedsWaveLockstep(const Program& program, bool& entry_readfirstlane) {
   u32 lds = 0;
+  u32 entry_end = ~0u, last_read_end = 0;
   for (const Inst& inst : program) {
     lds |= LdsAccess(inst);
+    if (inst.enc == Enc::kVop1 && inst.opcode == 0x02)  // v_readfirstlane_b32
+      last_read_end = inst.pc + inst.size;
+    if ((inst.enc == Enc::kSopp &&
+         (inst.opcode == 2 || (inst.opcode >= 4 && inst.opcode <= 9))) ||
+        (inst.enc == Enc::kSopk && inst.opcode == 0x16)) {
+      const u32 target = inst.pc + inst.size + static_cast<i16>(inst.raw[0]);
+      entry_end = base::Min(entry_end, base::Min(inst.pc, target));
+    }
     if (inst.extension == gpu::gcn::InstExtension::kDpp ||
         inst.extension == gpu::gcn::InstExtension::kDpp8 ||
         inst.extension == gpu::gcn::InstExtension::kDpp8Fi ||
@@ -666,7 +675,12 @@ bool NeedsWaveLockstep(const Program& program) {
     if (inst.enc == Enc::kDs && inst.opcode == 0xb3)
       return true;
   }
-  return lds == 3;
+  if (lds == 3 || last_read_end > entry_end)
+    return true;
+  // Both halves still reach the entry block together. Exchange there without
+  // running the whole shader as two guest lanes per invocation.
+  entry_readfirstlane = last_read_end != 0;
+  return false;
 }
 
 bool NativeMimgForm(u32 op) {
@@ -785,12 +799,19 @@ bool TranslateCs(const Program& program,
     }
 
   t.rdna_sources = true;
-  sc.wave_lockstep = sc.lds_sync = !wave32 &&
-                                   gpu::gcn::WaveSplitsAcrossSubgroups() &&
-                                   NeedsWaveLockstep(program);
   const u32 threads = base::Max(num_thread_x, 1u) *
                       base::Max(num_thread_y, 1u) *
                       base::Max(num_thread_z, 1u);
+  if (!wave32 && gpu::gcn::WaveSplitsAcrossSubgroups()) {
+    sc.wave_lockstep = NeedsWaveLockstep(program, t.entry_readfirstlane);
+    if (t.entry_readfirstlane &&
+        (threads % 64 || gpu::gcn::HostSubgroupSize() != 32 ||
+         !gpu::gcn::HostSubgroupFixed())) {
+      t.entry_readfirstlane = false;
+      sc.wave_lockstep = true;
+    }
+    sc.lds_sync = sc.wave_lockstep;
+  }
   // Two lanes per invocation instead of lock-stepping every wave of the
   // workgroup; GDS counters still want the lock-step exchange.
   t.dual = kDualLanes && sc.wave_lockstep &&
@@ -810,9 +831,8 @@ bool TranslateCs(const Program& program,
     if (res.runtime_image)
       sc.cs_runtime_images.insert(res.binding);
   }
-  if (r.gds_binding >= 0 || sc.wave_lockstep) {
-    t.xchg_lanes = base::Max(num_thread_x, 1u) * base::Max(num_thread_y, 1u) *
-                   base::Max(num_thread_z, 1u);
+  if (r.gds_binding >= 0 || sc.wave_lockstep || t.entry_readfirstlane) {
+    t.xchg_lanes = threads;
     const Id exchange = t.m.TypeArrayUndecorated(t.t_u, t.xchg_lanes * 2 + 1);
     t.xchg_var =
         t.m.Variable(t.m.TypePointer(spv::StorageClass::Workgroup, exchange),

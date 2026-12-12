@@ -387,15 +387,29 @@ TEST_F(RdnaGlobal, ReadLaneReachesTheUpperHalfOfEachWave) {
 }
 
 TEST_F(RdnaGlobal, ReadFirstLaneFindsTheFirstUpperLane) {
-  auto& dest = PageForDispatch();
   const u64 mask = (1ull << 40) | (1ull << 50);
-  // The mask count only makes the wave need its lanes in step.
-  program_ = {0xd7650005, 0x000100c1, 0xbefe0400, 0x7e080500,
-              0xbefe04c1, 0x7e060204, 0x34000082};
+  for (bool branch : {false, true}) {
+    auto& dest = PageForDispatch();
+    program_ = {0xbefe0400};  // s_mov_b64 exec, s[0:1]
+    if (branch)
+      program_.push_back(0xbf880001);  // s_cbranch_execz past readfirstlane
+    program_.insert(program_.end(),
+                    {0x7e080500, 0xbefe04c1, 0x7e060204, 0x34000082});
+    Global(0x1c, 0, 3, 2);
+    Run(mask, reinterpret_cast<u64>(dest.data()), 128);
+    for (u32 lane = 0; lane < 128; ++lane)
+      EXPECT_EQ(dest[lane], lane / 64 * 64 + 40) << branch << " " << lane;
+  }
+}
+
+TEST_F(RdnaGlobal, ReadFirstLaneUsesTheActiveMaskOfEachWave32) {
+  auto& dest = PageForDispatch();
+  initiator_ |= 1u << 15;
+  program_ = {0xbefe0400, 0x7e080500, 0xbefe04c1, 0x7e060204, 0x34000082};
   Global(0x1c, 0, 3, 2);
-  Run(mask, reinterpret_cast<u64>(dest.data()), 128);
-  for (u32 lane = 0; lane < 128; ++lane)
-    EXPECT_EQ(dest[lane], lane / 64 * 64 + 40) << lane;
+  Run((1u << 7) | (1u << 15), reinterpret_cast<u64>(dest.data()), 64);
+  for (u32 lane = 0; lane < 64; ++lane)
+    EXPECT_EQ(dest[lane], lane / 32 * 32 + 7) << lane;
 }
 
 TEST_F(RdnaGlobal, RowShiftStaysInsideEachRowOfBothHalves) {

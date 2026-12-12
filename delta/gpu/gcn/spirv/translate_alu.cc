@@ -1303,7 +1303,7 @@ Id ReadFirstLane(Translator& t, Id value) {
                   t.U32(0)));
     return t.PickHalf(t.SubgroupShuffle(value, first), first);
   }
-  if (!t.xchg_lanes)
+  if (!t.xchg_index)
     return value;
   if (t.full_wave_masks) {
     const Id lo = t.Sg(126), hi = t.Sg(127);
@@ -1320,14 +1320,24 @@ Id ReadFirstLane(Translator& t, Id value) {
   const Id active = t.LaneActive(t.Exec());
   const Id ballot = t.m.Emit(spv::Op::OpGroupNonUniformBallot,
                              t.m.TypeVec(t.t_u, 4), {scope, active});
+  if (t.wave_size == 32 && HostSubgroupSize() == 64) {
+    const Id base = t.And(t.xchg_index, t.U32(32));
+    const Id mask = t.SelectB(t.IsNonZero(base),
+                              t.m.CompositeExtract(t.t_u, ballot, 1),
+                              t.m.CompositeExtract(t.t_u, ballot, 0));
+    const Id first = t.SelectB(t.IsNonZero(mask),
+                               t.m.ExtInst(t.t_u, GLSLstd450FindILsb, {mask}),
+                               t.U32(0));
+    return t.SubgroupShuffle(value, t.Add(base, first));
+  }
   const Id any =
       t.m.Emit(spv::Op::OpGroupNonUniformAny, t.t_bool, {scope, active});
   const Id first =
       t.m.Emit(spv::Op::OpGroupNonUniformBallotFindLSB, t.t_u, {scope, ballot});
   const Id half = t.SubgroupShuffle(value, t.SelectB(any, first, t.U32(0)));
-  if (!WaveSplitsAcrossSubgroups())
+  if (t.wave_size <= HostSubgroupSize())
     return half;
-  if (!t.CanExchange()) {
+  if (!t.CanExchange() && !t.entry_readfirstlane) {
     NoteApproximated("v_readfirstlane.no-sync-point", 0x02);
     return half;
   }
