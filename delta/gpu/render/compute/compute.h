@@ -11,6 +11,8 @@
 
 namespace gpu::render {
 
+struct DrawInfo;
+
 bool MirrorUsesImport(rhi::Buffer* buffer);
 // Nonzero while no CPU store can have reached [first, end) unseen: every block
 // is owned by the mirror and write-protected. It changes once a store faults a
@@ -163,7 +165,7 @@ rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
                                rhi::Buffer* args,
                                u64 args_offset,
                                bool indexed,
-                               bool vertex_attrs,
+                               const DrawInfo& draw,
                                u64* offset);
 
 }  // namespace gpu::render

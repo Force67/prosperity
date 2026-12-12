@@ -273,6 +273,7 @@ void ResolveIndexBuffer(render::Renderer& renderer,
         render::CanDrawIndirect(d.prim_type, indexed) &&
         (!indexed || whole_buffer)) {
       d.indirect_args = args;
+      d.indirect_base_sgprs = true;
       if (indexed) {
         d.index_data = reinterpret_cast<const void*>(packet.index_base);
         d.index_count = packet.index_max;

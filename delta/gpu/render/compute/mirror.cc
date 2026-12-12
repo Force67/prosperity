@@ -2060,11 +2060,11 @@ rhi::Buffer* ZeroIndirectBases(rhi::CommandList* list,
                                rhi::Buffer* args,
                                u64 args_offset,
                                bool indexed,
-                               bool vertex_attrs,
+                               const DrawInfo& draw,
                                u64* offset) {
-  const bool offset_only = gcn::g_draw_parameters && vertex_attrs;
-  const bool zero =
-      kIndirectZeroBase && (!gcn::g_draw_parameters || offset_only);
+  const bool offset_only = gcn::g_draw_parameters && draw.num_vattrs;
+  const bool zero = kIndirectZeroBase && draw.indirect_base_sgprs &&
+                    (!gcn::g_draw_parameters || offset_only);
   if (!zero && !kIndirectDrawGuard)
     return args;
   u64 slot;

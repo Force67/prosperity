@@ -1829,7 +1829,7 @@ bool DrawRecomp(render::Renderer& renderer, const DrawInfo& d) {
       return Decline(kNoRecomp);
     if (!mesh)
       indirect_buf = ZeroIndirectBases(g_frame.list, indirect_buf,
-                                       indirect_off, indexed, d.num_vattrs != 0,
+                                       indirect_off, indexed, d,
                                        &indirect_off);
     if (!mesh)
       g_frame.list->Barrier(rhi::kAccessAllWrite, rhi::kAccessIndirectRead);
