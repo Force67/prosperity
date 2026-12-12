@@ -118,6 +118,8 @@ rhi::Format GuestTextureFormat(u32 dfmt, u32 nfmt) {
     return rhi::Format::kRGBA16Unorm;
   if (dfmt == 14 && nfmt == 7)
     return rhi::Format::kRGBA32Float;
+  if (dfmt == 14 && (nfmt == 4 || nfmt == 5))
+    return nfmt == 4 ? rhi::Format::kRGBA32Uint : rhi::Format::kRGBA32Sint;
   if (dfmt == 5 && nfmt == 7)
     return rhi::Format::kRG16Float;
   if ((dfmt == 6 || dfmt == 7) && nfmt == 7)
