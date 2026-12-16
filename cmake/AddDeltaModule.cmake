@@ -20,6 +20,12 @@ function(add_delta_module name)
     ${CMAKE_CURRENT_SOURCE_DIR}/*.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/*.h)
   list(FILTER _srcs EXCLUDE REGEX "/tests/")
+  # Per-OS halves of a component: foo_posix.cc and foo_win.cc.
+  if(WIN32)
+    list(FILTER _srcs EXCLUDE REGEX "_posix\\.(cc|cpp|h)$")
+  else()
+    list(FILTER _srcs EXCLUDE REGEX "_win\\.(cc|cpp|h)$")
+  endif()
 
   if(WIN32)
     file(GLOB _rc ${CMAKE_CURRENT_SOURCE_DIR}/_res/*.rc)

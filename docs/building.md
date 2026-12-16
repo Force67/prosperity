@@ -63,6 +63,31 @@ Set `ANDROID_NDK` to your NDK directory. This builds the headless executable
 for `adb shell`. Add `-DDELTA_ANDROID_APP=ON` and build `ps4delta_app` for the
 NativeActivity library. APK packaging uses local, gitignored helper scripts.
 
+## Windows (x64, work in progress)
+
+The Windows port does not link yet; see [windows.md](windows.md) for what is
+left. To build what there is:
+
+- Visual Studio 2022 or later with the C++ workload (MSVC libraries, Windows
+  SDK, CMake and Ninja).
+- LLVM for `clang-cl` and `lld-link`. MSVC's own `cl` cannot compile this
+  code: it uses `__attribute__((sysv_abi))` and GNU inline asm.
+- The Vulkan SDK and the SDL3 development package for Visual C++.
+
+From an "x64 Native Tools" prompt (or `vcvarsall arm64_amd64` on an ARM64
+machine):
+
+```bat
+cmake -S . -B build-win -G Ninja ^
+  -DCMAKE_TOOLCHAIN_FILE=cmake/windows-x64-clang-cl.cmake ^
+  -DSDL3_DIR=C:/path/to/SDL3/cmake
+cmake --build build-win
+```
+
+On ARM64 Windows the Vulkan SDK ships ARM64 libraries only. Pass an x64
+`vulkan-1.lib` with `-DVulkan_LIBRARY=...`; an import library made with
+`llvm-lib /def:vulkan-1.def /machine:x64` from the SDK's exports is enough.
+
 ## Build options
 
 | CMake option | Default | Purpose |

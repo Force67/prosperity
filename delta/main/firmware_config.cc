@@ -53,7 +53,7 @@ bool CreateDirectories(const base::String& path) {
     if (i != path.size() && path[i] != '/')
       continue;
     const auto directory = path.substr(0, i);
-    if (::mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
+    if (io::MakeDirectory(directory.c_str(), 0700) != 0 && errno != EEXIST)
       return false;
   }
   return true;

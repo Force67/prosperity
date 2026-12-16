@@ -1,11 +1,10 @@
 #include "memory_debug/memory_debug.h"
 
 #if defined(DELTA_MEMORY_DEBUG)
-#include <unistd.h>
-
 #include "base/atomic.h"
 #include "base/threading/lock_guard.h"
 #include "base/threading/mutex.h"
+#include "host_memory/host_memory.h"
 
 namespace memory_debug {
 namespace {
@@ -80,7 +79,7 @@ void ForgetRange(uintptr_t begin, uintptr_t end) {
 
 bool Range(void* address, u64& size, uintptr_t& begin, uintptr_t& end) {
   begin = reinterpret_cast<uintptr_t>(address);
-  const u64 page = static_cast<u64>(sysconf(_SC_PAGESIZE));
+  const u64 page = host_memory::PageSize();
   if (begin <= kDeleted || !size || !page || size > UINTPTR_MAX - begin ||
       page - 1 > UINTPTR_MAX - begin - size)
     return false;

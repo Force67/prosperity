@@ -3,6 +3,7 @@
  */
 
 #include "base/atomic.h"
+#include "io/path.h"
 #include "gpu/render/device.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/render/memory/placement.h"
@@ -61,7 +62,7 @@ base::String PipelineCacheDir() {
     return base::String();
   for (size_t i = 1; i <= d.size(); i++)
     if (i == d.size() || d[i] == '/')
-      ::mkdir(d.substr(0, i).c_str(), 0755);
+      io::MakeDirectory(d.substr(0, i).c_str(), 0755);
   return d;
 }
 

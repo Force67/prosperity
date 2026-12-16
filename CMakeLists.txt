@@ -31,6 +31,14 @@ add_compile_definitions(
 )
 
 if(WIN32)
+  # Guest entry points are __attribute__((sysv_abi)) and the CPU code uses
+  # GNU inline asm, neither of which MSVC's cl accepts. Build with clang-cl
+  # (cmake/windows-x64-clang-cl.cmake sets it up, also when cross-compiling).
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR
+      "Windows builds need clang-cl, not ${CMAKE_CXX_COMPILER_ID}. Configure with "
+      "-DCMAKE_TOOLCHAIN_FILE=cmake/windows-x64-clang-cl.cmake (see docs/building.md).")
+  endif()
   add_compile_definitions(
     NOMINMAX
     WIN32_LEAN_AND_MEAN

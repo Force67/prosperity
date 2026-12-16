@@ -10,9 +10,11 @@
 
 #ifdef _WIN32
 #include <Windows.h>
+#include <direct.h>
 #include <cstring>
 #include <cwchar>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #include <climits>
 #include <cstdlib>
@@ -87,5 +89,14 @@ base::String MakeAbsPath(const base::String& rel) {
 }
 
 #endif
+
+int MakeDirectory(const char* path, int mode) {
+#ifdef _WIN32
+  (void)mode;
+  return ::_mkdir(path);
+#else
+  return ::mkdir(path, static_cast<mode_t>(mode));
+#endif
+}
 
 }  // namespace io

@@ -1,4 +1,5 @@
 #include "hash/fnv.h"
+#include "io/path.h"
 #include "main/recent_games.h"
 
 #include <sys/stat.h>
@@ -35,7 +36,7 @@ bool CreateDirectories(const base::String& path) {
   for (mem_size i = 1; i <= path.size(); ++i) {
     if (i != path.size() && path[i] != '/')
       continue;
-    if (::mkdir(path.substr(0, i).c_str(), 0700) != 0 && errno != EEXIST)
+    if (io::MakeDirectory(path.substr(0, i).c_str(), 0700) != 0 && errno != EEXIST)
       return false;
   }
   return true;

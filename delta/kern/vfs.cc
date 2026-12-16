@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "base/arch.h"
+#include "io/path.h"
 #include "guest/session.h"
 
 #include "base/containers/vector.h"
@@ -62,11 +63,11 @@ static void MakeHostDirs(const char* host_dir) {
   for (size_t i = 1; i < p.size(); i++) {
     if (p[i] == '/') {
       p[i] = 0;
-      ::mkdir(p.c_str(), 0755);
+      io::MakeDirectory(p.c_str(), 0755);
       p[i] = '/';
     }
   }
-  ::mkdir(p.c_str(), 0755);
+  io::MakeDirectory(p.c_str(), 0755);
 }
 
 void MountWritable(const char* guest, const char* host, bool save_quota) {

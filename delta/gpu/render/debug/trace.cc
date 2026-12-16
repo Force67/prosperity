@@ -3,6 +3,7 @@
  */
 
 #include "gpu/render/debug/trace.h"
+#include "io/path.h"
 #include "gpu/render/image/texture_cache.h"
 #include "gpu/render/memory/placement.h"
 #include "base/arch.h"
@@ -1626,7 +1627,7 @@ void FrameBegin(int frame_num) {
     g_armed_frame = frame_num;
     const char* dir = kCaptureDir;
     g_dir = (dir && *dir) ? dir : (base::String(DumpDir()) + "/gpucap");
-    ::mkdir(g_dir.c_str(), 0755);
+    io::MakeDirectory(g_dir.c_str(), 0755);
   }
 
   if (g_file) {

@@ -9,6 +9,15 @@
 #include "options/options.h"
 #include "profile/profile.h"
 
+#include "base/algorithm.h"
+#include "base/containers/array.h"
+#include "base/containers/map.h"
+#include "base/containers/pair.h"
+#include "base/containers/vector.h"
+#include "base/math/value_bounds.h"
+#include "base/threading/lock_guard.h"
+#include "base/time/time.h"
+
 #if defined(__linux__)
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -18,14 +27,6 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#include "base/algorithm.h"
-#include "base/containers/array.h"
-#include "base/containers/map.h"
-#include "base/containers/pair.h"
-#include "base/containers/vector.h"
-#include "base/math/value_bounds.h"
-#include "base/threading/lock_guard.h"
-#include "base/time/time.h"
 #endif
 
 #if defined(__linux__) && defined(PAGEMAP_SCAN) && \

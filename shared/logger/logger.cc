@@ -1,4 +1,8 @@
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 #include "base/arch.h"
 
 #include "base/atomic.h"
@@ -26,6 +30,17 @@ static mem_size ThisThread() {
   return reinterpret_cast<mem_size>(&tag);
 }
 static base::Atomic<mem_size> g_dumping_thread{0};
+
+// Unbuffered and allocation-free, for the crash handler's own report.
+static void WriteStderr(const char* data, size_t size) {
+#if defined(_WIN32)
+  (void)::_write(2, data, static_cast<unsigned>(size));
+#else
+  ssize_t w = ::write(2, data, size);
+  (void)w;
+#endif
+}
+
 void SilenceLogging() {
   g_dumping_thread.store(ThisThread(), base::memory_order_relaxed);
   g_log_silenced.store(true, base::memory_order_relaxed);
@@ -102,9 +117,8 @@ class LogRegistry {
       if (g_dumping_thread.load(base::memory_order_relaxed) != ThisThread())
         return;
       base::String out = FormatLogEntry(entry);
-      ssize_t w = ::write(2, out.c_str(), out.size());
-      w = ::write(2, "\n", 1);
-      (void)w;
+      WriteStderr(out.c_str(), out.size());
+      WriteStderr("\n", 1);
       return;
     }
 
