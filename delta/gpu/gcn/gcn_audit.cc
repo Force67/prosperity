@@ -3,6 +3,7 @@
  */
 
 #include "gpu/gcn/gcn_audit.h"
+#include "io/path.h"
 #include "base/arch.h"
 
 #include <sys/stat.h>
@@ -130,7 +131,7 @@ void WriteDumpFiles(const ShaderRecord& rec,
   const char* dir = DumpDir();
   if (!dir)
     return;
-  ::mkdir(dir, 0755);
+  io::MakeDirectory(dir, 0755);
 
   char stem[256];
   std::snprintf(stem, sizeof(stem), "%s/%s_%llx_%016llx", dir,

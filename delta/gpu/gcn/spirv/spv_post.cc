@@ -3,6 +3,7 @@
  */
 
 #include "gpu/gcn/spirv/spv_post.h"
+#include "io/path.h"
 #include "base/arch.h"
 #include "gpu/gcn/gcn_translate.h"
 #include "gpu/gcn/spirv/spv_opt.h"
@@ -121,7 +122,7 @@ const base::String& CacheDir() {
     }
     for (size_t i = 1; i <= d.size(); i++)
       if (i == d.size() || d[i] == '/')
-        ::mkdir(d.substr(0, i).c_str(), 0755);
+        io::MakeDirectory(d.substr(0, i).c_str(), 0755);
     return d;
   }();
   return kDir;

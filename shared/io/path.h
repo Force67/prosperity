@@ -12,4 +12,8 @@
 
 namespace io {
 base::String MakeAbsPath(const base::String& relative);
+
+// mkdir(2): 0, or -1 with errno set (EEXIST when it is already there). `mode`
+// is ignored on Windows.
+int MakeDirectory(const char* path, int mode = 0755);
 }  // namespace io

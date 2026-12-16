@@ -1,21 +1,25 @@
 #include "cpu/mmio.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <ucontext.h>
+#endif
+#include <cstddef>
 #include <cstring>
 
 namespace cpu {
-bool HandleMmioWrite(void* signal_context,
-                     uintptr_t address,
-                     MmioWrite32 write) {
-  if (!signal_context)
-    return false;
-  auto* uc = static_cast<ucontext_t*>(signal_context);
-#if defined(__x86_64__)
-  auto* regs = uc->uc_mcontext.gregs;
-  const auto* code = reinterpret_cast<const u8*>(regs[REG_RIP]);
-  static constexpr int kRegisters[] = {
-      REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
-      REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+
+#if defined(__x86_64__) || defined(_M_X64)
+namespace {
+// Emulates the 32-bit store at `rip` when it targets `address`. `gpr` holds
+// the 16 general registers in their instruction encoding order (rax, rcx,
+// rdx, rbx, rsp, rbp, rsi, rdi, r8-r15).
+bool EmulateStore32(const u64* gpr,
+                    u64& rip,
+                    uintptr_t address,
+                    MmioWrite32 write) {
+  const auto* code = reinterpret_cast<const u8*>(rip);
   size_t length = 0;
   u8 rex = 0;
   if ((code[length] & 0xf0) == 0x40)
@@ -35,16 +39,16 @@ bool HandleMmioWrite(void* signal_context,
     const u8 sib = code[length++];
     const u8 index = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
     if (index != 4)
-      target += static_cast<uintptr_t>(regs[kRegisters[index]]) << (sib >> 6);
+      target += static_cast<uintptr_t>(gpr[index]) << (sib >> 6);
     if (mod == 0 && (sib & 7) == 5)
       displacement32 = true;
     else
-      target += regs[kRegisters[(sib & 7) | ((rex & 1) ? 8 : 0)]];
+      target += gpr[(sib & 7) | ((rex & 1) ? 8 : 0)];
   } else if (mod == 0 && rm == 5) {
     displacement32 = true;
     rip_relative = true;
   } else {
-    target = regs[kRegisters[rm | ((rex & 1) ? 8 : 0)]];
+    target = gpr[rm | ((rex & 1) ? 8 : 0)];
   }
   if (mod == 1)
     target += static_cast<i8>(code[length++]);
@@ -59,13 +63,46 @@ bool HandleMmioWrite(void* signal_context,
     std::memcpy(&value, code + length, 4);
     length += 4;
   } else {
-    value = regs[kRegisters[((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0)]];
+    value = static_cast<u32>(gpr[((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0)]);
   }
   if (rip_relative)
-    target += regs[REG_RIP] + length;
+    target += rip + length;
   if (target != address || !write(address, value))
     return false;
-  regs[REG_RIP] += length;
+  rip += length;
+  return true;
+}
+}  // namespace
+#endif
+
+bool HandleMmioWrite(void* signal_context,
+                     uintptr_t address,
+                     MmioWrite32 write) {
+  if (!signal_context)
+    return false;
+#if defined(_WIN32) && defined(_M_X64)
+  // A vectored exception handler's CONTEXT keeps Rax..R15 contiguous, in
+  // encoding order.
+  auto* context = static_cast<CONTEXT*>(signal_context);
+  static_assert(offsetof(CONTEXT, R15) - offsetof(CONTEXT, Rax) == 15 * 8);
+  return EmulateStore32(reinterpret_cast<const u64*>(&context->Rax),
+                        reinterpret_cast<u64&>(context->Rip), address, write);
+#elif defined(_WIN32)
+  return false;
+#else
+  auto* uc = static_cast<ucontext_t*>(signal_context);
+#if defined(__x86_64__)
+  auto* regs = uc->uc_mcontext.gregs;
+  static constexpr int kRegisters[] = {
+      REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+      REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+  u64 gpr[16];
+  for (int i = 0; i < 16; i++)
+    gpr[i] = regs[kRegisters[i]];
+  u64 rip = regs[REG_RIP];
+  if (!EmulateStore32(gpr, rip, address, write))
+    return false;
+  regs[REG_RIP] = rip;
   return true;
 #elif defined(__aarch64__)
   const u32 instruction = *reinterpret_cast<const u32*>(uc->uc_mcontext.pc);
@@ -86,6 +123,7 @@ bool HandleMmioWrite(void* signal_context,
   return true;
 #else
   return false;
+#endif
 #endif
 }
 }  // namespace cpu

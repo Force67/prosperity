@@ -11,6 +11,7 @@
 // decompressed-file cache.
 
 #include "formats/archive_filesystem.h"
+#include "io/path.h"
 #include "formats/archive_backend.h"
 
 #include <sys/stat.h>
@@ -168,11 +169,11 @@ void MakeDirs(base::String p) {
   for (size_t i = 1; i < p.size(); i++) {
     if (p[i] == '/') {
       p[i] = 0;
-      ::mkdir(p.c_str(), 0755);
+      io::MakeDirectory(p.c_str(), 0755);
       p[i] = '/';
     }
   }
-  ::mkdir(p.c_str(), 0755);
+  io::MakeDirectory(p.c_str(), 0755);
 }
 
 void SaveIndexCache(const base::String& path,

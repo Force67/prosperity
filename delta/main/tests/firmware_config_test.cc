@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "base/containers/vector.h"
+#include "io/path.h"
 #include "base/filesystem/file.h"
 #include "base/option.h"
 #include "base/option_file.h"
@@ -37,7 +38,7 @@ class FirmwareConfigTest : public testing::Test {
   }
   base::String AddDirectory(const char* name) {
     const auto path = root_ + "/" + name;
-    ::mkdir(path.c_str(), 0700);
+    io::MakeDirectory(path.c_str(), 0700);
     directories_.push_back(path);
     return path;
   }
@@ -152,7 +153,7 @@ TEST_F(FirmwareConfigTest, InvalidKernelHasUnknownFirmwareVersion) {
 
 TEST_F(FirmwareConfigTest, BlocksNewerGameAndAllowsMatchingOrNewerFirmware) {
   const auto game = AddDirectory("game");
-  ::mkdir((game + "/sce_sys").c_str(), 0700);
+  io::MakeDirectory((game + "/sce_sys").c_str(), 0700);
   directories_.insert(directories_.begin(), game + "/sce_sys");
   WriteFile(game + "/eboot.bin", "elf", 3);
   constexpr char json[] =
@@ -175,7 +176,7 @@ TEST_F(FirmwareConfigTest, BlocksNewerGameAndAllowsMatchingOrNewerFirmware) {
 
 TEST_F(FirmwareConfigTest, MissingRequirementDoesNotBlockGame) {
   const auto game = AddDirectory("game");
-  ::mkdir((game + "/sce_sys").c_str(), 0700);
+  io::MakeDirectory((game + "/sce_sys").c_str(), 0700);
   directories_.insert(directories_.begin(), game + "/sce_sys");
   WriteFile(game + "/eboot.bin", "elf", 3);
   EXPECT_TRUE(cli::CheckGameFirmware(game).empty());

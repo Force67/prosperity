@@ -199,7 +199,8 @@ void SetThreadFsBase(u64 fs_base);
 // The calling host thread's guest fs base, 0 when no guest thread runs on it.
 u64 ThreadFsBase();
 // Offsets from the host thread pointer of the guest fs base and of the lifted
-// code's scratch slot. Native only: the lifter bakes them into fs stubs.
+// code's scratch slot. Native only: the lifter bakes them into fs stubs. The
+// thread pointer is the fs segment on Linux and gs (the TEB) on Windows.
 i32 HostGuestFsOffset();
 i32 HostFsScratchOffset();
 

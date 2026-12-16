@@ -1,6 +1,10 @@
 #include "guest/session.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <pthread.h>
+#endif
 #include <time.h>
 #include <algorithm>
 #include <memory>
@@ -20,9 +24,14 @@ base::Atomic<bool> g_stopping{false};
 base::Atomic<size_t> g_live{0};
 thread_local bool t_worker = false;
 struct StopWorker {};
+#if defined(_WIN32)
+using NativeThread = HANDLE;
+#else
+using NativeThread = pthread_t;
+#endif
 struct State {
   base::Mutex mutex;
-  std::vector<pthread_t> threads;
+  std::vector<NativeThread> threads;
   std::vector<void (*)()> resets;
 };
 State& Session() {
@@ -44,6 +53,52 @@ void* Run(void* pointer) {
   t_worker = false;
   g_live.fetch_sub(1);
   return nullptr;
+}
+
+// Starts Run(thread) on a new native thread; false when the OS refused.
+bool StartNative(Thread* thread, size_t stack_size, NativeThread& handle) {
+#if defined(_WIN32)
+  handle = ::CreateThread(
+      nullptr, stack_size,
+      [](void* p) -> DWORD {
+        Run(p);
+        return 0;
+      },
+      thread, stack_size ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, nullptr);
+  return handle != nullptr;
+#else
+  pthread_attr_t attributes;
+  pthread_attr_init(&attributes);
+  if (stack_size)
+    pthread_attr_setstacksize(&attributes, stack_size);
+  const int error = pthread_create(&handle, &attributes, Run, thread);
+  pthread_attr_destroy(&attributes);
+  return error == 0;
+#endif
+}
+
+void JoinNative(NativeThread thread) {
+#if defined(_WIN32)
+  // A thread that never notices the stop hangs the session here; say so.
+  if (::WaitForSingleObject(thread, 5000) == WAIT_TIMEOUT) {
+    BASE_LOGW("guest", "still waiting for a guest thread to stop");
+    ::WaitForSingleObject(thread, INFINITE);
+  }
+  ::CloseHandle(thread);
+#else
+#if defined(__GLIBC__)
+  // A thread that never notices the stop hangs the session here; name it.
+  timespec deadline;
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += 5;
+  if (pthread_timedjoin_np(thread, nullptr, &deadline) == 0)
+    return;
+  char name[32] = "?";
+  pthread_getname_np(thread, name, sizeof(name));
+  BASE_LOGW("guest", "still waiting for thread '{}' to stop", name);
+#endif
+  pthread_join(thread, nullptr);
+#endif
 }
 }  // namespace
 
@@ -67,15 +122,9 @@ bool SpawnThread(base::StringRef name,
   // stop and dispose of that handle instead of dropping its closure.
   auto thread = std::make_unique<Thread>(
       Thread{base::String(name.data(), name.size()), base::move(run)});
-  pthread_attr_t attributes;
-  pthread_attr_init(&attributes);
-  if (stack_size)
-    pthread_attr_setstacksize(&attributes, stack_size);
-  pthread_t handle;
+  NativeThread handle;
   g_live.fetch_add(1);
-  const int error = pthread_create(&handle, &attributes, Run, thread.get());
-  pthread_attr_destroy(&attributes);
-  if (error) {
+  if (!StartNative(thread.get(), stack_size, handle)) {
     g_live.fetch_sub(1);
     return false;
   }
@@ -86,27 +135,15 @@ bool SpawnThread(base::StringRef name,
 void JoinThreads() {
   auto& state = Session();
   for (;;) {
-    std::vector<pthread_t> threads;
+    std::vector<NativeThread> threads;
     {
       base::LockGuard lock(state.mutex);
       threads.swap(state.threads);
     }
     if (threads.empty())
       break;
-    for (auto thread : threads) {
-#if defined(__GLIBC__)
-      // A thread that never notices the stop hangs the session here; name it.
-      timespec deadline;
-      clock_gettime(CLOCK_REALTIME, &deadline);
-      deadline.tv_sec += 5;
-      if (pthread_timedjoin_np(thread, nullptr, &deadline) == 0)
-        continue;
-      char name[32] = "?";
-      pthread_getname_np(thread, name, sizeof(name));
-      BASE_LOGW("guest", "still waiting for thread '{}' to stop", name);
-#endif
-      pthread_join(thread, nullptr);
-    }
+    for (auto thread : threads)
+      JoinNative(thread);
   }
 }
 size_t LiveThreads() {

@@ -6,6 +6,9 @@ file(GLOB_RECURSE SHARED_SOURCES CONFIGURE_DEPENDS
 if(NOT UNIX)
   list(FILTER SHARED_SOURCES EXCLUDE REGEX ".*_posix\\.(cc|h)$")
 endif()
+if(NOT WIN32)
+  list(FILTER SHARED_SOURCES EXCLUDE REGEX ".*_win\\.(cc|h)$")
+endif()
 
 add_library(shared STATIC ${SHARED_SOURCES})
 

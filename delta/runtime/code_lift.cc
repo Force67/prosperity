@@ -107,6 +107,17 @@ static bool IsBmi1Instruction(int op) {
          op == X86_INS_BLSMSK || op == X86_INS_BLSR || op == X86_INS_TZCNT;
 };
 
+// memmem for a 2-byte needle; glibc's is not available everywhere.
+static u8* FindPair(u8* p, size_t len, const u8 (&needle)[2]) {
+  for (u8* end = p + len; len >= 2 &&
+                          (p = static_cast<u8*>(std::memchr(p, needle[0],
+                                                            end - p - 1)));
+       p++)
+    if (p[1] == needle[1])
+      return p;
+  return nullptr;
+}
+
 bool CodeLift::Transform(u8* data, size_t size, u64 base) {
   if (!insn_)
     insn_ = cs_malloc(handle_);
@@ -191,7 +202,7 @@ bool CodeLift::Transform(u8* data, size_t size, u64 base) {
   static constexpr u8 kMovRax[] = {0x48, 0xc7, 0xc0};
   static constexpr u8 kSyscall[] = {0x0f, 0x05};
   for (u8* p = data + 10; p + 2 <= data + size; p++) {
-    p = static_cast<u8*>(memmem(p, data + size - p, kSyscall, 2));
+    p = FindPair(p, data + size - p, kSyscall);
     if (!p)
       break;
     if (!std::memcmp(p - 10, kMovRax, sizeof(kMovRax)))
@@ -261,6 +272,15 @@ void CodeLift::EmitFsbase(u8* base) {
   const i32 imm = imm_store ? static_cast<i32>(operands[1].imm) : 0;
 
   struct FsGen : Xbyak::CodeGenerator {
+    // Prefix for an access to the host thread pointer block, where
+    // cpu::HostGuestFsOffset() and HostFsScratchOffset() point.
+    void hostSeg() {
+#if defined(_WIN32)
+      putSeg(gs);
+#else
+      putSeg(fs);
+#endif
+    }
     FsGen(Xbyak::Reg64 reg,
           i32 disp,
           u8 size,
@@ -270,7 +290,7 @@ void CodeLift::EmitFsbase(u8* base) {
           i32 guest_fs_offset,
           i32 scratch_offset) {
       if (!is_write) {
-        putSeg(fs);
+        hostSeg();
         mov(reg, ptr[guest_fs_offset]);
         if (size == 4)
           mov(reg.cvt32(), ptr[reg + disp]);
@@ -278,9 +298,9 @@ void CodeLift::EmitFsbase(u8* base) {
           mov(reg, ptr[reg + disp]);
       } else {
         auto tmp = reg.getIdx() == Xbyak::Operand::RAX ? rcx : rax;
-        putSeg(fs);
+        hostSeg();
         mov(ptr[scratch_offset], tmp);
-        putSeg(fs);
+        hostSeg();
         mov(tmp, ptr[guest_fs_offset]);
         if (imm_store && size == 4)
           mov(dword[tmp + disp], imm);
@@ -290,7 +310,7 @@ void CodeLift::EmitFsbase(u8* base) {
           mov(ptr[tmp + disp], reg.cvt32());
         else
           mov(ptr[tmp + disp], reg);
-        putSeg(fs);
+        hostSeg();
         mov(tmp, ptr[scratch_offset]);
       }
     }

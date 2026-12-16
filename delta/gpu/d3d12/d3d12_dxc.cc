@@ -7,8 +7,12 @@
 #include "gpu/d3d12/d3d12_shader.h"
 
 #if defined(_WIN32)
-#include <dxcapi.h>
+// clang-format off: dxcapi.h uses the Windows and COM types without including
+// them, and WIN32_LEAN_AND_MEAN keeps IUnknown out of windows.h.
 #include <windows.h>
+#include <unknwn.h>
+#include <dxcapi.h>
+// clang-format on
 #else
 #include <dlfcn.h>
 #include <dxc/dxcapi.h>

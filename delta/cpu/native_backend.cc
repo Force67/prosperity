@@ -8,6 +8,7 @@
  */
 
 #include <csetjmp>
+#include <cstddef>
 #include "base/arch.h"
 #include "base/containers/vector.h"
 #include "cpu/backend.h"
@@ -17,8 +18,50 @@
 #include "kern/module.h"
 #include "memory_debug/memory_debug.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <intrin.h>
+#endif
+
 namespace cpu {
 
+#if defined(_WIN32)
+// Windows has no initial-exec TLS at a fixed thread-pointer offset, but the
+// TEB's 64 TlsSlots sit at gs:[0x1480 + 8 * index]. Two slots hold the values
+// themselves, so a lifted stub still reads the guest fs base with one gs load.
+namespace {
+constexpr u32 kTebTlsSlots = 0x1480;
+struct TebSlots {
+  DWORD fsbase = ::TlsAlloc();
+  DWORD scratch = ::TlsAlloc();
+  TebSlots() {
+    // Indices past 63 live in TlsExpansionSlots, behind a pointer.
+    if (fsbase >= 64 || scratch >= 64)
+      __builtin_trap();
+  }
+};
+const TebSlots& Slots() {
+  static const TebSlots slots;
+  return slots;
+}
+i32 SlotOffset(DWORD index) {
+  return static_cast<i32>(kTebTlsSlots + index * sizeof(u64));
+}
+}  // namespace
+
+i32 HostGuestFsOffset() {
+  return SlotOffset(Slots().fsbase);
+}
+u64 ThreadFsBase() {
+  return __readgsqword(SlotOffset(Slots().fsbase));
+}
+i32 HostFsScratchOffset() {
+  return SlotOffset(Slots().scratch);
+}
+void SetThreadFsBase(u64 v) {
+  __writegsqword(SlotOffset(Slots().fsbase), v);
+}
+#else
 // Per-thread guest fs base and spill slot used by stackless FS lift stubs.
 __attribute__((tls_model("initial-exec"))) static thread_local u64 t_fsbase = 0;
 __attribute__((
@@ -43,6 +86,7 @@ i32 HostFsScratchOffset() {
 void SetThreadFsBase(u64 v) {
   t_fsbase = v;
 }
+#endif
 
 }  // namespace cpu
 
@@ -55,12 +99,91 @@ namespace cpu {
 // frames carry no C++ unwind info, so we can't throw past them. longjmp
 // restores SP/IP directly, so it unwinds straight back to RunGuestThread
 // without touching the guest frames.
-static thread_local std::jmp_buf* t_exit_jmp = nullptr;
+#if defined(_WIN32)
+// The CRT's x64 longjmp unwinds with RtlUnwindEx, which cannot walk the guest
+// frames in between. This pair saves and restores just the Win64 callee-saved
+// state (rbx, rbp, rdi, rsi, r12-r15, rsp, xmm6-xmm15, mxcsr, x87 control).
+struct GuestJmpBuf {
+  u64 gpr[10];  // rbx rbp rdi rsi r12 r13 r14 r15 rsp rip
+  u32 mxcsr;
+  u16 fpucw;
+  u16 pad[5];
+  u8 xmm[10][16];
+};
+static_assert(offsetof(GuestJmpBuf, xmm) == 96);
+
+extern "C" __attribute__((naked, returns_twice)) int GuestSetjmp(GuestJmpBuf*) {
+  asm("movq %rbx, 0(%rcx)\n"
+      "movq %rbp, 8(%rcx)\n"
+      "movq %rdi, 16(%rcx)\n"
+      "movq %rsi, 24(%rcx)\n"
+      "movq %r12, 32(%rcx)\n"
+      "movq %r13, 40(%rcx)\n"
+      "movq %r14, 48(%rcx)\n"
+      "movq %r15, 56(%rcx)\n"
+      "leaq 8(%rsp), %rdx\n"
+      "movq %rdx, 64(%rcx)\n"
+      "movq (%rsp), %rdx\n"
+      "movq %rdx, 72(%rcx)\n"
+      "stmxcsr 80(%rcx)\n"
+      "fnstcw 84(%rcx)\n"
+      "movdqu %xmm6, 96(%rcx)\n"
+      "movdqu %xmm7, 112(%rcx)\n"
+      "movdqu %xmm8, 128(%rcx)\n"
+      "movdqu %xmm9, 144(%rcx)\n"
+      "movdqu %xmm10, 160(%rcx)\n"
+      "movdqu %xmm11, 176(%rcx)\n"
+      "movdqu %xmm12, 192(%rcx)\n"
+      "movdqu %xmm13, 208(%rcx)\n"
+      "movdqu %xmm14, 224(%rcx)\n"
+      "movdqu %xmm15, 240(%rcx)\n"
+      "xorl %eax, %eax\n"
+      "ret\n");
+}
+
+extern "C" __attribute__((naked, noreturn)) void GuestLongjmp(GuestJmpBuf*,
+                                                              int) {
+  asm("movq 0(%rcx), %rbx\n"
+      "movq 8(%rcx), %rbp\n"
+      "movq 16(%rcx), %rdi\n"
+      "movq 24(%rcx), %rsi\n"
+      "movq 32(%rcx), %r12\n"
+      "movq 40(%rcx), %r13\n"
+      "movq 48(%rcx), %r14\n"
+      "movq 56(%rcx), %r15\n"
+      "ldmxcsr 80(%rcx)\n"
+      "fldcw 84(%rcx)\n"
+      "movdqu 96(%rcx), %xmm6\n"
+      "movdqu 112(%rcx), %xmm7\n"
+      "movdqu 128(%rcx), %xmm8\n"
+      "movdqu 144(%rcx), %xmm9\n"
+      "movdqu 160(%rcx), %xmm10\n"
+      "movdqu 176(%rcx), %xmm11\n"
+      "movdqu 192(%rcx), %xmm12\n"
+      "movdqu 208(%rcx), %xmm13\n"
+      "movdqu 224(%rcx), %xmm14\n"
+      "movdqu 240(%rcx), %xmm15\n"
+      "movl %edx, %eax\n"
+      "movq 64(%rcx), %rsp\n"
+      "jmpq *72(%rcx)\n");
+}
+
+using ExitJmpBuf = GuestJmpBuf;
+#define EXIT_SETJMP(jb) GuestSetjmp(&(jb))
+#define EXIT_LONGJMP(jb) GuestLongjmp(&(jb), 1)
+#else
+using ExitJmpBuf = std::jmp_buf;
+#define EXIT_SETJMP(jb) setjmp(jb)
 #if defined(__GLIBC__)
 // The guest switches stacks, so glibc's same-stack fortify check cannot apply.
 extern "C" void GuestLongjmp(std::jmp_buf, int) asm("longjmp")
     __attribute__((noreturn));
+#define EXIT_LONGJMP(jb) GuestLongjmp(jb, 1)
+#else
+#define EXIT_LONGJMP(jb) std::longjmp(jb, 1)
 #endif
+#endif
+static thread_local ExitJmpBuf* t_exit_jmp = nullptr;
 
 class NativeBackend final : public Backend {
  public:
@@ -101,9 +224,9 @@ class NativeBackend final : public Backend {
     delete t;
     // thr_exit longjmps back here instead of returning into the guest. The
     // guest entry may also just return naturally (setjmp returns 0 first time).
-    std::jmp_buf jb;
+    ExitJmpBuf jb;
     t_exit_jmp = &jb;
-    if (setjmp(jb) == 0) {
+    if (EXIT_SETJMP(jb) == 0) {
       guest::SetThreadExitHandler(&ExitGuestThread);
       guest::PausePoint();
       reinterpret_cast<void(PS4ABI*)(void*)>(entry)(arg);
@@ -114,11 +237,11 @@ class NativeBackend final : public Backend {
 
   u64 RunGuestFunction(uintptr_t fn, u64 a0, u64 a1, u64 a2, u64 a3) override {
     guest::ThreadRegistration registration;
-    std::jmp_buf jb;
+    ExitJmpBuf jb;
     auto* previous = t_exit_jmp;
     t_exit_jmp = &jb;
     u64 result = 0;
-    if (setjmp(jb) == 0) {
+    if (EXIT_SETJMP(jb) == 0) {
       guest::SetThreadExitHandler(&ExitGuestThread);
       guest::PausePoint();
       result = reinterpret_cast<u64(PS4ABI*)(u64, u64, u64, u64)>(fn)(a0, a1,
@@ -132,13 +255,8 @@ class NativeBackend final : public Backend {
 // Native: unwind out of the guest call chain back to RunGuestThread so the
 // host thread ends, instead of returning into the guest pthread trampoline.
 void ExitGuestThread() {
-  if (t_exit_jmp) {
-#if defined(__GLIBC__)
-    GuestLongjmp(*t_exit_jmp, 1);
-#else
-    std::longjmp(*t_exit_jmp, 1);
-#endif
-  }
+  if (t_exit_jmp)
+    EXIT_LONGJMP(*t_exit_jmp);
 }
 
 // Native pause thunks do not carry export names.

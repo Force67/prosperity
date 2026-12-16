@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "base/algorithm.h"
+#include "io/path.h"
 #include "base/arch.h"
 #include "base/atomic.h"
 #include "base/containers/map.h"
@@ -252,7 +253,7 @@ int main(int argc, char** argv) {
     dir = base::String(home ? home : ".") + "/.cache/ps4delta/spirv";
   }
   if (!dump_dir.empty())
-    ::mkdir(dump_dir.c_str(), 0755);
+    io::MakeDirectory(dump_dir.c_str(), 0755);
 
   base::Vector<base::String> files;
   ListSpirv(dir, &files);

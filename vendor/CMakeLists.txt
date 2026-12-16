@@ -56,42 +56,69 @@ target_include_directories(xbyak INTERFACE
 # Everything else in equilibrium pulls in mimalloc / tracy / googletest, which
 # we do not need here.
 # --------------------------------------------------------------------------
-add_library(eq_base STATIC
-  equilibrium/base/check.cc
-  equilibrium/base/environment_variables_posix.cc
-  equilibrium/base/logging.cc
-  equilibrium/base/option_file.cc
-  equilibrium/base/standard_streams_posix.cc
-  equilibrium/base/strings/float_format.cc
-  equilibrium/base/strings/format.cc
-  equilibrium/base/strings/number_parse.cc
-  equilibrium/base/filesystem/file.cc
-  equilibrium/base/filesystem/path.cc
-  equilibrium/base/filesystem/scoped_file.cc
-  equilibrium/base/filesystem/posix/file_posix.cc
-  equilibrium/base/filesystem/posix/path_posix.cc
-  equilibrium/base/filesystem/linux/scoped_file_linux.cc
-  equilibrium/base/text/code_convert.cc
-  equilibrium/base/random/random.cc
-  equilibrium/base/random/random_posix.cc
-  equilibrium/base/threading/condition_variable_linux.cc
-  equilibrium/base/threading/spinning_mutex.cc
-  equilibrium/base/threading/thread.cc
-  equilibrium/base/threading/thread_posix.cc
-  equilibrium/base/time/time.cc
-  equilibrium/base/time/time_posix.cc
+set(_eq equilibrium/base)
+set(EQ_BASE_SOURCES
+  ${_eq}/check.cc
+  ${_eq}/logging.cc
+  ${_eq}/option_file.cc
+  ${_eq}/strings/float_format.cc
+  ${_eq}/strings/format.cc
+  ${_eq}/strings/number_parse.cc
+  ${_eq}/filesystem/file.cc
+  ${_eq}/filesystem/path.cc
+  ${_eq}/text/code_convert.cc
+  ${_eq}/random/random.cc
+  ${_eq}/threading/spinning_mutex.cc
+  ${_eq}/threading/thread.cc
+  ${_eq}/time/time.cc
 )
+if(WIN32)
+  list(APPEND EQ_BASE_SOURCES
+    ${_eq}/environment_variables_win.cc
+    ${_eq}/standard_streams_win.cc
+    ${_eq}/filesystem/win/file_win.cc
+    ${_eq}/filesystem/win/path_win.cc
+    ${_eq}/random/random_win.cc
+    ${_eq}/threading/condition_variable_win.cc
+    ${_eq}/threading/mutex_win.cc
+    ${_eq}/threading/thread_win.cc
+    ${_eq}/time/time_win.cc
+  )
+else()
+  list(APPEND EQ_BASE_SOURCES
+    ${_eq}/environment_variables_posix.cc
+    ${_eq}/standard_streams_posix.cc
+    ${_eq}/filesystem/scoped_file.cc
+    ${_eq}/filesystem/posix/file_posix.cc
+    ${_eq}/filesystem/posix/path_posix.cc
+    ${_eq}/filesystem/linux/scoped_file_linux.cc
+    ${_eq}/random/random_posix.cc
+    ${_eq}/threading/condition_variable_linux.cc
+    ${_eq}/threading/thread_posix.cc
+    ${_eq}/time/time_posix.cc
+  )
+endif()
+add_library(eq_base STATIC ${EQ_BASE_SOURCES})
 target_include_directories(eq_base PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/equilibrium
 )
 target_compile_features(eq_base PUBLIC cxx_std_20)
 target_compile_definitions(eq_base PUBLIC
   BASE_STRIP_BUGCHECK     # don't pull in fancy backtrace machinery
-  # base/filesystem picks its char type and syscalls off these; they are what
-  # equilibrium's own build sets, not something build_config.h derives.
-  OS_LINUX
-  OS_POSIX
 )
+# base/filesystem picks its char type and syscalls off these; they are what
+# equilibrium's own build sets, not something build_config.h derives.
+if(WIN32)
+  target_compile_definitions(eq_base PUBLIC OS_WIN)
+  # The Windows sources expect the wide Win32 API and reach some headers by
+  # their bare name (<arch.h>), as equilibrium's own build arranges.
+  target_compile_definitions(eq_base PRIVATE UNICODE _UNICODE
+                             "PROJECT_NAME=\"base\"")
+  target_include_directories(eq_base PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/equilibrium/base)
+else()
+  target_compile_definitions(eq_base PUBLIC OS_LINUX OS_POSIX)
+endif()
 
 # --------------------------------------------------------------------------
 # mbedtls (2.28 LTS): we only want the static mbedcrypto target for the PKG
@@ -146,6 +173,11 @@ target_compile_definitions(unrar PUBLIC
   RAR_SMP
 )
 target_compile_options(unrar PRIVATE -w)
+# On Windows unrar enables its SSE paths off _M_X64, which clang-cl defines,
+# and picks them at run time; the intrinsics still need the target features.
+if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  target_compile_options(unrar PRIVATE -mssse3 -msse4.1 -maes)
+endif()
 add_library(unrar_iface INTERFACE)
 target_include_directories(unrar_iface INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(unrar_iface INTERFACE unrar)
@@ -188,7 +220,11 @@ if(DELTA_TRACY)
     TRACY_ENABLE TRACY_ON_DEMAND TRACY_ONLY_LOCALHOST TRACY_NO_BROADCAST
     TRACY_NO_CRASH_HANDLER TRACY_NO_FRAME_IMAGE DELTA_TRACY=1)
   target_compile_options(tracy_client PRIVATE -w)
-  target_link_libraries(tracy_client PUBLIC pthread dl)
+  if(WIN32)
+    target_link_libraries(tracy_client PUBLIC ws2_32 dbghelp advapi32 user32)
+  else()
+    target_link_libraries(tracy_client PUBLIC pthread dl)
+  endif()
 endif()
 
 # --------------------------------------------------------------------------
@@ -219,7 +255,9 @@ target_include_directories(atrac9 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libatrac9/s
 # in, which a static archive does not guarantee. Not on Android: the app is a
 # dlopen'd .so, where the override would mix bionic and mimalloc heaps.
 # --------------------------------------------------------------------------
-if(NOT ANDROID)
+# Not on Windows either: overriding malloc there takes mimalloc-redirect.dll
+# and a dynamic CRT, and the Itanium operator names below do not apply.
+if(NOT ANDROID AND NOT WIN32)
   set(MI_OVERRIDE ON CACHE BOOL "" FORCE)
   set(MI_USE_CXX OFF CACHE STRING "" FORCE)
   set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)

@@ -80,6 +80,8 @@ struct MappingStats {
 MappingStats GetMappingStats();
 
 size_t GetAvailableMem();
+// The host's page size: the granularity of ProtectMem and DiscardMem.
+size_t PageSize();
 
 // Pages a cache write-protects to learn when the guest writes them (the GPU's
 // write tracker). The kernel's fault handler offers every access fault here

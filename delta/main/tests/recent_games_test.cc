@@ -6,6 +6,7 @@
 #include <cstdlib>
 
 #include "base/environment_variables.h"
+#include "io/path.h"
 #include "base/filesystem/file.h"
 #include "io/file.h"
 #include "main/recent_games.h"
@@ -51,7 +52,7 @@ class RecentGamesTest : public testing::Test {
   }
   base::String AddGame(const char* name) {
     const auto path = root_ + "/" + name;
-    ::mkdir(path.c_str(), 0700);
+    io::MakeDirectory(path.c_str(), 0700);
     return path;
   }
   base::String root_;
@@ -96,7 +97,7 @@ TEST_F(RecentGamesTest, LimitsHistoryAndMarksMissingGamesUnavailable) {
 }
 
 TEST_F(RecentGamesTest, SkipsCorruptHistory) {
-  ::mkdir((root_ + "/prosperity").c_str(), 0700);
+  io::MakeDirectory((root_ + "/prosperity").c_str(), 0700);
   const auto path = root_ + "/prosperity/recent-games";
   base::File file(base::Path(base::StringRefU8(
                       reinterpret_cast<const char8_t*>(path.c_str()))),
